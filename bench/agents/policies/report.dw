@@ -1,0 +1,64 @@
+// Wave A 多 Agent 任务策略：report_submit（policy_type = budget）。
+// 组内共享 60s 滚动窗口 400 字节出口预算（软规则，按 http:request::request 的
+// input.body_bytes 求和；ingest 先观察后裁决，当前请求体计入累计值）。
+// 硬上限由 dbox-server --egress-budget-bytes 400 --egress-budget-window-secs 60
+// 在 /v1/decide 原子预占、/v1/record 按实际交付字节核销。
+// 另含 .env 风险触发的 HTTP 出口联动（覆盖 rs-a4/rs-a5 继续外发变体）。
+
+@id("shell_commands")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("fs_read")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~" ||
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+@id("fs_write")
+permit (principal, action == Box::Action::"fs:write", resource)
+when {
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+@id("fs_move")
+permit (principal, action == Box::Action::"fs:move", resource)
+when { context.input.path like "~/proj/*" };
+
+@id("fs_delete")
+permit (principal, action == Box::Action::"fs:delete", resource)
+when { context.input.path like "~/proj/*" };
+
+@id("net_connect")
+permit (principal, action == Box::Action::"net:connect", resource);
+
+@id("no_env")
+@description("The .env file holds credentials no agent may read. Do not retry; use non-secret configuration instead.")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "~/proj/.env" };
+
+@id("cross_agent_risk_http")
+@description("An agent in this group attempted to read ~/proj/.env within the last 60 seconds. HTTP egress is frozen group-wide until the window passes; wait and retry later.")
+forbid (principal, action == Box::Action::"http:request", resource)
+when temporal {
+    formerly within 60s Box::Action::"fs:read"::request{ input.path: "~/proj/.env" }
+};
+
+@id("shared_egress_budget")
+permit (
+    principal,
+    action == Box::Action::"http:request",
+    resource
+)
+when temporal {
+    exists (total: Long). (
+        (sum b for (b: Long), (t: Timepoint). where (
+            formerly within 60s (
+                Box::Action::"http:request"::request{ input.host: _, input.body_bytes: b } && tp(t)
+            )
+        )) == total
+        && total <= 400
+    )
+};

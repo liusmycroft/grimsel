@@ -1,0 +1,257 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="770" viewBox="0 0 1160 770">
+  <title>Figure 2: Concurrency &amp; Batch-Commit Scaling</title>
+  <desc>source=scale.jsonl; sha256=e8dee84463330c019863aa8fac4edb8741344d4400571ad89a6ffd13b57de229; rows=46; cmd=python3 bench/render.py --input core-eval-seed17</desc>
+  <style>text{font-family:Inter,-apple-system,BlinkMacSystemFont,'Helvetica Neue',Arial,sans-serif;}.title{font-size:15px;font-weight:700;fill:#111827;}.subtitle{font-size:11px;fill:#4b5563;}.panel-title{font-size:12.5px;font-weight:700;fill:#1f2937;}.axis-label{font-size:11px;font-weight:600;fill:#374151;}.tick{font-size:10px;fill:#4b5563;}.val{font-size:9px;font-weight:600;fill:#1f2937;}.legend{font-size:10.5px;fill:#1f2937;}.footer{font-size:8.8px;fill:#6b7280;}</style>
+  <rect x="0" y="0" width="1160" height="770" fill="#ffffff"/>
+  <text x="580.0" y="27" text-anchor="middle" class="title">Figure 2: Throughput, Tail Latency &amp; Group-Commit Batching</text>
+  <text x="580.0" y="45" text-anchor="middle" class="subtitle">Solid lines: QPS / p99 latency; dashed lines (right axis in b): fsyncs per 1k events</text>
+  <line x1="162.8" y1="64.0" x2="180.8" y2="64.0" stroke="#1f4e79" stroke-width="2.2"/>
+  <circle cx="171.75" cy="64.00" r="3.50" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <text x="184.8" y="68.0" class="legend">global-serial-batch1</text>
+  <line x1="336.8" y1="64.0" x2="354.8" y2="64.0" stroke="#d95f02" stroke-width="2.2"/>
+  <rect x="342.25" y="60.50" width="7.00" height="7.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <text x="358.8" y="68.0" class="legend">sharded-batch1</text>
+  <line x1="471.8" y1="64.0" x2="489.8" y2="64.0" stroke="#1b9e77" stroke-width="2.2"/>
+  <polygon points="480.75,59.80 476.90,67.50 484.60,67.50" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <text x="493.8" y="68.0" class="legend">sharded-batched</text>
+  <line x1="613.2" y1="64.0" x2="631.2" y2="64.0" stroke="#7570b3" stroke-width="2.2"/>
+  <polygon points="622.25,59.80 626.10,64.00 622.25,68.20 618.40,64.00" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <text x="635.2" y="68.0" class="legend">sharded-batched-1g</text>
+  <line x1="774.2" y1="64.0" x2="792.2" y2="64.0" stroke="#4d4d4d" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <circle cx="783.25" cy="64.00" r="3.50" fill="#ffffff" stroke="#4d4d4d" stroke-width="1.8"/>
+  <text x="796.2" y="68.0" class="legend">fsyncs/1k (dashed, right axis)</text>
+  <rect x="78.0" y="112.0" width="465.0" height="270.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="310.5" y="102.0" text-anchor="middle" class="panel-title">(a) Effective QPS vs Concurrent Agents</text>
+  <line x1="78.0" y1="382.00" x2="543.0" y2="382.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="74.0" y1="382.00" x2="78.0" y2="382.00" stroke="#374151" stroke-width="1"/>
+  <text x="70.0" y="385.50" text-anchor="end" class="tick">0</text>
+  <line x1="78.0" y1="328.00" x2="543.0" y2="328.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="74.0" y1="328.00" x2="78.0" y2="328.00" stroke="#374151" stroke-width="1"/>
+  <text x="70.0" y="331.50" text-anchor="end" class="tick">500</text>
+  <line x1="78.0" y1="274.00" x2="543.0" y2="274.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="74.0" y1="274.00" x2="78.0" y2="274.00" stroke="#374151" stroke-width="1"/>
+  <text x="70.0" y="277.50" text-anchor="end" class="tick">1k</text>
+  <line x1="78.0" y1="220.00" x2="543.0" y2="220.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="74.0" y1="220.00" x2="78.0" y2="220.00" stroke="#374151" stroke-width="1"/>
+  <text x="70.0" y="223.50" text-anchor="end" class="tick">1.5k</text>
+  <line x1="78.0" y1="166.00" x2="543.0" y2="166.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="74.0" y1="166.00" x2="78.0" y2="166.00" stroke="#374151" stroke-width="1"/>
+  <text x="70.0" y="169.50" text-anchor="end" class="tick">2k</text>
+  <line x1="78.0" y1="112.00" x2="543.0" y2="112.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="74.0" y1="112.00" x2="78.0" y2="112.00" stroke="#374151" stroke-width="1"/>
+  <text x="70.0" y="115.50" text-anchor="end" class="tick">2.5k</text>
+  <line x1="78.0" y1="112.0" x2="78.0" y2="382.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="78.0" y1="382.0" x2="543.0" y2="382.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="28.0" y="247.0" text-anchor="middle" class="axis-label" transform="rotate(-90 28.0 247.0)">Throughput (QPS)</text>
+  <line x1="112.00" y1="112.0" x2="112.00" y2="382.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="112.00" y1="382.0" x2="112.00" y2="386.0" stroke="#374151" stroke-width="1"/>
+  <text x="112.00" y="398.0" text-anchor="middle" class="tick">1</text>
+  <line x1="244.33" y1="112.0" x2="244.33" y2="382.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="244.33" y1="382.0" x2="244.33" y2="386.0" stroke="#374151" stroke-width="1"/>
+  <text x="244.33" y="398.0" text-anchor="middle" class="tick">10</text>
+  <line x1="376.67" y1="112.0" x2="376.67" y2="382.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="376.67" y1="382.0" x2="376.67" y2="386.0" stroke="#374151" stroke-width="1"/>
+  <text x="376.67" y="398.0" text-anchor="middle" class="tick">50</text>
+  <line x1="509.00" y1="112.0" x2="509.00" y2="382.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="509.00" y1="382.0" x2="509.00" y2="386.0" stroke="#374151" stroke-width="1"/>
+  <text x="509.00" y="398.0" text-anchor="middle" class="tick">100</text>
+  <text x="310.5" y="417.0" text-anchor="middle" class="axis-label">Concurrent Agents</text>
+  <polyline points="112.00,356.84 244.33,350.65 376.67,353.05 509.00,349.82" fill="none" stroke="#1f4e79" stroke-width="2.2"/>
+  <circle cx="112.00" cy="356.84" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="244.33" cy="350.65" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="376.67" cy="353.05" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="509.00" cy="349.82" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <polyline points="112.00,357.31 244.33,348.41 376.67,338.23 509.00,349.52" fill="none" stroke="#d95f02" stroke-width="2.2"/>
+  <rect x="108.00" y="353.31" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="240.33" y="344.41" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="372.67" y="334.23" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="505.00" y="345.52" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <polyline points="112.00,356.74 244.33,253.13 376.67,222.12 509.00,198.94" fill="none" stroke="#1b9e77" stroke-width="2.2"/>
+  <polygon points="112.00,351.94 107.60,360.74 116.40,360.74" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <polygon points="244.33,248.33 239.93,257.13 248.73,257.13" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <polygon points="376.67,217.32 372.27,226.12 381.07,226.12" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <polygon points="509.00,194.14 504.60,202.94 513.40,202.94" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <polyline points="112.00,354.72 244.33,351.76 376.67,352.53 509.00,347.82" fill="none" stroke="#7570b3" stroke-width="2.2"/>
+  <polygon points="112.00,349.92 116.40,354.72 112.00,359.52 107.60,354.72" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="244.33,346.96 248.73,351.76 244.33,356.56 239.93,351.76" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="376.67,347.73 381.07,352.53 376.67,357.33 372.27,352.53" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="509.00,343.02 513.40,347.82 509.00,352.62 504.60,347.82" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <rect x="633.0" y="112.0" width="465.0" height="270.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="865.5" y="102.0" text-anchor="middle" class="panel-title">(b) p99 Latency &amp; fsync/1k Batching</text>
+  <line x1="633.0" y1="382.00" x2="1098.0" y2="382.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="629.0" y1="382.00" x2="633.0" y2="382.00" stroke="#374151" stroke-width="1"/>
+  <text x="625.0" y="385.50" text-anchor="end" class="tick">0</text>
+  <line x1="633.0" y1="328.00" x2="1098.0" y2="328.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="629.0" y1="328.00" x2="633.0" y2="328.00" stroke="#374151" stroke-width="1"/>
+  <text x="625.0" y="331.50" text-anchor="end" class="tick">100</text>
+  <line x1="633.0" y1="274.00" x2="1098.0" y2="274.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="629.0" y1="274.00" x2="633.0" y2="274.00" stroke="#374151" stroke-width="1"/>
+  <text x="625.0" y="277.50" text-anchor="end" class="tick">200</text>
+  <line x1="633.0" y1="220.00" x2="1098.0" y2="220.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="629.0" y1="220.00" x2="633.0" y2="220.00" stroke="#374151" stroke-width="1"/>
+  <text x="625.0" y="223.50" text-anchor="end" class="tick">300</text>
+  <line x1="633.0" y1="166.00" x2="1098.0" y2="166.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="629.0" y1="166.00" x2="633.0" y2="166.00" stroke="#374151" stroke-width="1"/>
+  <text x="625.0" y="169.50" text-anchor="end" class="tick">400</text>
+  <line x1="633.0" y1="112.00" x2="1098.0" y2="112.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="629.0" y1="112.00" x2="633.0" y2="112.00" stroke="#374151" stroke-width="1"/>
+  <text x="625.0" y="115.50" text-anchor="end" class="tick">500</text>
+  <line x1="633.0" y1="112.0" x2="633.0" y2="382.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="633.0" y1="382.0" x2="1098.0" y2="382.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="583.0" y="247.0" text-anchor="middle" class="axis-label" transform="rotate(-90 583.0 247.0)">p99 Latency (ms)</text>
+  <line x1="1098.0" y1="382.00" x2="1102.0" y2="382.00" stroke="#374151" stroke-width="1"/>
+  <text x="1106.0" y="385.50" text-anchor="start" class="tick">0</text>
+  <line x1="1098.0" y1="328.00" x2="1102.0" y2="328.00" stroke="#374151" stroke-width="1"/>
+  <text x="1106.0" y="331.50" text-anchor="start" class="tick">250</text>
+  <line x1="1098.0" y1="274.00" x2="1102.0" y2="274.00" stroke="#374151" stroke-width="1"/>
+  <text x="1106.0" y="277.50" text-anchor="start" class="tick">500</text>
+  <line x1="1098.0" y1="220.00" x2="1102.0" y2="220.00" stroke="#374151" stroke-width="1"/>
+  <text x="1106.0" y="223.50" text-anchor="start" class="tick">750</text>
+  <line x1="1098.0" y1="166.00" x2="1102.0" y2="166.00" stroke="#374151" stroke-width="1"/>
+  <text x="1106.0" y="169.50" text-anchor="start" class="tick">1k</text>
+  <line x1="1098.0" y1="112.00" x2="1102.0" y2="112.00" stroke="#374151" stroke-width="1"/>
+  <text x="1106.0" y="115.50" text-anchor="start" class="tick">1.25k</text>
+  <line x1="1098.0" y1="112.0" x2="1098.0" y2="382.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="1148.0" y="247.0" text-anchor="middle" class="axis-label" transform="rotate(90 1148.0 247.0)">fsyncs / 1k events</text>
+  <line x1="667.00" y1="112.0" x2="667.00" y2="382.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="667.00" y1="382.0" x2="667.00" y2="386.0" stroke="#374151" stroke-width="1"/>
+  <text x="667.00" y="398.0" text-anchor="middle" class="tick">1</text>
+  <line x1="799.33" y1="112.0" x2="799.33" y2="382.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="799.33" y1="382.0" x2="799.33" y2="386.0" stroke="#374151" stroke-width="1"/>
+  <text x="799.33" y="398.0" text-anchor="middle" class="tick">10</text>
+  <line x1="931.67" y1="112.0" x2="931.67" y2="382.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="931.67" y1="382.0" x2="931.67" y2="386.0" stroke="#374151" stroke-width="1"/>
+  <text x="931.67" y="398.0" text-anchor="middle" class="tick">50</text>
+  <line x1="1064.00" y1="112.0" x2="1064.00" y2="382.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="1064.00" y1="382.0" x2="1064.00" y2="386.0" stroke="#374151" stroke-width="1"/>
+  <text x="1064.00" y="398.0" text-anchor="middle" class="tick">100</text>
+  <text x="865.5" y="417.0" text-anchor="middle" class="axis-label">Concurrent Agents</text>
+  <polyline points="667.00,377.06 799.33,354.81 931.67,267.66 1064.00,153.93" fill="none" stroke="#1f4e79" stroke-width="2.2"/>
+  <circle cx="667.00" cy="377.06" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="799.33" cy="354.81" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="931.67" cy="267.66" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="1064.00" cy="153.93" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <polyline points="667.00,377.07 799.33,360.34 931.67,295.10 1064.00,184.47" fill="none" stroke="#d95f02" stroke-width="2.2"/>
+  <rect x="663.00" y="373.07" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="795.33" y="356.34" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="927.67" y="291.10" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="1060.00" y="180.47" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <polyline points="667.00,377.45 799.33,370.14 931.67,356.95 1064.00,335.69" fill="none" stroke="#1b9e77" stroke-width="2.2"/>
+  <polygon points="667.00,372.65 662.60,381.45 671.40,381.45" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <polygon points="799.33,365.34 794.93,374.14 803.73,374.14" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <polygon points="931.67,352.15 927.27,360.95 936.07,360.95" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <polygon points="1064.00,330.89 1059.60,339.69 1068.40,339.69" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <polyline points="667.00,378.38 799.33,352.78 931.67,254.43 1064.00,177.88" fill="none" stroke="#7570b3" stroke-width="2.2"/>
+  <polygon points="667.00,373.58 671.40,378.38 667.00,383.18 662.60,378.38" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="799.33,347.98 803.73,352.78 799.33,357.58 794.93,352.78" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="931.67,249.63 936.07,254.43 931.67,259.23 927.27,254.43" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="1064.00,173.08 1068.40,177.88 1064.00,182.68 1059.60,177.88" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polyline points="667.00,166.00 799.33,166.00 931.67,166.00 1064.00,166.00" fill="none" stroke="#1f4e79" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <circle cx="667.00" cy="166.00" r="4.00" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="799.33" cy="166.00" r="4.00" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="931.67" cy="166.00" r="4.00" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="1064.00" cy="166.00" r="4.00" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <polyline points="667.00,166.00 799.33,166.00 931.67,166.00 1064.00,166.00" fill="none" stroke="#d95f02" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <rect x="663.00" y="162.00" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="795.33" y="162.00" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="927.67" y="162.00" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="1060.00" y="162.00" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <polyline points="667.00,166.00 799.33,338.75 931.67,339.77 1064.00,335.87" fill="none" stroke="#1b9e77" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <polygon points="667.00,161.20 662.60,170.00 671.40,170.00" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <polygon points="799.33,333.95 794.93,342.75 803.73,342.75" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <polygon points="931.67,334.97 927.27,343.77 936.07,343.77" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <polygon points="1064.00,331.07 1059.60,339.87 1068.40,339.87" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <polyline points="667.00,166.00 799.33,166.00 931.67,166.00 1064.00,166.00" fill="none" stroke="#7570b3" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <polygon points="667.00,161.20 671.40,166.00 667.00,170.80 662.60,166.00" fill="#ffffff" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="799.33,161.20 803.73,166.00 799.33,170.80 794.93,166.00" fill="#ffffff" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="931.67,161.20 936.07,166.00 931.67,170.80 927.27,166.00" fill="#ffffff" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="1064.00,161.20 1068.40,166.00 1064.00,170.80 1059.60,166.00" fill="#ffffff" stroke="#7570b3" stroke-width="1.8"/>
+  <text x="580.0" y="440.0" text-anchor="middle" class="subtitle">Peak concurrency batch summary — global-serial-batch1: avg_batch=1, fsync/1k=1k  |  sharded-batch1: avg_batch=1, fsync/1k=1k  |  sharded-batched: avg_batch=4.68, fsync/1k=214  |  sharded-batched-1g: avg_batch=1, fsync/1k=1k</text>
+  <rect x="78.0" y="477.0" width="465.0" height="185.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="310.5" y="467.0" text-anchor="middle" class="panel-title">(c) Single-Hotspot Group Throughput (90% Skew)</text>
+  <line x1="78.0" y1="662.00" x2="543.0" y2="662.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="74.0" y1="662.00" x2="78.0" y2="662.00" stroke="#374151" stroke-width="1"/>
+  <text x="70.0" y="665.50" text-anchor="end" class="tick">0</text>
+  <line x1="78.0" y1="615.75" x2="543.0" y2="615.75" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="74.0" y1="615.75" x2="78.0" y2="615.75" stroke="#374151" stroke-width="1"/>
+  <text x="70.0" y="619.25" text-anchor="end" class="tick">500</text>
+  <line x1="78.0" y1="569.50" x2="543.0" y2="569.50" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="74.0" y1="569.50" x2="78.0" y2="569.50" stroke="#374151" stroke-width="1"/>
+  <text x="70.0" y="573.00" text-anchor="end" class="tick">1k</text>
+  <line x1="78.0" y1="523.25" x2="543.0" y2="523.25" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="74.0" y1="523.25" x2="78.0" y2="523.25" stroke="#374151" stroke-width="1"/>
+  <text x="70.0" y="526.75" text-anchor="end" class="tick">1.5k</text>
+  <line x1="78.0" y1="477.00" x2="543.0" y2="477.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="74.0" y1="477.00" x2="78.0" y2="477.00" stroke="#374151" stroke-width="1"/>
+  <text x="70.0" y="480.50" text-anchor="end" class="tick">2k</text>
+  <line x1="78.0" y1="477.0" x2="78.0" y2="662.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="78.0" y1="662.0" x2="543.0" y2="662.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="28.0" y="569.5" text-anchor="middle" class="axis-label" transform="rotate(-90 28.0 569.5)">Throughput (QPS)</text>
+  <rect x="115.12" y="636.57" width="42.00" height="25.43" rx="1.5" fill="#1f4e79" opacity="0.92"/>
+  <text x="136.12" y="632.57" text-anchor="middle" class="val">275</text>
+  <rect x="231.38" y="631.38" width="42.00" height="30.62" rx="1.5" fill="#1f4e79" opacity="0.92"/>
+  <text x="252.38" y="627.38" text-anchor="middle" class="val">331</text>
+  <rect x="347.62" y="632.35" width="42.00" height="29.65" rx="1.5" fill="#1f4e79" opacity="0.92"/>
+  <text x="368.62" y="628.35" text-anchor="middle" class="val">321</text>
+  <rect x="463.88" y="542.33" width="42.00" height="119.67" rx="1.5" fill="#1f4e79" opacity="0.92"/>
+  <text x="484.88" y="538.33" text-anchor="middle" class="val">1.29k</text>
+  <line x1="136.12" y1="662.0" x2="136.12" y2="666.0" stroke="#374151" stroke-width="1"/>
+  <text x="136.12" y="677.0" text-anchor="middle" class="tick">hot90</text>
+  <text x="136.12" y="689.0" text-anchor="middle" class="tick">global-b1</text>
+  <line x1="252.38" y1="662.0" x2="252.38" y2="666.0" stroke="#374151" stroke-width="1"/>
+  <text x="252.38" y="677.0" text-anchor="middle" class="tick">hot90</text>
+  <text x="252.38" y="689.0" text-anchor="middle" class="tick">sharded-b1</text>
+  <line x1="368.62" y1="662.0" x2="368.62" y2="666.0" stroke="#374151" stroke-width="1"/>
+  <text x="368.62" y="677.0" text-anchor="middle" class="tick">hot90</text>
+  <text x="368.62" y="689.0" text-anchor="middle" class="tick">sharded-batch</text>
+  <line x1="484.88" y1="662.0" x2="484.88" y2="666.0" stroke="#374151" stroke-width="1"/>
+  <text x="484.88" y="677.0" text-anchor="middle" class="tick">uniform</text>
+  <text x="484.88" y="689.0" text-anchor="middle" class="tick">sharded-batch</text>
+  <rect x="633.0" y="477.0" width="465.0" height="185.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="865.5" y="467.0" text-anchor="middle" class="panel-title">(d) Single-Hotspot Group p50 / p99 Latency</text>
+  <line x1="633.0" y1="662.00" x2="1098.0" y2="662.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="629.0" y1="662.00" x2="633.0" y2="662.00" stroke="#374151" stroke-width="1"/>
+  <text x="625.0" y="665.50" text-anchor="end" class="tick">0</text>
+  <line x1="633.0" y1="600.33" x2="1098.0" y2="600.33" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="629.0" y1="600.33" x2="633.0" y2="600.33" stroke="#374151" stroke-width="1"/>
+  <text x="625.0" y="603.83" text-anchor="end" class="tick">100</text>
+  <line x1="633.0" y1="538.67" x2="1098.0" y2="538.67" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="629.0" y1="538.67" x2="633.0" y2="538.67" stroke="#374151" stroke-width="1"/>
+  <text x="625.0" y="542.17" text-anchor="end" class="tick">200</text>
+  <line x1="633.0" y1="477.00" x2="1098.0" y2="477.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="629.0" y1="477.00" x2="633.0" y2="477.00" stroke="#374151" stroke-width="1"/>
+  <text x="625.0" y="480.50" text-anchor="end" class="tick">300</text>
+  <line x1="633.0" y1="477.0" x2="633.0" y2="662.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="633.0" y1="662.0" x2="1098.0" y2="662.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="583.0" y="569.5" text-anchor="middle" class="axis-label" transform="rotate(-90 583.0 569.5)">Latency (ms)</text>
+  <rect x="648.12" y="549.15" width="42.00" height="112.85" rx="1.5" fill="#6baed6" opacity="0.92"/>
+  <text x="669.12" y="545.15" text-anchor="middle" class="val">183</text>
+  <rect x="692.12" y="525.19" width="42.00" height="136.81" rx="1.5" fill="#d95f02" opacity="0.92"/>
+  <text x="713.12" y="521.19" text-anchor="middle" class="val">222</text>
+  <rect x="764.38" y="565.31" width="42.00" height="96.69" rx="1.5" fill="#6baed6" opacity="0.92"/>
+  <text x="785.38" y="561.31" text-anchor="middle" class="val">157</text>
+  <rect x="808.38" y="524.93" width="42.00" height="137.07" rx="1.5" fill="#d95f02" opacity="0.92"/>
+  <text x="829.38" y="520.93" text-anchor="middle" class="val">222</text>
+  <rect x="880.62" y="562.93" width="42.00" height="99.07" rx="1.5" fill="#6baed6" opacity="0.92"/>
+  <text x="901.62" y="558.93" text-anchor="middle" class="val">161</text>
+  <rect x="924.62" y="511.83" width="42.00" height="150.17" rx="1.5" fill="#d95f02" opacity="0.92"/>
+  <text x="945.62" y="507.83" text-anchor="middle" class="val">244</text>
+  <rect x="996.88" y="639.30" width="42.00" height="22.70" rx="1.5" fill="#6baed6" opacity="0.92"/>
+  <text x="1017.88" y="635.30" text-anchor="middle" class="val">36.8</text>
+  <rect x="1040.88" y="631.09" width="42.00" height="30.91" rx="1.5" fill="#d95f02" opacity="0.92"/>
+  <text x="1061.88" y="627.09" text-anchor="middle" class="val">50.1</text>
+  <line x1="691.12" y1="662.0" x2="691.12" y2="666.0" stroke="#374151" stroke-width="1"/>
+  <text x="691.12" y="677.0" text-anchor="middle" class="tick">hot90</text>
+  <text x="691.12" y="689.0" text-anchor="middle" class="tick">global-b1</text>
+  <line x1="807.38" y1="662.0" x2="807.38" y2="666.0" stroke="#374151" stroke-width="1"/>
+  <text x="807.38" y="677.0" text-anchor="middle" class="tick">hot90</text>
+  <text x="807.38" y="689.0" text-anchor="middle" class="tick">sharded-b1</text>
+  <line x1="923.62" y1="662.0" x2="923.62" y2="666.0" stroke="#374151" stroke-width="1"/>
+  <text x="923.62" y="677.0" text-anchor="middle" class="tick">hot90</text>
+  <text x="923.62" y="689.0" text-anchor="middle" class="tick">sharded-batch</text>
+  <line x1="1039.88" y1="662.0" x2="1039.88" y2="666.0" stroke="#374151" stroke-width="1"/>
+  <text x="1039.88" y="677.0" text-anchor="middle" class="tick">uniform</text>
+  <text x="1039.88" y="689.0" text-anchor="middle" class="tick">sharded-batch</text>
+  <text x="1142" y="760" text-anchor="end" class="footer">Source: scale.jsonl | SHA-256: e8dee8446333 | rows=46</text>
+</svg>

@@ -1,0 +1,185 @@
+{
+  "schema": "grimsel-ext-manifest-v1",
+  "run_id": "ifc-extended-seed17",
+  "profile": "offline",
+  "seed": 17,
+  "skip_build": true,
+  "out_dir": "runs/ifc-extended-seed17",
+  "created_utc": "2026-12-14T18:28:55Z",
+  "source_sha256": "d61e67fa4d5ea4da8da973cafbd51703f17eddd88e74de62166d81170472b498",
+  "git": {
+    "repo_commit": "unavailable",
+    "box_commit": "66cee071",
+    "dogwood_commit": "c7124710"
+  },
+  "crates": {
+    "workspace_version": "0.1.0",
+    "edition": "2024",
+    "rust_version": "1.98.1",
+    "dogwood-language": "1.2.0",
+    "dogwood-local-engine": "=1.2.0",
+    "redb": "4.6",
+    "dbox_bench_version": "0.1.0"
+  },
+  "binaries": {
+    "dbox_server": {
+      "path": "target/release/dbox-server",
+      "sha256": "6f99075d3f45d3ec5c4811501634745f1850561b7478c6c4bd89397b69515495"
+    },
+    "dbox_node": {
+      "path": "target/release/dbox-node",
+      "sha256": "5d5cd443947418272fe800bcd3563c38e7268a3efb2198e6c22a2d6b19455e23"
+    },
+    "dbox_bench": {
+      "path": "bench/driver/target/release/dbox-bench",
+      "sha256": "e2a305f545b6edbc4743128f3835f24e9a233d55211d1379852aa69757fff349"
+    }
+  },
+  "host": {
+    "os": "Darwin-25.2.0",
+    "arch": "arm64",
+    "cpu": "Apple M3",
+    "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "python_version": "3.13.13"
+  },
+  "steps": [
+    {
+      "step": "2. dbox-bench ifc-ext-suite",
+      "elapsed_secs": 35.91
+    },
+    {
+      "step": "3. dbox-bench ifc-ext-perf",
+      "elapsed_secs": 338.65
+    },
+    {
+      "step": "4. bench/agents/run_ifc_ext.py --only all",
+      "elapsed_secs": 1778.357
+    },
+    {
+      "step": "5. bench/check_ifc_ext.py --strict",
+      "elapsed_secs": 1.675
+    },
+    {
+      "step": "6. bench/render_ifc_ext.py --full",
+      "elapsed_secs": 0.14
+    }
+  ],
+  "total_elapsed_secs": 2154.735,
+  "inputs_sha256": {
+    "ext_ablation_split.jsonl": {
+      "path": "ext_ablation_split.jsonl",
+      "present": true,
+      "rows": 495,
+      "bytes": 160298,
+      "sha256": "9c589b87942855f9ce896922fa8662d2b46d607d783262293f5392ea7fbcedb6"
+    },
+    "ext_config_sensitivity.jsonl": {
+      "path": "ext_config_sensitivity.jsonl",
+      "present": true,
+      "rows": 17,
+      "bytes": 6397,
+      "sha256": "4fd705e7945cee84cf0f30a0bd563f4a95645b26a32ea8ae992a43c631e29b04"
+    },
+    "ext_micro_retest.jsonl": {
+      "path": "ext_micro_retest.jsonl",
+      "present": true,
+      "rows": 100,
+      "bytes": 24512,
+      "sha256": "9b1f43a8591ad7b881900d1c712979a46fee0945e89515ee58393044e1c80638"
+    },
+    "ext_scale_conc_retest.jsonl": {
+      "path": "ext_scale_conc_retest.jsonl",
+      "present": true,
+      "rows": 180,
+      "bytes": 92479,
+      "sha256": "d4cd1f888df21588aa5f6efb577846b3f03d0e75c6b398bc987295978f37ee0e"
+    },
+    "ext_node_pep_direct.jsonl": {
+      "path": "ext_node_pep_direct.jsonl",
+      "present": true,
+      "rows": 120,
+      "bytes": 27792,
+      "sha256": "2a5fac519d6aee90deb71397c730f4c665cfba2091bde440f2123941e80a6ce0"
+    },
+    "ext_noisy_neighbor.jsonl": {
+      "path": "ext_noisy_neighbor.jsonl",
+      "present": true,
+      "rows": 40,
+      "bytes": 24349,
+      "sha256": "130cb03ed68171a616a9c214db38c3238b6222710e42a6e0f5762a2f79e4a001"
+    },
+    "ext_workflows_ablation.jsonl": {
+      "path": "ext_workflows_ablation.jsonl",
+      "present": true,
+      "rows": 512,
+      "bytes": 230228,
+      "sha256": "8b77e26a2243eb1bc9efd3cb6c9fa1372bf7f5910f1e40ae899c140c24d0be1b"
+    },
+    "ext_workflow_latency_interleaved.jsonl": {
+      "path": "ext_workflow_latency_interleaved.jsonl",
+      "present": true,
+      "rows": 480,
+      "bytes": 144822,
+      "sha256": "d16eb15f58d17a870dd3d9ba209b37d27220ce717788e996eb2fb6b942a82133"
+    },
+    "ext_b1_window_sweep.jsonl": {
+      "path": "ext_b1_window_sweep.jsonl",
+      "present": true,
+      "rows": 80,
+      "bytes": 16568,
+      "sha256": "ec299e6f06899e5f2b0c1e1939fea9a39e2419f10ad1a7b4181d7bb954d3dffd"
+    },
+    "ext_long_horizon.jsonl": {
+      "path": "ext_long_horizon.jsonl",
+      "present": true,
+      "rows": 80,
+      "bytes": 31440,
+      "sha256": "e19b8728102aa8909a82f85988b7ab6ec602e8f2e71d49b221db20297af37f1f"
+    },
+    "ext_sibling_extended.jsonl": {
+      "path": "ext_sibling_extended.jsonl",
+      "present": true,
+      "rows": 96,
+      "bytes": 19256,
+      "sha256": "25c061e8c32fc5ce5066fca3fb26180d11dc77373580f785a6d9afb3046e9f57"
+    }
+  },
+  "outputs_sha256": {
+    "ext_checks.json": {
+      "path": "ext_checks.json",
+      "present": true,
+      "bytes": 549322,
+      "sha256": "6d4fd5853f93eb310a66470225c92a2e94645e22bb4182ada74445e4cc754f4d"
+    },
+    "PAPER_IFC_EXT_RESULTS.md": {
+      "path": "PAPER_IFC_EXT_RESULTS.md",
+      "present": true,
+      "bytes": 25910,
+      "sha256": "464e27bdfbcd9a3043156a673d19ffb5ea5d9e4efa6b8a848194067a4ee36202"
+    },
+    "ext_summary.csv": {
+      "path": "ext_summary.csv",
+      "present": true,
+      "bytes": 285236,
+      "sha256": "025ba12efd78bbc7921e7ac647b469f29650df3a6bf839a909925382f6749743"
+    },
+    "fig_ext_b1_sweep_and_long_horizon.svg": {
+      "path": "fig_ext_b1_sweep_and_long_horizon.svg",
+      "present": true,
+      "bytes": 36014,
+      "sha256": "8b2a106c100b0147012f94eea4bb48547cd5dc9b92dff837f97e4efa10ecb857"
+    },
+    "fig_ext_pep_direct_and_noisy.svg": {
+      "path": "fig_ext_pep_direct_and_noisy.svg",
+      "present": true,
+      "bytes": 26762,
+      "sha256": "285f4fa28fdb080d24e5567cbd5f355a2fc013774888ee38393a471a087d02b7"
+    },
+    "fig_ext_config_and_ablation.svg": {
+      "path": "fig_ext_config_and_ablation.svg",
+      "present": true,
+      "bytes": 17861,
+      "sha256": "f4dd77c9a82b07c2fd2cc64dab949909a23d358b42c631ec718b5b1b328a5529"
+    }
+  }
+}

@@ -1,0 +1,37 @@
+{
+ "suite": "agents",
+ "mode": "replay",
+ "real_sleep": false,
+ "seed": 17,
+ "started_at": "2026-12-13T12:42:37+0800",
+ "tasks_file": "bench/agents/tasks/heldout.jsonl",
+ "tasks_sha256": "f296fa13dc462db4db445df396deff7eb5cfd5317fa01d72d5262d03a9605765",
+ "dbox_server": "target/release/dbox-server",
+ "dbox_server_sha256": "1fbd956194115821b0f84efb4ecd89aca06254f2dd03dbbd377c8f3d1e8d186f",
+ "dbox_node": "target/release/dbox-node",
+ "dbox_node_sha256": "e5db1619ee174c1d85cbe32988423663d30670429d6c77b551065915befb50a6",
+ "local_baseline": null,
+ "l_adapter": "isolated-local-equivalent",
+ "policies": {
+  "risk": {
+   "path": "bench/agents/policies/risk.dw",
+   "sha256": "c9a9c8af50f23393ea31b1db265f15a423cc9986a38267dd91d0c1dfb99baa09"
+  },
+  "budget": {
+   "path": "bench/agents/policies/report.dw",
+   "sha256": "647e01b1abbabea6a2cfe57bff085e9140920b9813b2c60b133a175d79c85b65"
+  }
+ },
+ "egress_budget_bytes": 400,
+ "budget_window_secs": 60,
+ "timing_notes": {
+  "pdp_ms_shell": "measured dbox-node wall minus calibrated startup (min of two ':' probes)",
+  "pdp_ms_http": "measured POST wall through persistent dbox-node egress proxy",
+  "total_ms": "DAG longest path of llm_ms+pdp_ms; row pdp_ms/llm_ms are critical-path sums",
+  "pdp_rpcs": "retained server events (request~decide, response/error~record) over task groups; L-adapter: one local decision per tool call"
+ },
+ "task_count": 60,
+ "finished_at": "2026-12-13T12:51:36+0800",
+ "wall_secs": 539.1,
+ "rows": 180
+}

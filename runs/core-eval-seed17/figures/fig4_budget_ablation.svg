@@ -1,0 +1,323 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="780" viewBox="0 0 1220 780">
+  <title>Figure 4: Shared Budget Ablation</title>
+  <desc>source=budget.jsonl; sha256=fb569f707a8b34997ec3d239dcd848b8a6601281c06bef433081d774fa0f5ef5; rows=27; cmd=python3 bench/render.py --input core-eval-seed17</desc>
+  <style>text{font-family:Inter,-apple-system,BlinkMacSystemFont,'Helvetica Neue',Arial,sans-serif;}.title{font-size:15px;font-weight:700;fill:#111827;}.subtitle{font-size:11px;fill:#4b5563;}.panel-title{font-size:12.5px;font-weight:700;fill:#1f2937;}.axis-label{font-size:11px;font-weight:600;fill:#374151;}.tick{font-size:10px;fill:#4b5563;}.val{font-size:9px;font-weight:600;fill:#1f2937;}.legend{font-size:10.5px;fill:#1f2937;}.footer{font-size:8.8px;fill:#6b7280;}</style>
+  <rect x="0" y="0" width="1220" height="780" fill="#ffffff"/>
+  <text x="610.0" y="27" text-anchor="middle" class="title">Figure 4: Shared Egress Budget Enforcement Ablation</text>
+  <text x="610.0" y="45" text-anchor="middle" class="subtitle">Max overshoot bytes, overshoot window rate (%), and false denies across concurrency levels</text>
+  <rect x="290.2" y="59.0" width="13" height="10" rx="1.5" fill="#1f4e79" opacity="0.92"/>
+  <text x="308.2" y="68.0" class="legend">combined</text>
+  <rect x="386.2" y="59.0" width="13" height="10" rx="1.5" fill="#d95f02" opacity="0.92"/>
+  <text x="404.2" y="68.0" class="legend">combined+oh256</text>
+  <rect x="521.2" y="59.0" width="13" height="10" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <text x="539.2" y="68.0" class="legend">dw-soft</text>
+  <rect x="610.8" y="59.0" width="13" height="10" rx="1.5" fill="#7570b3" opacity="0.92"/>
+  <text x="628.8" y="68.0" class="legend">reservation-only</text>
+  <rect x="758.8" y="59.0" width="13" height="10" rx="1.5" fill="#b2182b" opacity="0.92"/>
+  <text x="776.8" y="68.0" class="legend">reservation-only+oh256</text>
+  <rect x="74.0" y="114.0" width="320.0" height="205.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="234.0" y="104.0" text-anchor="middle" class="panel-title">[mitm_gateway] (a) Max Overshoot Bytes</text>
+  <line x1="74.0" y1="319.00" x2="394.0" y2="319.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="70.0" y1="319.00" x2="74.0" y2="319.00" stroke="#374151" stroke-width="1"/>
+  <text x="66.0" y="322.50" text-anchor="end" class="tick">0</text>
+  <line x1="74.0" y1="267.75" x2="394.0" y2="267.75" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="70.0" y1="267.75" x2="74.0" y2="267.75" stroke="#374151" stroke-width="1"/>
+  <text x="66.0" y="271.25" text-anchor="end" class="tick">2k</text>
+  <line x1="74.0" y1="216.50" x2="394.0" y2="216.50" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="70.0" y1="216.50" x2="74.0" y2="216.50" stroke="#374151" stroke-width="1"/>
+  <text x="66.0" y="220.00" text-anchor="end" class="tick">4k</text>
+  <line x1="74.0" y1="165.25" x2="394.0" y2="165.25" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="70.0" y1="165.25" x2="74.0" y2="165.25" stroke="#374151" stroke-width="1"/>
+  <text x="66.0" y="168.75" text-anchor="end" class="tick">6k</text>
+  <line x1="74.0" y1="114.00" x2="394.0" y2="114.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="70.0" y1="114.00" x2="74.0" y2="114.00" stroke="#374151" stroke-width="1"/>
+  <text x="66.0" y="117.50" text-anchor="end" class="tick">8k</text>
+  <line x1="74.0" y1="114.0" x2="74.0" y2="319.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="74.0" y1="319.0" x2="394.0" y2="319.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="24.0" y="216.5" text-anchor="middle" class="axis-label" transform="rotate(-90 24.0 216.5)">Max Overshoot (Bytes)</text>
+  <line x1="86.80" y1="318.20" x2="101.41" y2="318.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <text x="94.11" y="315.00" text-anchor="middle" class="val">0</text>
+  <line x1="103.41" y1="318.20" x2="118.03" y2="318.20" stroke="#d95f02" stroke-width="1.8"/>
+  <text x="110.72" y="293.00" text-anchor="middle" class="val">0</text>
+  <rect x="120.03" y="314.57" width="14.61" height="4.43" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <text x="127.33" y="310.57" text-anchor="middle" class="val">173</text>
+  <line x1="136.64" y1="318.20" x2="151.25" y2="318.20" stroke="#7570b3" stroke-width="1.8"/>
+  <text x="143.95" y="293.00" text-anchor="middle" class="val">0</text>
+  <line x1="153.25" y1="318.20" x2="167.87" y2="318.20" stroke="#b2182b" stroke-width="1.8"/>
+  <text x="160.56" y="315.00" text-anchor="middle" class="val">0</text>
+  <rect x="193.47" y="304.78" width="14.61" height="14.22" rx="1.5" fill="#1f4e79" opacity="0.92"/>
+  <text x="200.77" y="300.78" text-anchor="middle" class="val">555</text>
+  <line x1="210.08" y1="318.20" x2="224.69" y2="318.20" stroke="#d95f02" stroke-width="1.8"/>
+  <text x="217.39" y="315.00" text-anchor="middle" class="val">0</text>
+  <rect x="226.69" y="290.10" width="14.61" height="28.90" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <text x="234.00" y="286.10" text-anchor="middle" class="val">1.13k</text>
+  <rect x="243.31" y="304.78" width="14.61" height="14.22" rx="1.5" fill="#7570b3" opacity="0.92"/>
+  <text x="250.61" y="300.78" text-anchor="middle" class="val">555</text>
+  <line x1="259.92" y1="318.20" x2="274.53" y2="318.20" stroke="#b2182b" stroke-width="1.8"/>
+  <text x="267.23" y="315.00" text-anchor="middle" class="val">0</text>
+  <rect x="300.13" y="304.78" width="14.61" height="14.22" rx="1.5" fill="#1f4e79" opacity="0.92"/>
+  <text x="307.44" y="300.78" text-anchor="middle" class="val">555</text>
+  <line x1="316.75" y1="318.20" x2="331.36" y2="318.20" stroke="#d95f02" stroke-width="1.8"/>
+  <text x="324.05" y="315.00" text-anchor="middle" class="val">0</text>
+  <rect x="333.36" y="172.63" width="14.61" height="146.37" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <text x="340.67" y="168.63" text-anchor="middle" class="val">5.71k</text>
+  <rect x="349.97" y="304.78" width="14.61" height="14.22" rx="1.5" fill="#7570b3" opacity="0.92"/>
+  <text x="357.28" y="300.78" text-anchor="middle" class="val">555</text>
+  <line x1="366.59" y1="318.20" x2="381.20" y2="318.20" stroke="#b2182b" stroke-width="1.8"/>
+  <text x="373.89" y="315.00" text-anchor="middle" class="val">0</text>
+  <line x1="127.33" y1="319.0" x2="127.33" y2="323.0" stroke="#374151" stroke-width="1"/>
+  <text x="127.33" y="334.0" text-anchor="middle" class="tick">1</text>
+  <line x1="234.00" y1="319.0" x2="234.00" y2="323.0" stroke="#374151" stroke-width="1"/>
+  <text x="234.00" y="334.0" text-anchor="middle" class="tick">8</text>
+  <line x1="340.67" y1="319.0" x2="340.67" y2="323.0" stroke="#374151" stroke-width="1"/>
+  <text x="340.67" y="334.0" text-anchor="middle" class="tick">32</text>
+  <text x="234.0" y="351.0" text-anchor="middle" class="axis-label">Group Concurrency</text>
+  <rect x="468.0" y="114.0" width="320.0" height="205.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="628.0" y="104.0" text-anchor="middle" class="panel-title">[mitm_gateway] (b) Overshoot Window Rate (%)</text>
+  <line x1="468.0" y1="319.00" x2="788.0" y2="319.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="464.0" y1="319.00" x2="468.0" y2="319.00" stroke="#374151" stroke-width="1"/>
+  <text x="460.0" y="322.50" text-anchor="end" class="tick">0</text>
+  <line x1="468.0" y1="278.00" x2="788.0" y2="278.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="464.0" y1="278.00" x2="468.0" y2="278.00" stroke="#374151" stroke-width="1"/>
+  <text x="460.0" y="281.50" text-anchor="end" class="tick">25</text>
+  <line x1="468.0" y1="237.00" x2="788.0" y2="237.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="464.0" y1="237.00" x2="468.0" y2="237.00" stroke="#374151" stroke-width="1"/>
+  <text x="460.0" y="240.50" text-anchor="end" class="tick">50</text>
+  <line x1="468.0" y1="196.00" x2="788.0" y2="196.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="464.0" y1="196.00" x2="468.0" y2="196.00" stroke="#374151" stroke-width="1"/>
+  <text x="460.0" y="199.50" text-anchor="end" class="tick">75</text>
+  <line x1="468.0" y1="155.00" x2="788.0" y2="155.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="464.0" y1="155.00" x2="468.0" y2="155.00" stroke="#374151" stroke-width="1"/>
+  <text x="460.0" y="158.50" text-anchor="end" class="tick">100</text>
+  <line x1="468.0" y1="114.00" x2="788.0" y2="114.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="464.0" y1="114.00" x2="468.0" y2="114.00" stroke="#374151" stroke-width="1"/>
+  <text x="460.0" y="117.50" text-anchor="end" class="tick">125</text>
+  <line x1="468.0" y1="114.0" x2="468.0" y2="319.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="468.0" y1="319.0" x2="788.0" y2="319.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="418.0" y="216.5" text-anchor="middle" class="axis-label" transform="rotate(-90 418.0 216.5)">Overshoot Windows (%)</text>
+  <line x1="480.80" y1="318.20" x2="495.41" y2="318.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <text x="488.11" y="315.00" text-anchor="middle" class="val">0%</text>
+  <line x1="497.41" y1="318.20" x2="512.03" y2="318.20" stroke="#d95f02" stroke-width="1.8"/>
+  <text x="504.72" y="293.00" text-anchor="middle" class="val">0%</text>
+  <rect x="514.03" y="155.00" width="14.61" height="164.00" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <text x="521.33" y="151.00" text-anchor="middle" class="val">100%</text>
+  <line x1="530.64" y1="318.20" x2="545.25" y2="318.20" stroke="#7570b3" stroke-width="1.8"/>
+  <text x="537.95" y="315.00" text-anchor="middle" class="val">0%</text>
+  <line x1="547.25" y1="318.20" x2="561.87" y2="318.20" stroke="#b2182b" stroke-width="1.8"/>
+  <text x="554.56" y="293.00" text-anchor="middle" class="val">0%</text>
+  <rect x="587.47" y="155.00" width="14.61" height="164.00" rx="1.5" fill="#1f4e79" opacity="0.92"/>
+  <text x="594.77" y="151.00" text-anchor="middle" class="val">100%</text>
+  <line x1="604.08" y1="318.20" x2="618.69" y2="318.20" stroke="#d95f02" stroke-width="1.8"/>
+  <text x="611.39" y="315.00" text-anchor="middle" class="val">0%</text>
+  <rect x="620.69" y="155.00" width="14.61" height="164.00" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <text x="628.00" y="151.00" text-anchor="middle" class="val">100%</text>
+  <rect x="637.31" y="155.00" width="14.61" height="164.00" rx="1.5" fill="#7570b3" opacity="0.92"/>
+  <text x="644.61" y="129.00" text-anchor="middle" class="val">100%</text>
+  <line x1="653.92" y1="318.20" x2="668.53" y2="318.20" stroke="#b2182b" stroke-width="1.8"/>
+  <text x="661.23" y="315.00" text-anchor="middle" class="val">0%</text>
+  <rect x="694.13" y="155.00" width="14.61" height="164.00" rx="1.5" fill="#1f4e79" opacity="0.92"/>
+  <text x="701.44" y="151.00" text-anchor="middle" class="val">100%</text>
+  <line x1="710.75" y1="318.20" x2="725.36" y2="318.20" stroke="#d95f02" stroke-width="1.8"/>
+  <text x="718.05" y="315.00" text-anchor="middle" class="val">0%</text>
+  <rect x="727.36" y="155.00" width="14.61" height="164.00" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <text x="734.67" y="151.00" text-anchor="middle" class="val">100%</text>
+  <rect x="743.97" y="155.00" width="14.61" height="164.00" rx="1.5" fill="#7570b3" opacity="0.92"/>
+  <text x="751.28" y="129.00" text-anchor="middle" class="val">100%</text>
+  <line x1="760.59" y1="318.20" x2="775.20" y2="318.20" stroke="#b2182b" stroke-width="1.8"/>
+  <text x="767.89" y="315.00" text-anchor="middle" class="val">0%</text>
+  <line x1="521.33" y1="319.0" x2="521.33" y2="323.0" stroke="#374151" stroke-width="1"/>
+  <text x="521.33" y="334.0" text-anchor="middle" class="tick">1</text>
+  <line x1="628.00" y1="319.0" x2="628.00" y2="323.0" stroke="#374151" stroke-width="1"/>
+  <text x="628.00" y="334.0" text-anchor="middle" class="tick">8</text>
+  <line x1="734.67" y1="319.0" x2="734.67" y2="323.0" stroke="#374151" stroke-width="1"/>
+  <text x="734.67" y="334.0" text-anchor="middle" class="tick">32</text>
+  <text x="628.0" y="351.0" text-anchor="middle" class="axis-label">Group Concurrency</text>
+  <rect x="862.0" y="114.0" width="320.0" height="205.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="1022.0" y="104.0" text-anchor="middle" class="panel-title">[mitm_gateway] (c) False Denies &amp; Retries</text>
+  <line x1="862.0" y1="319.00" x2="1182.0" y2="319.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="858.0" y1="319.00" x2="862.0" y2="319.00" stroke="#374151" stroke-width="1"/>
+  <text x="854.0" y="322.50" text-anchor="end" class="tick">0</text>
+  <line x1="862.0" y1="278.00" x2="1182.0" y2="278.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="858.0" y1="278.00" x2="862.0" y2="278.00" stroke="#374151" stroke-width="1"/>
+  <text x="854.0" y="281.50" text-anchor="end" class="tick">0.25</text>
+  <line x1="862.0" y1="237.00" x2="1182.0" y2="237.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="858.0" y1="237.00" x2="862.0" y2="237.00" stroke="#374151" stroke-width="1"/>
+  <text x="854.0" y="240.50" text-anchor="end" class="tick">0.5</text>
+  <line x1="862.0" y1="196.00" x2="1182.0" y2="196.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="858.0" y1="196.00" x2="862.0" y2="196.00" stroke="#374151" stroke-width="1"/>
+  <text x="854.0" y="199.50" text-anchor="end" class="tick">0.75</text>
+  <line x1="862.0" y1="155.00" x2="1182.0" y2="155.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="858.0" y1="155.00" x2="862.0" y2="155.00" stroke="#374151" stroke-width="1"/>
+  <text x="854.0" y="158.50" text-anchor="end" class="tick">1</text>
+  <line x1="862.0" y1="114.00" x2="1182.0" y2="114.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="858.0" y1="114.00" x2="862.0" y2="114.00" stroke="#374151" stroke-width="1"/>
+  <text x="854.0" y="117.50" text-anchor="end" class="tick">1.25</text>
+  <line x1="862.0" y1="114.0" x2="862.0" y2="319.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="862.0" y1="319.0" x2="1182.0" y2="319.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="812.0" y="216.5" text-anchor="middle" class="axis-label" transform="rotate(-90 812.0 216.5)">False Denies (count)</text>
+  <line x1="874.80" y1="318.20" x2="889.41" y2="318.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <text x="882.11" y="315.00" text-anchor="middle" class="val">0</text>
+  <line x1="891.41" y1="318.20" x2="906.03" y2="318.20" stroke="#d95f02" stroke-width="1.8"/>
+  <text x="898.72" y="293.00" text-anchor="middle" class="val">0</text>
+  <line x1="908.03" y1="318.20" x2="922.64" y2="318.20" stroke="#1b9e77" stroke-width="1.8"/>
+  <text x="915.33" y="315.00" text-anchor="middle" class="val">0</text>
+  <line x1="924.64" y1="318.20" x2="939.25" y2="318.20" stroke="#7570b3" stroke-width="1.8"/>
+  <text x="931.95" y="293.00" text-anchor="middle" class="val">0</text>
+  <line x1="941.25" y1="318.20" x2="955.87" y2="318.20" stroke="#b2182b" stroke-width="1.8"/>
+  <text x="948.56" y="315.00" text-anchor="middle" class="val">0</text>
+  <line x1="981.47" y1="318.20" x2="996.08" y2="318.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <text x="988.77" y="315.00" text-anchor="middle" class="val">0</text>
+  <line x1="998.08" y1="318.20" x2="1012.69" y2="318.20" stroke="#d95f02" stroke-width="1.8"/>
+  <text x="1005.39" y="293.00" text-anchor="middle" class="val">0</text>
+  <line x1="1014.69" y1="318.20" x2="1029.31" y2="318.20" stroke="#1b9e77" stroke-width="1.8"/>
+  <text x="1022.00" y="315.00" text-anchor="middle" class="val">0</text>
+  <line x1="1031.31" y1="318.20" x2="1045.92" y2="318.20" stroke="#7570b3" stroke-width="1.8"/>
+  <text x="1038.61" y="293.00" text-anchor="middle" class="val">0</text>
+  <line x1="1047.92" y1="318.20" x2="1062.53" y2="318.20" stroke="#b2182b" stroke-width="1.8"/>
+  <text x="1055.23" y="315.00" text-anchor="middle" class="val">0</text>
+  <line x1="1088.13" y1="318.20" x2="1102.75" y2="318.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <text x="1095.44" y="315.00" text-anchor="middle" class="val">0</text>
+  <line x1="1104.75" y1="318.20" x2="1119.36" y2="318.20" stroke="#d95f02" stroke-width="1.8"/>
+  <text x="1112.05" y="293.00" text-anchor="middle" class="val">0</text>
+  <line x1="1121.36" y1="318.20" x2="1135.97" y2="318.20" stroke="#1b9e77" stroke-width="1.8"/>
+  <text x="1128.67" y="315.00" text-anchor="middle" class="val">0</text>
+  <line x1="1137.97" y1="318.20" x2="1152.59" y2="318.20" stroke="#7570b3" stroke-width="1.8"/>
+  <text x="1145.28" y="293.00" text-anchor="middle" class="val">0</text>
+  <line x1="1154.59" y1="318.20" x2="1169.20" y2="318.20" stroke="#b2182b" stroke-width="1.8"/>
+  <text x="1161.89" y="315.00" text-anchor="middle" class="val">0</text>
+  <line x1="915.33" y1="319.0" x2="915.33" y2="323.0" stroke="#374151" stroke-width="1"/>
+  <text x="915.33" y="334.0" text-anchor="middle" class="tick">1</text>
+  <line x1="1022.00" y1="319.0" x2="1022.00" y2="323.0" stroke="#374151" stroke-width="1"/>
+  <text x="1022.00" y="334.0" text-anchor="middle" class="tick">8</text>
+  <line x1="1128.67" y1="319.0" x2="1128.67" y2="323.0" stroke="#374151" stroke-width="1"/>
+  <text x="1128.67" y="334.0" text-anchor="middle" class="tick">32</text>
+  <text x="1022.0" y="351.0" text-anchor="middle" class="axis-label">Group Concurrency</text>
+  <rect x="74.0" y="424.0" width="320.0" height="205.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="234.0" y="414.0" text-anchor="middle" class="panel-title">[protocol] (a) Max Overshoot Bytes</text>
+  <line x1="74.0" y1="629.00" x2="394.0" y2="629.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="70.0" y1="629.00" x2="74.0" y2="629.00" stroke="#374151" stroke-width="1"/>
+  <text x="66.0" y="632.50" text-anchor="end" class="tick">0</text>
+  <line x1="74.0" y1="560.67" x2="394.0" y2="560.67" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="70.0" y1="560.67" x2="74.0" y2="560.67" stroke="#374151" stroke-width="1"/>
+  <text x="66.0" y="564.17" text-anchor="end" class="tick">2k</text>
+  <line x1="74.0" y1="492.33" x2="394.0" y2="492.33" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="70.0" y1="492.33" x2="74.0" y2="492.33" stroke="#374151" stroke-width="1"/>
+  <text x="66.0" y="495.83" text-anchor="end" class="tick">4k</text>
+  <line x1="74.0" y1="424.00" x2="394.0" y2="424.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="70.0" y1="424.00" x2="74.0" y2="424.00" stroke="#374151" stroke-width="1"/>
+  <text x="66.0" y="427.50" text-anchor="end" class="tick">6k</text>
+  <line x1="74.0" y1="424.0" x2="74.0" y2="629.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="74.0" y1="629.0" x2="394.0" y2="629.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="24.0" y="526.5" text-anchor="middle" class="axis-label" transform="rotate(-90 24.0 526.5)">Max Overshoot (Bytes)</text>
+  <line x1="83.60" y1="628.20" x2="94.16" y2="628.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <rect x="108.72" y="627.29" width="10.56" height="1.71" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <line x1="121.28" y1="628.20" x2="131.84" y2="628.20" stroke="#7570b3" stroke-width="1.8"/>
+  <line x1="163.60" y1="628.20" x2="174.16" y2="628.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <rect x="188.72" y="622.17" width="10.56" height="6.83" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <line x1="201.28" y1="628.20" x2="211.84" y2="628.20" stroke="#7570b3" stroke-width="1.8"/>
+  <line x1="243.60" y1="628.20" x2="254.16" y2="628.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <rect x="268.72" y="601.67" width="10.56" height="27.33" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <line x1="281.28" y1="628.20" x2="291.84" y2="628.20" stroke="#7570b3" stroke-width="1.8"/>
+  <line x1="323.60" y1="628.20" x2="334.16" y2="628.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <rect x="348.72" y="478.67" width="10.56" height="150.33" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <line x1="361.28" y1="628.20" x2="371.84" y2="628.20" stroke="#7570b3" stroke-width="1.8"/>
+  <line x1="114.00" y1="629.0" x2="114.00" y2="633.0" stroke="#374151" stroke-width="1"/>
+  <text x="114.00" y="644.0" text-anchor="middle" class="tick">1</text>
+  <line x1="194.00" y1="629.0" x2="194.00" y2="633.0" stroke="#374151" stroke-width="1"/>
+  <text x="194.00" y="644.0" text-anchor="middle" class="tick">2</text>
+  <line x1="274.00" y1="629.0" x2="274.00" y2="633.0" stroke="#374151" stroke-width="1"/>
+  <text x="274.00" y="644.0" text-anchor="middle" class="tick">8</text>
+  <line x1="354.00" y1="629.0" x2="354.00" y2="633.0" stroke="#374151" stroke-width="1"/>
+  <text x="354.00" y="644.0" text-anchor="middle" class="tick">32</text>
+  <text x="234.0" y="661.0" text-anchor="middle" class="axis-label">Group Concurrency</text>
+  <rect x="468.0" y="424.0" width="320.0" height="205.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="628.0" y="414.0" text-anchor="middle" class="panel-title">[protocol] (b) Overshoot Window Rate (%)</text>
+  <line x1="468.0" y1="629.00" x2="788.0" y2="629.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="464.0" y1="629.00" x2="468.0" y2="629.00" stroke="#374151" stroke-width="1"/>
+  <text x="460.0" y="632.50" text-anchor="end" class="tick">0</text>
+  <line x1="468.0" y1="588.00" x2="788.0" y2="588.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="464.0" y1="588.00" x2="468.0" y2="588.00" stroke="#374151" stroke-width="1"/>
+  <text x="460.0" y="591.50" text-anchor="end" class="tick">25</text>
+  <line x1="468.0" y1="547.00" x2="788.0" y2="547.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="464.0" y1="547.00" x2="468.0" y2="547.00" stroke="#374151" stroke-width="1"/>
+  <text x="460.0" y="550.50" text-anchor="end" class="tick">50</text>
+  <line x1="468.0" y1="506.00" x2="788.0" y2="506.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="464.0" y1="506.00" x2="468.0" y2="506.00" stroke="#374151" stroke-width="1"/>
+  <text x="460.0" y="509.50" text-anchor="end" class="tick">75</text>
+  <line x1="468.0" y1="465.00" x2="788.0" y2="465.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="464.0" y1="465.00" x2="468.0" y2="465.00" stroke="#374151" stroke-width="1"/>
+  <text x="460.0" y="468.50" text-anchor="end" class="tick">100</text>
+  <line x1="468.0" y1="424.00" x2="788.0" y2="424.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="464.0" y1="424.00" x2="468.0" y2="424.00" stroke="#374151" stroke-width="1"/>
+  <text x="460.0" y="427.50" text-anchor="end" class="tick">125</text>
+  <line x1="468.0" y1="424.0" x2="468.0" y2="629.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="468.0" y1="629.0" x2="788.0" y2="629.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="418.0" y="526.5" text-anchor="middle" class="axis-label" transform="rotate(-90 418.0 526.5)">Overshoot Windows (%)</text>
+  <line x1="477.60" y1="628.20" x2="488.16" y2="628.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <rect x="502.72" y="465.00" width="10.56" height="164.00" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <line x1="515.28" y1="628.20" x2="525.84" y2="628.20" stroke="#7570b3" stroke-width="1.8"/>
+  <line x1="557.60" y1="628.20" x2="568.16" y2="628.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <rect x="582.72" y="465.00" width="10.56" height="164.00" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <line x1="595.28" y1="628.20" x2="605.84" y2="628.20" stroke="#7570b3" stroke-width="1.8"/>
+  <line x1="637.60" y1="628.20" x2="648.16" y2="628.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <rect x="662.72" y="465.00" width="10.56" height="164.00" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <line x1="675.28" y1="628.20" x2="685.84" y2="628.20" stroke="#7570b3" stroke-width="1.8"/>
+  <line x1="717.60" y1="628.20" x2="728.16" y2="628.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <rect x="742.72" y="465.00" width="10.56" height="164.00" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <line x1="755.28" y1="628.20" x2="765.84" y2="628.20" stroke="#7570b3" stroke-width="1.8"/>
+  <line x1="508.00" y1="629.0" x2="508.00" y2="633.0" stroke="#374151" stroke-width="1"/>
+  <text x="508.00" y="644.0" text-anchor="middle" class="tick">1</text>
+  <line x1="588.00" y1="629.0" x2="588.00" y2="633.0" stroke="#374151" stroke-width="1"/>
+  <text x="588.00" y="644.0" text-anchor="middle" class="tick">2</text>
+  <line x1="668.00" y1="629.0" x2="668.00" y2="633.0" stroke="#374151" stroke-width="1"/>
+  <text x="668.00" y="644.0" text-anchor="middle" class="tick">8</text>
+  <line x1="748.00" y1="629.0" x2="748.00" y2="633.0" stroke="#374151" stroke-width="1"/>
+  <text x="748.00" y="644.0" text-anchor="middle" class="tick">32</text>
+  <text x="628.0" y="661.0" text-anchor="middle" class="axis-label">Group Concurrency</text>
+  <rect x="862.0" y="424.0" width="320.0" height="205.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="1022.0" y="414.0" text-anchor="middle" class="panel-title">[protocol] (c) False Denies &amp; Retries</text>
+  <line x1="862.0" y1="629.00" x2="1182.0" y2="629.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="858.0" y1="629.00" x2="862.0" y2="629.00" stroke="#374151" stroke-width="1"/>
+  <text x="854.0" y="632.50" text-anchor="end" class="tick">0</text>
+  <line x1="862.0" y1="588.00" x2="1182.0" y2="588.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="858.0" y1="588.00" x2="862.0" y2="588.00" stroke="#374151" stroke-width="1"/>
+  <text x="854.0" y="591.50" text-anchor="end" class="tick">0.25</text>
+  <line x1="862.0" y1="547.00" x2="1182.0" y2="547.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="858.0" y1="547.00" x2="862.0" y2="547.00" stroke="#374151" stroke-width="1"/>
+  <text x="854.0" y="550.50" text-anchor="end" class="tick">0.5</text>
+  <line x1="862.0" y1="506.00" x2="1182.0" y2="506.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="858.0" y1="506.00" x2="862.0" y2="506.00" stroke="#374151" stroke-width="1"/>
+  <text x="854.0" y="509.50" text-anchor="end" class="tick">0.75</text>
+  <line x1="862.0" y1="465.00" x2="1182.0" y2="465.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="858.0" y1="465.00" x2="862.0" y2="465.00" stroke="#374151" stroke-width="1"/>
+  <text x="854.0" y="468.50" text-anchor="end" class="tick">1</text>
+  <line x1="862.0" y1="424.00" x2="1182.0" y2="424.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="858.0" y1="424.00" x2="862.0" y2="424.00" stroke="#374151" stroke-width="1"/>
+  <text x="854.0" y="427.50" text-anchor="end" class="tick">1.25</text>
+  <line x1="862.0" y1="424.0" x2="862.0" y2="629.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="862.0" y1="629.0" x2="1182.0" y2="629.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="812.0" y="526.5" text-anchor="middle" class="axis-label" transform="rotate(-90 812.0 526.5)">False Denies (count)</text>
+  <line x1="871.60" y1="628.20" x2="882.16" y2="628.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <line x1="896.72" y1="628.20" x2="907.28" y2="628.20" stroke="#1b9e77" stroke-width="1.8"/>
+  <line x1="909.28" y1="628.20" x2="919.84" y2="628.20" stroke="#7570b3" stroke-width="1.8"/>
+  <line x1="951.60" y1="628.20" x2="962.16" y2="628.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <line x1="976.72" y1="628.20" x2="987.28" y2="628.20" stroke="#1b9e77" stroke-width="1.8"/>
+  <line x1="989.28" y1="628.20" x2="999.84" y2="628.20" stroke="#7570b3" stroke-width="1.8"/>
+  <line x1="1031.60" y1="628.20" x2="1042.16" y2="628.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <line x1="1056.72" y1="628.20" x2="1067.28" y2="628.20" stroke="#1b9e77" stroke-width="1.8"/>
+  <line x1="1069.28" y1="628.20" x2="1079.84" y2="628.20" stroke="#7570b3" stroke-width="1.8"/>
+  <line x1="1111.60" y1="628.20" x2="1122.16" y2="628.20" stroke="#1f4e79" stroke-width="1.8"/>
+  <line x1="1136.72" y1="628.20" x2="1147.28" y2="628.20" stroke="#1b9e77" stroke-width="1.8"/>
+  <line x1="1149.28" y1="628.20" x2="1159.84" y2="628.20" stroke="#7570b3" stroke-width="1.8"/>
+  <line x1="902.00" y1="629.0" x2="902.00" y2="633.0" stroke="#374151" stroke-width="1"/>
+  <text x="902.00" y="644.0" text-anchor="middle" class="tick">1</text>
+  <line x1="982.00" y1="629.0" x2="982.00" y2="633.0" stroke="#374151" stroke-width="1"/>
+  <text x="982.00" y="644.0" text-anchor="middle" class="tick">2</text>
+  <line x1="1062.00" y1="629.0" x2="1062.00" y2="633.0" stroke="#374151" stroke-width="1"/>
+  <text x="1062.00" y="644.0" text-anchor="middle" class="tick">8</text>
+  <line x1="1142.00" y1="629.0" x2="1142.00" y2="633.0" stroke="#374151" stroke-width="1"/>
+  <text x="1142.00" y="644.0" text-anchor="middle" class="tick">32</text>
+  <text x="1022.0" y="661.0" text-anchor="middle" class="axis-label">Group Concurrency</text>
+  <text x="1202" y="770" text-anchor="end" class="footer">Source: budget.jsonl | SHA-256: fb569f707a8b | rows=27</text>
+</svg>

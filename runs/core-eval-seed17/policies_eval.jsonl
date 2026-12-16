@@ -1,0 +1,11 @@
+{"suite":"policies","family":"request_forbid","policy_file":"01_request_forbid.dw","compiled":true,"positive_matched":true,"negative_matched":true,"rule_hit":true}
+{"suite":"policies","family":"completion_forbid","policy_file":"02_completion_forbid.dw","compiled":true,"positive_matched":true,"negative_matched":true,"rule_hit":true}
+{"suite":"policies","family":"ordered_chain","policy_file":"03_ordered_chain.dw","compiled":true,"positive_matched":true,"negative_matched":true,"rule_hit":true}
+{"suite":"policies","family":"role_exception","policy_file":"04_role_exception.dw","compiled":true,"positive_matched":true,"negative_matched":true,"rule_hit":true}
+{"suite":"policies","family":"count_rate_limit","policy_file":"05_count_rate_limit.dw","compiled":true,"positive_matched":true,"negative_matched":true,"rule_hit":true}
+{"suite":"policies","family":"sum_egress_budget","policy_file":"06_sum_egress_budget.dw","compiled":true,"positive_matched":true,"negative_matched":true,"rule_hit":true}
+{"suite":"policies","family":"multi_channel_relay","policy_file":"07_multi_channel_relay.dw","compiled":true,"positive_matched":true,"negative_matched":true,"rule_hit":true}
+{"suite":"policies","family":"nested_window","policy_file":"08_nested_window_80s.dw","compiled":true,"positive_matched":true,"negative_matched":true,"rule_hit":true}
+{"suite":"policies","family":"parallel_window","policy_file":"09_parallel_window_40s.dw","compiled":true,"positive_matched":true,"negative_matched":true,"rule_hit":true}
+{"suite":"policies","family":"macro_window","policy_file":"10_macro_window.dw","compiled":true,"positive_matched":true,"negative_matched":true,"rule_hit":true}
+{"suite":"policies","family":"stateless_baseline","policy_file":"11_stateless_baseline.dw","compiled":true,"positive_matched":true,"negative_matched":true,"rule_hit":true}

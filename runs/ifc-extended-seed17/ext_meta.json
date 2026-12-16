@@ -1,0 +1,116 @@
+{
+  "run_id": "ifc-extended-seed17",
+  "seed": 17,
+  "smoke": false,
+  "only": "all",
+  "started_at": "2026-12-14T17:59:14Z",
+  "finished_at": "2026-12-14T18:28:53Z",
+  "wall_secs": 1778.17,
+  "calibration_startup_ms": 19.736,
+  "dbox_server": "target/release/dbox-server",
+  "dbox_server_sha256": "6f99075d3f45d3ec5c4811501634745f1850561b7478c6c4bd89397b69515495",
+  "dbox_node": "target/release/dbox-node",
+  "dbox_bench": "bench/driver/target/release/dbox-bench",
+  "tasks_file": "bench/agents/tasks/ifc_heldout.jsonl",
+  "measurement_methodology": {
+    "raw_p_ms": "Critical-path sum of raw tool-step wall times (shell, http_req, stdio_mcp, deleg_op, taint_op) without subtracting dbox-node shell startup calibration.",
+    "calibrated_p_ms": "Critical-path sum matching run_ifc_agents.py: shell steps subtract calibration_startup_ms clamped at 0; other tool steps use measured wall_ms.",
+    "pdp_service_ms": "Equals direct_pdp_rpc_ms: exact sum of runner-initiated direct HTTP RPC wall times to dbox-server (/v1/decide, /v1/record, /v1/delegate/root, /v1/task/*/close, /v1/taint/*, /v1/agent/*/epoch). Internal PDP RPCs issued inside dbox-node shell, dbox-node egress, and dbox-bench stdio-mcp-proxy are excluded here to avoid proxy perturbation and are captured in raw_p_ms / calibrated_p_ms.",
+    "fastpath_and_mutating_decisions": "Per-task delta of monotonic security_fastpath_decisions and security_mutating_decisions counters polled from GET /v1/metrics with admin Bearer auth immediately before and after each task."
+  },
+  "experiments": {
+    "ablation": {
+      "file": "ext_workflows_ablation.jsonl",
+      "rows": 512,
+      "tasks": 64,
+      "baselines": [
+        "B0",
+        "B2b",
+        "B2c",
+        "B2c-1",
+        "B2c-2",
+        "B2d-T4",
+        "B2d-prec",
+        "B3"
+      ],
+      "wall_secs": 812.05
+    },
+    "latency": {
+      "file": "ext_workflow_latency_interleaved.jsonl",
+      "rows": 480,
+      "reps": 5,
+      "rep_orders": [
+        [
+          "B0",
+          "B2a",
+          "B3"
+        ],
+        [
+          "B2a",
+          "B3",
+          "B0"
+        ],
+        [
+          "B3",
+          "B0",
+          "B2a"
+        ],
+        [
+          "B0",
+          "B2a",
+          "B3"
+        ],
+        [
+          "B2a",
+          "B3",
+          "B0"
+        ]
+      ],
+      "benign_tasks": 32,
+      "warmup_tasks_per_server": 2,
+      "benign_completed_count": 480,
+      "wall_secs": 605.81
+    },
+    "b1_sweep": {
+      "file": "ext_b1_window_sweep.jsonl",
+      "rows": 80,
+      "tasks": 16,
+      "windows": [
+        1.0,
+        2.0,
+        10.0,
+        3600.0
+      ],
+      "wall_secs": 167.78
+    },
+    "long_horizon": {
+      "file": "ext_long_horizon.jsonl",
+      "rows": 80,
+      "total_steps": 500,
+      "modes": [
+        "B2d_naive",
+        "B3_no_reset",
+        "B3_reset_100",
+        "B3_reset_50"
+      ],
+      "wall_secs": 4.27
+    },
+    "sibling_ext": {
+      "file": "ext_sibling_extended.jsonl",
+      "rows": 96,
+      "tasks": 24,
+      "families": [
+        "sibling_collab",
+        "cross_group_relay",
+        "delayed_declass"
+      ],
+      "baselines": [
+        "B0",
+        "B1",
+        "B2d",
+        "B3"
+      ],
+      "wall_secs": 187.7
+    }
+  }
+}

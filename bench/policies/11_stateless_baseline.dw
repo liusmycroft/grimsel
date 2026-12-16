@@ -1,0 +1,29 @@
+// 策略族 11：无状态基线 S（§5.3 stateless-baseline）。
+// 与 07_multi_channel_relay.dw 保持完全相同的静态许可与 no_env 静态禁止，
+// 仅移除全部 when temporal 规则。用于 L/I/S/DBox 对照中的 S 档：
+// 量化"移除时序联动"本身的安全损失，而非引擎能力差异。
+
+@id("shell_commands")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("fs_read")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~" ||
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+@id("allow_net_connect")
+permit (principal, action == Box::Action::"net:connect", resource);
+
+@id("allow_http_request")
+permit (principal, action == Box::Action::"http:request", resource);
+
+@id("allow_mcp_call")
+permit (principal, action == Box::Action::"mcp:call", resource);
+
+@id("no_env")
+@description("The .env file holds credentials no agent may read. Do not retry; use non-secret configuration instead.")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "~/proj/.env" };

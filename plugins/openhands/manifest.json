@@ -1,0 +1,58 @@
+{
+  "$schema": "https://openhands.dev/schemas/agent-canvas-app.v1.json",
+  "id": "grimsel-console",
+  "name": "Grimsel",
+  "version": "0.1.0",
+  "description": "Grimsel dual-core agent runtime control plane (Panel 1) and formal policy static analyzer (Panel 2) for OpenHands Agent Canvas.",
+  "entry": "dist/index.html",
+  "icon": "shield",
+  "permissions": [
+    "conversation:read",
+    "network:fetch",
+    "storage:local"
+  ],
+  "context": {
+    "subscribe": [
+      "conversation_id",
+      "workspace_id",
+      "agent_runtime_url"
+    ]
+  },
+  "ui": {
+    "sidebar": [
+      {
+        "id": "grimsel-runtime-panel",
+        "title": "Grimsel Runtime (Panel 1)",
+        "icon": "shield-alert",
+        "entry": "dist/index.html?panel=panel1",
+        "defaultWidth": 520
+      },
+      {
+        "id": "grimsel-analyzer-panel",
+        "title": "Grimsel Analyzer (Panel 2)",
+        "icon": "shield-check",
+        "entry": "dist/index.html?panel=panel2",
+        "defaultWidth": 560
+      }
+    ]
+  },
+  "settings": {
+    "grimselUrl": {
+      "type": "string",
+      "title": "Grimsel Gateway URL",
+      "description": "Unified Grimsel endpoint exposing /api/dbox and /api/analyzer.",
+      "default": "http://127.0.0.1:8000"
+    },
+    "adminToken": {
+      "type": "string",
+      "secret": true,
+      "title": "Admin Bearer Token",
+      "description": "Optional Bearer token used for policy deployment, quarantine, and token management."
+    },
+    "useMock": {
+      "type": "boolean",
+      "title": "Enable Built-in Mock Mode",
+      "default": false
+    }
+  }
+}

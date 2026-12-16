@@ -1,0 +1,55 @@
+{
+  "profile": "smoke_ifc",
+  "description": "Fast smoke-test configuration for Grimsel IFC & multi-hop delegation quantitative benchmarks (E1-E5). Runs all 5 JSONL suites end-to-end in < 25s.",
+  "seed": 17,
+  "runtime_target_secs": 25,
+  "ifc_micro": {
+    "inproc_warmup": 15,
+    "inproc_samples": 40,
+    "loopback_warmup": 5,
+    "loopback_samples": 20,
+    "hop_counts": [1, 2, 4, 8],
+    "obligation_counts": [1, 2, 4]
+  },
+  "ifc_scale_state": {
+    "objects_n": [0, 100, 500],
+    "closed_tasks_k": [200],
+    "storage_modes": ["monolithic", "sharded_64"],
+    "warmup": 3,
+    "samples": 12
+  },
+  "ifc_scale_conc": {
+    "modes": [
+      "dogwood_sharded",
+      "full_fastpath",
+      "full_realistic_10",
+      "full_heavy_50",
+      "full_fastpath_with_poll"
+    ],
+    "concurrency": [1, 4],
+    "groups": [1, 4],
+    "repeats": 1,
+    "interior_repeats": 1,
+    "warmup": 4,
+    "target_requests": 30,
+    "min_requests": 10,
+    "max_duration_ms": 220
+  },
+  "ifc_node_pep": {
+    "file_hash_sizes": [1024, 65536, 1048576, 4194304, 8388608],
+    "file_hash_warmup": 3,
+    "file_hash_samples": 10,
+    "stdio_mcp_sizes": [1024, 65536],
+    "stdio_mcp_warmup": 3,
+    "stdio_mcp_samples": 12,
+    "mitm_egress_warmup": 3,
+    "mitm_egress_samples": 10
+  },
+  "ifc_fault": {
+    "iterations_per_cutpoint": 5,
+    "retention_prune_events": 500,
+    "retention_prune_objects": 100,
+    "retention_prune_tasks": 20,
+    "retention_secs": 1
+  }
+}

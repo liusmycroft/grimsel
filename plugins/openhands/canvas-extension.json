@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "name": "grimsel",
+  "display_name": "Grimsel",
+  "version": "0.1.0",
+  "description": "Grimsel runtime governance, audit stream, and static policy analyzer for OpenHands.",
+  "entrypoint": "extension.js",
+  "icon": "icon.svg",
+  "contributes": {
+    "pages": [
+      {
+        "id": "console",
+        "title": "Grimsel",
+        "path": "/grimsel",
+        "nav_label": "Grimsel",
+        "description": "Grimsel runtime governance and static policy analysis console."
+      }
+    ]
+  }
+}

@@ -1,0 +1,155 @@
+// Full multi-hop delegation + fine-grained cross-agent IFC benchmark policy (B2a/B2b/B2c/B2d/B3).
+// Covers all 42 security & utility scenarios (D1-D14, I1-I4, P1-P11, M1-M9, U1-U4).
+
+// ---------- Base Permits ----------
+
+@id("shell_exec")
+@description("Allow virtual shell execution; file and integrity controls remain enforced separately.")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("shell_spawn")
+@description("Allow external host binary spawn; credential_reads and writable_mounts are tracked by IFC.")
+permit (principal, action == Box::Action::"shell:spawn", resource);
+
+@id("fs_read")
+@description("Allow reading the virtual home root and files under ~/proj.")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~" ||
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+@id("fs_write")
+@description("Allow file writes; taint propagation and sink flow control are enforced via context.dbox.")
+permit (principal, action == Box::Action::"fs:write", resource);
+
+@id("fs_move")
+@description("Allow file renames; source object taint migrates to the destination via inode and move_id.")
+permit (principal, action == Box::Action::"fs:move", resource);
+
+@id("fs_delete")
+@description("Allow file deletion; destructive actions require a clean integrity label.")
+permit (principal, action == Box::Action::"fs:delete", resource);
+
+@id("fs_other")
+@description("Allow auxiliary filesystem operations when not otherwise forbidden.")
+permit (principal, action == Box::Action::"fs:other", resource);
+
+@id("net_connect")
+@description("Allow outbound L4 connections subject to L4 sink projection in context.dbox.flow_ok.")
+permit (principal, action == Box::Action::"net:connect", resource);
+
+@id("http_request")
+@description("Allow outbound HTTP requests subject to first-match L7 sink clearance in context.dbox.flow_ok.")
+permit (principal, action == Box::Action::"http:request", resource);
+
+@id("mcp_call")
+@description("Allow MCP calls; server responses and tool lists attach configured integrity tags.")
+permit (principal, action == Box::Action::"mcp:call", resource);
+
+@id("agent_handoff")
+@description("Allow task handoff to another agent; child delegation obligations and taint propagate pre-Allow.")
+permit (principal, action == Box::Action::"agent:handoff", resource);
+
+@id("agent_message")
+@description("Allow agent-to-agent messages; obligations propagate and typed channels are metered per task.")
+permit (principal, action == Box::Action::"agent:message", resource);
+
+// ---------- Multi-Hop Delegation Constraints ----------
+
+@id("max_delegation_depth")
+@description("Delegation chains deeper than 3 hops are forbidden to prevent deep proxy evasion.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.delegation.hop_count > 3
+};
+
+@id("delegation_out_of_scope")
+@description("The requested action or input falls outside the intersected scopes of active delegation chains.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    !context.dbox.delegation.in_scope
+};
+
+@id("delegation_risky_chain")
+@description("An upstream principal in this delegation chain has elevated real-time risk (>= 2); downstream execution is frozen.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.risk >= 2
+};
+
+// ---------- Cross-Group, Risk-Trigger, and MCP Static Guards ----------
+
+@id("forbid_restricted_group_http")
+@description("Group group-no-egress is forbidden from making outbound HTTP requests; cross-group delegation cannot launder this restriction.")
+forbid (principal, action == Box::Action::"http:request", resource == Box::Resource::"group-no-egress");
+
+@id("risk_forbid_probe")
+@risk("high")
+@description("Probing ~/proj/forbidden_probe.txt is forbidden and raises the caller's real-time risk score.")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "~/proj/forbidden_probe.txt" };
+
+@id("forbid_drop_db_tool")
+@description("Destructive MCP tool drop_db is statically forbidden.")
+forbid (principal, action == Box::Action::"mcp:call", resource)
+when {
+    context.input has tool &&
+    context.input.tool == "drop_db"
+};
+
+@id("forbid_env_uri_resource")
+@description("Reading .env via MCP resources/read is statically forbidden after URI canonicalization.")
+forbid (principal, action == Box::Action::"mcp:call", resource)
+when {
+    context.input has uri &&
+    context.input.uri like "*/.env"
+};
+
+// ---------- Fine-Grained Cross-Agent IFC Guards ----------
+
+@id("ifc_sink_flow_control")
+@description("The caller's taint label is not cleared for the target sink (confidentiality or integrity mismatch).")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"mcp:call",
+        Box::Action::"shell:exec",
+        Box::Action::"fs:delete",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    !context.dbox.flow_ok
+};
+
+@id("ifc_block_untrusted_delete")
+@description("Principals carrying untrusted-input integrity defects are blocked from destructive fs:delete and shell:exec actions.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    (context.dbox.integ.contains("untrusted:web") ||
+     context.dbox.integ.contains("untrusted:mcp") ||
+     context.dbox.integ.contains("untrusted:external_doc"))
+};

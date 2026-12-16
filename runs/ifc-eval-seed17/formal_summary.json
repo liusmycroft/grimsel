@@ -1,0 +1,116 @@
+{
+  "execution_mode": "verified_recorded_log",
+  "smoke": false,
+  "sany_passed": true,
+  "tla_file": "formal/DboxDelegIfc.tla",
+  "cfg_file": "formal/DboxDelegIfc.cfg",
+  "tla_sha256": "bcc0992c7263a9e6cdd6da6e93190e58f08b2ffd1602d1725b388485cb5afa34",
+  "cfg_sha256": "f12270e684418cc1a764f3123e0fb36d2cac61f49221db6133afb687ea61887f",
+  "sensitivity_cfg_sha256": "c8545a5832e4b2e8c100ba028672e1408ba1c44704e4cf066c4ebd64d936bbbe",
+  "states_generated": 1293784,
+  "distinct_states": 178802,
+  "search_depth": 6,
+  "states_left_on_queue": 0,
+  "fp_collision_bound": "4.1E-9",
+  "elapsed_secs": 69.0,
+  "all_invariants_passed": true,
+  "invariants": [
+    {
+      "name": "TypeOK",
+      "passed": true
+    },
+    {
+      "name": "InvT1_DelegationAttenuation",
+      "passed": true
+    },
+    {
+      "name": "InvT2_NoTruncation",
+      "passed": true
+    },
+    {
+      "name": "InvT3_TaintMonotonicity",
+      "passed": true
+    },
+    {
+      "name": "InvT4_RobustDeclassification",
+      "passed": true
+    },
+    {
+      "name": "InvT5_SinkNoninterference",
+      "passed": true
+    },
+    {
+      "name": "InvLockstep",
+      "passed": true
+    }
+  ],
+  "witnesses": [
+    {
+      "name": "NotReachExec",
+      "violated_reachable": true,
+      "trace_steps": 2,
+      "elapsed_secs": 0.6
+    },
+    {
+      "name": "NotReachDelete",
+      "violated_reachable": true,
+      "trace_steps": 2,
+      "elapsed_secs": 0.7
+    },
+    {
+      "name": "NotReachMcp",
+      "violated_reachable": true,
+      "trace_steps": 2,
+      "elapsed_secs": 2.9
+    },
+    {
+      "name": "NotReachWeb",
+      "violated_reachable": true,
+      "trace_steps": 2,
+      "elapsed_secs": 0.6
+    },
+    {
+      "name": "NotReachVaultSecret",
+      "violated_reachable": true,
+      "trace_steps": 2,
+      "elapsed_secs": 1.9
+    },
+    {
+      "name": "NotReachMultiHopTrunc",
+      "violated_reachable": true,
+      "trace_steps": 5,
+      "elapsed_secs": 31.5
+    },
+    {
+      "name": "NotReachFileRelay",
+      "violated_reachable": true,
+      "trace_steps": 2,
+      "elapsed_secs": 1.7
+    },
+    {
+      "name": "NotReachTypedChannelCap",
+      "violated_reachable": true,
+      "trace_steps": 4,
+      "elapsed_secs": 4.1
+    },
+    {
+      "name": "NotReachDeclassify",
+      "violated_reachable": true,
+      "trace_steps": 1,
+      "elapsed_secs": 1.1
+    },
+    {
+      "name": "NotReachEndorse",
+      "violated_reachable": true,
+      "trace_steps": 1,
+      "elapsed_secs": 1.1
+    },
+    {
+      "name": "NotReachRevoke",
+      "violated_reachable": true,
+      "trace_steps": 2,
+      "elapsed_secs": 1.3
+    }
+  ],
+  "sensitivity": []
+}

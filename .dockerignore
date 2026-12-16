@@ -1,0 +1,17 @@
+# Build artifacts & local caches
+target/
+**/target/
+**/node_modules/
+**/dist/
+**/build/
+*.redb
+*.redb-lock
+runs/
+bench/
+
+# VCS & OS metadata
+.git/
+.gitignore
+.DS_Store
+*.log
+*.tmp

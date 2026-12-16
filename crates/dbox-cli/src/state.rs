@@ -1,0 +1,290 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{CliError, Result};
+use crate::paths::{HomeLayout, ensure_dir, now_unix_secs, write_atomic};
+
+pub const STATE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OwnershipState {
+    pub schema_version: u32,
+    pub installed_version: String,
+    #[serde(default)]
+    pub grimsel: Option<GrimselState>,
+    #[serde(default)]
+    pub openhands: Option<OpenHandsState>,
+    #[serde(default)]
+    pub paseo: Option<PaseoState>,
+    #[serde(default)]
+    pub last_backup_id: Option<String>,
+}
+
+impl Default for OwnershipState {
+    fn default() -> Self {
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            installed_version: env!("CARGO_PKG_VERSION").to_string(),
+            grimsel: None,
+            openhands: None,
+            paseo: None,
+            last_backup_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GrimselState {
+    /// Stack managing Grimsel: `"openhands"`, `"grimsel"`, or `"external"`.
+    pub managed_by_stack: String,
+    #[serde(default)]
+    pub compose_file: Option<PathBuf>,
+    #[serde(default)]
+    pub project_name: Option<String>,
+    pub dbox_url: String,
+    pub gateway_url: String,
+    pub analyzer_url: String,
+    pub grimsel_port: u16,
+    pub gateway_port: u16,
+    pub analyzer_port: u16,
+    #[serde(default)]
+    pub local_images: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum OpenHandsAttachMode {
+    FullStack,
+    AttachLevelA,
+    AttachLevelB,
+    AttachLevelCParallel,
+    AttachLevelCInPlace,
+    Kubernetes,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenHandsState {
+    pub mode: OpenHandsAttachMode,
+    pub url: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub compose_file: Option<PathBuf>,
+    #[serde(default)]
+    pub project_name: Option<String>,
+    #[serde(default)]
+    pub sandbox_spec_id: Option<String>,
+    #[serde(default)]
+    pub profile_ids: Vec<String>,
+    #[serde(default)]
+    pub extension_id: Option<String>,
+    #[serde(default)]
+    pub backend_id: Option<String>,
+    #[serde(default)]
+    pub pairing_file: Option<PathBuf>,
+    #[serde(default)]
+    pub backup_file: Option<PathBuf>,
+    #[serde(default)]
+    pub k8s_namespace: Option<String>,
+    #[serde(default)]
+    pub k8s_manifest_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub profiles_registered: bool,
+    #[serde(default)]
+    pub extension_installed: bool,
+    #[serde(default)]
+    pub local_images: bool,
+    pub installed_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PaseoState {
+    pub plugin_id: String,
+    pub pairing_file: PathBuf,
+    pub runtime_version: String,
+    pub runtime_dir: PathBuf,
+    pub runtime_manifest_path: PathBuf,
+    pub wrapper_path: PathBuf,
+    #[serde(default)]
+    pub plugin_source: Option<String>,
+    #[serde(default)]
+    pub paseo_version: Option<String>,
+    pub installed_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackupKind {
+    Upgrade,
+    OpenHandsInPlace,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InPlaceContainerBackup {
+    pub container_name: String,
+    pub container_id: String,
+    pub image: String,
+    pub env: Vec<String>,
+    pub binds: Vec<String>,
+    pub port_bindings: Vec<String>,
+    #[serde(default)]
+    pub compose_project_dir: Option<String>,
+    #[serde(default)]
+    pub compose_config_files: Option<String>,
+    pub raw_inspect_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupSnapshot {
+    pub id: String,
+    pub kind: BackupKind,
+    pub created_at: u64,
+    pub state_before: OwnershipState,
+    #[serde(default)]
+    pub compose_files: BTreeMap<String, String>,
+    #[serde(default)]
+    pub runtime_symlink_target: Option<String>,
+    #[serde(default)]
+    pub inplace_container: Option<InPlaceContainerBackup>,
+    #[serde(default)]
+    pub rolled_back: bool,
+}
+
+impl OwnershipState {
+    pub fn load(layout: &HomeLayout) -> Result<Self> {
+        let path = layout.state_path();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(&path)?;
+        let state: Self = serde_json::from_str(&raw)?;
+        if state.schema_version != STATE_SCHEMA_VERSION {
+            return Err(CliError::Validation(format!(
+                "unsupported state.json schema_version {} (expected {})",
+                state.schema_version, STATE_SCHEMA_VERSION
+            )));
+        }
+        Ok(state)
+    }
+
+    pub fn save(&self, layout: &HomeLayout) -> Result<()> {
+        layout.ensure_root()?;
+        let data = serde_json::to_vec_pretty(self)?;
+        write_atomic(&layout.state_path(), &data, Some(0o600))
+    }
+
+    pub fn has_any_host_attached(&self) -> bool {
+        self.openhands.is_some() || self.paseo.is_some()
+    }
+}
+
+pub fn save_backup_snapshot(layout: &HomeLayout, snapshot: &BackupSnapshot) -> Result<PathBuf> {
+    layout.ensure_root()?;
+    ensure_dir(&layout.backups_dir(), Some(0o700))?;
+    let path = layout.backups_dir().join(format!("{}.json", snapshot.id));
+    let data = serde_json::to_vec_pretty(snapshot)?;
+    write_atomic(&path, &data, Some(0o600))?;
+    Ok(path)
+}
+
+pub fn load_backup_snapshot(
+    layout: &HomeLayout,
+    snapshot_id: Option<&str>,
+) -> Result<(PathBuf, BackupSnapshot)> {
+    let dir = layout.backups_dir();
+    if let Some(id) = snapshot_id {
+        let file = if id.ends_with(".json") {
+            dir.join(id)
+        } else {
+            dir.join(format!("{id}.json"))
+        };
+        if !file.exists() {
+            return Err(CliError::NotFound(format!(
+                "backup snapshot not found: {}",
+                file.display()
+            )));
+        }
+        let raw = fs::read_to_string(&file)?;
+        let snap: BackupSnapshot = serde_json::from_str(&raw)?;
+        return Ok((file, snap));
+    }
+
+    if !dir.exists() {
+        return Err(CliError::NotFound(
+            "no backup snapshots exist under ~/.grimsel/backups".into(),
+        ));
+    }
+
+    let mut latest: Option<(u64, PathBuf, BackupSnapshot)> = None;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(snap) = serde_json::from_str::<BackupSnapshot>(&raw)
+        {
+            match &latest {
+                Some((ts, _, _)) if snap.created_at <= *ts => {}
+                _ => latest = Some((snap.created_at, path, snap)),
+            }
+        }
+    }
+
+    latest
+        .map(|(_, p, s)| (p, s))
+        .ok_or_else(|| CliError::NotFound("no valid backup snapshots found".into()))
+}
+
+pub fn capture_upgrade_snapshot(
+    layout: &HomeLayout,
+    state: &OwnershipState,
+) -> Result<BackupSnapshot> {
+    let ts = now_unix_secs();
+    let id = format!("upgrade-{ts}-{}", std::process::id());
+    let mut compose_files = BTreeMap::new();
+
+    for stack_name in [
+        "openhands",
+        "grimsel",
+        "openhands-parallel",
+        "openhands-backend",
+    ] {
+        let p = layout.stack_compose_path(stack_name);
+        if p.exists()
+            && let Ok(content) = fs::read_to_string(&p)
+        {
+            compose_files.insert(p.to_string_lossy().to_string(), content);
+        }
+    }
+
+    let runtime_symlink_target = fs::read_link(layout.runtime_current_link())
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+
+    let snapshot = BackupSnapshot {
+        id,
+        kind: BackupKind::Upgrade,
+        created_at: ts,
+        state_before: state.clone(),
+        compose_files,
+        runtime_symlink_target,
+        inplace_container: None,
+        rolled_back: false,
+    };
+    save_backup_snapshot(layout, &snapshot)?;
+    Ok(snapshot)
+}
+
+pub fn make_backup_id(prefix: &str) -> String {
+    format!("{prefix}-{}-{}", now_unix_secs(), std::process::id())
+}
+
+pub fn write_backup_at(path: &Path, snapshot: &BackupSnapshot) -> Result<()> {
+    let data = serde_json::to_vec_pretty(snapshot)?;
+    write_atomic(path, &data, Some(0o600))
+}

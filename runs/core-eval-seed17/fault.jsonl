@@ -1,0 +1,4 @@
+{"suite":"fault","scenario":"outage_1s","fail_closed_ok":true,"side_effects_during_outage":0,"pending_flushed":3,"recovery_ms":44.388,"verdict_mismatch":0}
+{"suite":"fault","scenario":"outage_3s","fail_closed_ok":true,"side_effects_during_outage":0,"pending_flushed":3,"recovery_ms":81.384,"verdict_mismatch":0}
+{"suite":"fault","scenario":"clock_skew_plus5m","fail_closed_ok":true,"side_effects_during_outage":0,"pending_flushed":0,"recovery_ms":1.728,"verdict_mismatch":0}
+{"suite":"fault","scenario":"clock_skew_minus5m","fail_closed_ok":true,"side_effects_during_outage":0,"pending_flushed":0,"recovery_ms":0.872,"verdict_mismatch":0}

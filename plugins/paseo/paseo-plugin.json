@@ -1,0 +1,9 @@
+{
+  "id": "grimsel",
+  "name": "Grimsel",
+  "description": "Grimsel runtime policy control plane and Grimsel Box sandbox launch-wrap integration for Paseo.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.21.4"
+  }
+}

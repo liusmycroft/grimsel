@@ -1,0 +1,16 @@
+# BuildKit per-Dockerfile ignore rules for workspace-root build context (`context: ..`).
+# Allowlist only the repositories required to compile `grimsel-analyzer-service`.
+*
+!grimsel-analyzer/
+
+# Exclude VCS metadata, build caches, local databases, and non-build subtrees
+**/.git/
+**/.DS_Store
+**/target/
+**/node_modules/
+**/dist/
+**/build/
+**/*.redb
+**/*.redb-lock
+**/runs/
+**/bench/

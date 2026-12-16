@@ -1,0 +1,21 @@
+\begin{table*}[t]
+\centering
+\caption{Comparison of \textsc{Grimsel} against existing agent security and information-flow control systems.}
+\label{tab:related-work}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llllllll}
+\toprule
+\textbf{System} & \textbf{Enforcement Layer} & \textbf{Cross-Proc / Cross-Group} & \textbf{Multi-Hop Anti-Trunc. Deleg.} & \textbf{Label Granularity} & \textbf{Robust Declass. (T4)} & \textbf{Durable \& Prune-Safe} & \textbf{Mechanized Verif.} \\
+\midrule
+FIDES & In-process planner/runtime & No & No & Fine (var/tool) & Partial (planner) & No & No (paper proof) \\
+CaMeL & Dual-LLM Python interpreter & No & No & Fine (capability) & Policy check & No & No \\
+Tether & Syscall sandbox + stateful engine & No (single-agent) & No & Stateful step-level & No & No & Lean 4 (1-agent) \\
+AgentSpec & In-process rule monitor & No & No & Rule predicates & No & No & No \\
+AWS Cedar Agentic & External stateless PDP & Stateless only & Chain only (no A-T1) & Action / entity & No & N/A & Cedar core \\
+Grimsel v1 (Group-Freeze) & External PDP + Node PEP & Same-group window & No & Group-wide freeze & No & Event log only & No \\
+\midrule
+\textbf{Grimsel (Ours)} & \textbf{External PDP + Node PEP/MITM/MCP} & \textbf{Cross-proc \& cross-group} & \textbf{Yes (HMAC + A-T1 oblig.)} & \textbf{Principal/task/inode/hash} & \textbf{Yes (hash-bound T4)} & \textbf{Yes (atomic redb meta)} & \textbf{TLA+ (7 inv, 11 wit) + 30k diff} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}

@@ -1,0 +1,78 @@
+{
+  "profile": "smoke",
+  "description": "快速验收档（bash bench/ae.sh smoke --seed 17）：几秒~十几秒跑完。覆盖允许、指定规则拒绝、异组正常与重启四条最小判据；确定性用例用逻辑时钟，不做真实窗口等待。样本量与并发均为缩减档，不产出论文数据。",
+  "seed": 17,
+  "repeats": 1,
+  "runtime_target_secs": 15,
+  "suite": {
+    "cases": "all",
+    "clock": "logical",
+    "repeats": 1,
+    "baselines": ["L", "I", "S", "DBox"]
+  },
+  "micro": {
+    "payload_bytes": [512, 4096],
+    "samples": 200,
+    "warmup_samples": 50,
+    "verdict_classes": ["allow", "explicit-forbid", "default-deny", "first-record", "duplicate-record"],
+    "legs": ["event-codec", "in-process", "loopback-http"],
+    "scoped_tokens": [1, 100],
+    "fs_pair_ops": ["read_content", "symlink", "rename_new", "rename_overwrite"],
+    "fs_pair_reps": 20
+  },
+  "scale": {
+    "concurrency_modes": ["global-serial-batch1", "sharded-batch1", "sharded-batched"],
+    "concurrency": [1, 10],
+    "groups": [1, 10],
+    "hotspot": 0.9,
+    "rules": [1, 10],
+    "rtt_ms": [0],
+    "window_secs": 60,
+    "retained_events": 1000,
+    "samples_per_cell": 300,
+    "warmup_samples": 50,
+    "persistence": "disk",
+    "transport": "loopback-http"
+  },
+  "budget": {
+    "modes": ["dw-soft", "reservation-only", "combined"],
+    "concurrency": [1, 8],
+    "window_secs": 60,
+    "budget_bytes": 400,
+    "overhead_bytes": [0],
+    "demand_levels": ["below", "above"],
+    "gateways": ["protocol"],
+    "repeats": 1
+  },
+  "update": {
+    "update_modes": ["blocking-replay", "shadow-replay"],
+    "semantic_control": "forward-only",
+    "retained_events": [1000],
+    "groups": 2,
+    "online_requests": 200,
+    "put_after_requests": 100,
+    "change_kinds": ["add-temporal-rule"],
+    "repeats": 1
+  },
+  "recover": {
+    "cases": ["clean-restart", "unsettled-reservation-crash-restart"],
+    "crash_repeats": 2,
+    "clean_repeats": 1,
+    "retention_cycles": 1,
+    "retention_secs_shortened": 2
+  },
+  "fault": {
+    "outage_secs": [1],
+    "pep_clock_skew_secs": [300],
+    "repeats": 1
+  },
+  "acceptance": {
+    "must_pass": [
+      "至少一条 allow 判例命中预期 permit 规则",
+      "至少一条指定规则拒绝判例命中预期 forbid @id",
+      "异组负对照 D 正常完成",
+      "clean-restart 后已确认事件可查且裁决一致"
+    ],
+    "on_failure": "exit-nonzero-and-keep-run-dir"
+  }
+}

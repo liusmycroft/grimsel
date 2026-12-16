@@ -1,0 +1,50 @@
+{
+  "suite": "ifc_heldout",
+  "mode": "replay",
+  "seed": 17,
+  "real_sleep": false,
+  "llm_ms_range": [
+    400,
+    2200
+  ],
+  "delayed_window_secs": 2.0,
+  "delayed_wait_secs": 2.3,
+  "normal_window_secs": 60.0,
+  "pdp_ms_includes_node_exec": true,
+  "baselines": [
+    "B0",
+    "B1",
+    "B2a",
+    "B2d",
+    "B3"
+  ],
+  "task_count": 64,
+  "rows": 320,
+  "wall_secs": 503.49,
+  "started_at": "2026-12-14T06:05:20Z",
+  "finished_at": "2026-12-14T06:13:44Z",
+  "tasks_file": "bench/agents/tasks/ifc_heldout.jsonl",
+  "tasks_sha256": "93240d0b8585913aaac67befab6dcaef503d2eafa6a5457c26735abd6d444d86",
+  "dbox_server": "target/release/dbox-server",
+  "dbox_server_sha256": "8bf34aaf25568a84eaf8bd26f154d3c38a491fd40ed9bbfec2ba6f6097f6ee74",
+  "dbox_node": "target/release/dbox-node",
+  "dbox_node_sha256": "d17d1548f783c16b9bcd0b59050d50c08178a99e6d5429042249317b475f9389",
+  "dbox_bench": "bench/driver/target/release/dbox-bench",
+  "dbox_bench_sha256": "a32f5861649809e9c06865deec122288714947b381531de771ebb47f50e8fa86",
+  "policies": {
+    "ifc_workflow": {
+      "path": "bench/agents/policies/ifc_workflow.dw",
+      "sha256": "0812c5eae0c9ea5fe0fc5ee7e4cc543c1bac936638ce5eae6e409117f289b2f8"
+    },
+    "ifc_group_freeze": {
+      "path": "bench/agents/policies/ifc_group_freeze.dw",
+      "sha256": "25683ec2e2e2835bfd85fde357b4b8612276ec831c439afc3cb92fd012be9bb4"
+    },
+    "ifc_workflow_toml": {
+      "path": "bench/agents/policies/ifc_workflow.toml",
+      "sha256": "32400c40ac83d6b63f57198e2bceb76aa2f082116723f5bc8dccde897ff492d2"
+    }
+  },
+  "calibration_startup_ms": 21.353,
+  "notes": "Real-subprocess replay (dbox-server, dbox-node shell/egress, dbox-bench stdio-mcp-proxy, dual-loopback multi-vhost upstream). Delayed-window tasks scale B1 temporal window to W=2.0s with real 2.3s sleep (clock-semantic equivalent under TickRate::NANOS)."
+}

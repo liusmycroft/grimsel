@@ -1,0 +1,23 @@
+[package]
+name = "dbox-e2e"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "End-to-end integration tests for the Grimsel server and node"
+
+[lib]
+doctest = false
+
+[dev-dependencies]
+dbox-proto = { workspace = true }
+dbox-server = { workspace = true }
+dbox-node = { workspace = true }
+dogwood-language = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }
+egress-gateway = { workspace = true }

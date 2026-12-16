@@ -1,0 +1,746 @@
+//! Agent asset registry, heartbeat liveness tracking, persistent quarantine state,
+//! dynamic scoped Bearer tokens (SHA-256 hashed at rest), and policy version history.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use dbox_proto::{
+    ApiError, CreateTokenRequest, CreateTokenResponse, DEFAULT_GROUP_ID, HeartbeatRequest,
+    HeartbeatResponse, ListTokensResponse, NodeIdentity, PolicyHistoryResponse,
+    PolicyHistorySummary, PolicyHistoryVersionResponse, RevokeTokenResponse, TokenInfo, error_code,
+    random_nonce_hex, sha256_hex,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::NANOS_PER_SEC;
+use crate::engine::{BatchLog, META_DYNAMIC_TOKENS, META_QUARANTINED_AGENTS};
+
+const QUARANTINE_STORE_VERSION: u8 = 1;
+const DYNAMIC_TOKEN_STORE_VERSION: u8 = 1;
+const POLICY_HISTORY_VERSION: u8 = 1;
+
+fn read_lock<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(|err| err.into_inner())
+}
+
+fn write_lock<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(|err| err.into_inner())
+}
+
+fn validate_non_empty_id(value: &str, field: &str) -> Result<String, ApiError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ApiError::new(
+            error_code::INVALID_EVENT_PAYLOAD,
+            format!("{field} must be non-empty without whitespace or control characters"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_group_id(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_GROUP_ID.to_string());
+    }
+    validate_non_empty_id(trimmed, "group_id")
+}
+
+// ---------------------------------------------------------------------------
+// Agent Asset Registry & Heartbeat
+// ---------------------------------------------------------------------------
+
+/// Runtime metadata tracked for a single discovered or heartbeating agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentRecord {
+    pub(crate) agent_id: String,
+    pub(crate) group_id: String,
+    pub(crate) mode: String,
+    pub(crate) host: Option<String>,
+    pub(crate) pid: Option<u32>,
+    pub(crate) conversation_id: Option<String>,
+    pub(crate) workload: Option<String>,
+    pub(crate) labels: BTreeMap<String, String>,
+    pub(crate) first_seen_ns: i64,
+    pub(crate) last_seen_ns: i64,
+    pub(crate) policy_generation: u64,
+}
+
+/// In-memory registry of active and previously observed agents.
+#[derive(Default)]
+pub(crate) struct AgentRegistry {
+    agents: RwLock<HashMap<String, AgentRecord>>,
+}
+
+impl AgentRegistry {
+    /// Records an explicit node heartbeat from `POST /v1/agents/heartbeat`.
+    pub(crate) fn record_heartbeat(
+        &self,
+        req: HeartbeatRequest,
+        bound: Option<&NodeIdentity>,
+        server_ts_ns: i64,
+        current_generation: u64,
+    ) -> Result<HeartbeatResponse, ApiError> {
+        let agent_id = validate_non_empty_id(&req.agent_id, "agent_id")?;
+        let group_id = normalize_group_id(&req.group_id)?;
+        if let Some(expected) = bound
+            && (agent_id != expected.agent_id || group_id != expected.group_id)
+        {
+            return Err(ApiError::new(
+                error_code::FORBIDDEN,
+                format!(
+                    "scoped token for `{}@{}` cannot send heartbeat for `{agent_id}@{group_id}`",
+                    expected.agent_id, expected.group_id
+                ),
+            ));
+        }
+
+        let mode_trimmed = req.mode.trim().to_string();
+        let policy_generation = req.policy_generation.unwrap_or(current_generation);
+
+        let mut agents = write_lock(&self.agents);
+        agents
+            .entry(agent_id.clone())
+            .and_modify(|rec| {
+                rec.group_id = group_id.clone();
+                if !mode_trimmed.is_empty() {
+                    rec.mode = mode_trimmed.clone();
+                }
+                if req.host.is_some() {
+                    rec.host = req.host.clone();
+                }
+                if req.pid.is_some() {
+                    rec.pid = req.pid;
+                }
+                if req.conversation_id.is_some() {
+                    rec.conversation_id = req.conversation_id.clone();
+                }
+                if req.workload.is_some() {
+                    rec.workload = req.workload.clone();
+                }
+                if !req.labels.is_empty() {
+                    rec.labels = req.labels.clone();
+                }
+                rec.last_seen_ns = rec.last_seen_ns.max(server_ts_ns);
+                rec.policy_generation = policy_generation;
+            })
+            .or_insert_with(|| AgentRecord {
+                agent_id,
+                group_id,
+                mode: if mode_trimmed.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    mode_trimmed
+                },
+                host: req.host,
+                pid: req.pid,
+                conversation_id: req.conversation_id,
+                workload: req.workload,
+                labels: req.labels,
+                first_seen_ns: server_ts_ns,
+                last_seen_ns: server_ts_ns,
+                policy_generation,
+            });
+
+        Ok(HeartbeatResponse {
+            ok: true,
+            server_ts_ns,
+            current_generation,
+        })
+    }
+
+    /// Passively discovers or refreshes an agent observed on `/v1/decide` or `/v1/record`.
+    pub(crate) fn touch_passive(
+        &self,
+        agent_id: &str,
+        group_id: &str,
+        ts_ns: i64,
+        policy_generation: u64,
+    ) {
+        let mut agents = write_lock(&self.agents);
+        agents
+            .entry(agent_id.to_string())
+            .and_modify(|rec| {
+                rec.group_id = group_id.to_string();
+                rec.last_seen_ns = rec.last_seen_ns.max(ts_ns);
+                rec.policy_generation = policy_generation;
+            })
+            .or_insert_with(|| AgentRecord {
+                agent_id: agent_id.to_string(),
+                group_id: group_id.to_string(),
+                mode: "unknown".to_string(),
+                host: None,
+                pid: None,
+                conversation_id: None,
+                workload: None,
+                labels: BTreeMap::new(),
+                first_seen_ns: ts_ns,
+                last_seen_ns: ts_ns,
+                policy_generation,
+            });
+    }
+
+    /// Returns a cloned snapshot of all registered agent records.
+    pub(crate) fn snapshot(&self) -> Vec<AgentRecord> {
+        read_lock(&self.agents).values().cloned().collect()
+    }
+
+    /// Returns whether a record with `last_seen_ns` is online under `heartbeat_ttl_ns`.
+    pub(crate) fn is_online(last_seen_ns: i64, now_ns: i64, heartbeat_ttl_ns: i64) -> bool {
+        now_ns.saturating_sub(last_seen_ns) <= heartbeat_ttl_ns
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Admin Quarantine Store
+// ---------------------------------------------------------------------------
+
+/// Persisted manual quarantine entry for an agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct QuarantineEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+    pub(crate) quarantined_at_ns: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedQuarantineStore {
+    v: u8,
+    #[serde(default)]
+    entries: BTreeMap<String, QuarantineEntry>,
+}
+
+pub(crate) type StagedQuarantine = (BTreeMap<String, QuarantineEntry>, Vec<u8>);
+
+/// Durable store of explicitly quarantined agents (works with or without delegation enabled).
+#[derive(Default)]
+pub(crate) struct QuarantineStore {
+    entries: RwLock<BTreeMap<String, QuarantineEntry>>,
+}
+
+impl QuarantineStore {
+    pub(crate) fn from_persisted(bytes: Option<Vec<u8>>) -> Result<Self, String> {
+        let Some(raw) = bytes else {
+            return Ok(Self::default());
+        };
+        if raw.is_empty() {
+            return Err(format!(
+                "corrupt `{META_QUARANTINED_AGENTS}` metadata: empty payload"
+            ));
+        }
+        let persisted: PersistedQuarantineStore = serde_json::from_slice(&raw)
+            .map_err(|err| format!("corrupt `{META_QUARANTINED_AGENTS}` metadata: {err}"))?;
+        if persisted.v != QUARANTINE_STORE_VERSION {
+            return Err(format!(
+                "unsupported `{META_QUARANTINED_AGENTS}` version {} (expected {QUARANTINE_STORE_VERSION})",
+                persisted.v
+            ));
+        }
+        Ok(Self {
+            entries: RwLock::new(persisted.entries),
+        })
+    }
+
+    pub(crate) fn is_quarantined(&self, agent_id: &str) -> bool {
+        read_lock(&self.entries).contains_key(agent_id)
+    }
+
+    pub(crate) fn reason(&self, agent_id: &str) -> Option<String> {
+        read_lock(&self.entries)
+            .get(agent_id)
+            .and_then(|e| e.reason.clone())
+    }
+
+    pub(crate) fn stage_insert(
+        &self,
+        agent_id: &str,
+        reason: Option<String>,
+        now_ns: i64,
+    ) -> Result<(BTreeMap<String, QuarantineEntry>, Vec<u8>), String> {
+        let mut next = read_lock(&self.entries).clone();
+        next.insert(
+            agent_id.to_string(),
+            QuarantineEntry {
+                reason,
+                quarantined_at_ns: now_ns,
+            },
+        );
+        let bytes = Self::serialize(&next)?;
+        Ok((next, bytes))
+    }
+
+    pub(crate) fn stage_remove(&self, agent_id: &str) -> Result<Option<StagedQuarantine>, String> {
+        let current = read_lock(&self.entries);
+        if !current.contains_key(agent_id) {
+            return Ok(None);
+        }
+        let mut next = current.clone();
+        drop(current);
+        next.remove(agent_id);
+        let bytes = Self::serialize(&next)?;
+        Ok(Some((next, bytes)))
+    }
+
+    pub(crate) fn commit(&self, next: BTreeMap<String, QuarantineEntry>) {
+        *write_lock(&self.entries) = next;
+    }
+
+    fn serialize(entries: &BTreeMap<String, QuarantineEntry>) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&PersistedQuarantineStore {
+            v: QUARANTINE_STORE_VERSION,
+            entries: entries.clone(),
+        })
+        .map_err(|err| format!("failed to serialize `{META_QUARANTINED_AGENTS}`: {err}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic ScopedToken Store (SHA-256 hashed at rest)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedDynamicToken {
+    token_id: String,
+    token_sha256: String,
+    agent_id: String,
+    group_id: String,
+    ambient: bool,
+    created_at_ns: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at_ns: Option<i64>,
+    #[serde(default)]
+    revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedDynamicTokenStore {
+    v: u8,
+    #[serde(default)]
+    tokens: Vec<PersistedDynamicToken>,
+}
+
+#[derive(Default)]
+struct DynamicTokenState {
+    tokens: Vec<PersistedDynamicToken>,
+    by_hash: HashMap<String, usize>,
+    by_id: HashMap<String, usize>,
+}
+
+impl DynamicTokenState {
+    fn from_tokens(tokens: Vec<PersistedDynamicToken>) -> Self {
+        let mut by_hash = HashMap::with_capacity(tokens.len());
+        let mut by_id = HashMap::with_capacity(tokens.len());
+        for (idx, tok) in tokens.iter().enumerate() {
+            by_hash.insert(tok.token_sha256.clone(), idx);
+            by_id.insert(tok.token_id.clone(), idx);
+        }
+        Self {
+            tokens,
+            by_hash,
+            by_id,
+        }
+    }
+}
+
+/// Result of authenticating a Bearer token against the dynamic token store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DynamicTokenAuth {
+    /// Bearer token does not match any dynamically issued token.
+    NotFound,
+    /// Bearer token matched an active, unexpired dynamic token.
+    Valid {
+        identity: NodeIdentity,
+        ambient: bool,
+    },
+    /// Bearer token matched a revoked or expired dynamic token.
+    RevokedOrExpired(&'static str),
+}
+
+/// Durable store of dynamically issued scoped tokens, persisting only SHA-256 digests in `META`.
+#[derive(Default)]
+pub(crate) struct DynamicTokenStore {
+    state: RwLock<DynamicTokenState>,
+}
+
+impl DynamicTokenStore {
+    pub(crate) fn from_persisted(bytes: Option<Vec<u8>>) -> Result<Self, String> {
+        let Some(raw) = bytes else {
+            return Ok(Self::default());
+        };
+        if raw.is_empty() {
+            return Err(format!(
+                "corrupt `{META_DYNAMIC_TOKENS}` metadata: empty payload"
+            ));
+        }
+        let persisted: PersistedDynamicTokenStore = serde_json::from_slice(&raw)
+            .map_err(|err| format!("corrupt `{META_DYNAMIC_TOKENS}` metadata: {err}"))?;
+        if persisted.v != DYNAMIC_TOKEN_STORE_VERSION {
+            return Err(format!(
+                "unsupported `{META_DYNAMIC_TOKENS}` version {} (expected {DYNAMIC_TOKEN_STORE_VERSION})",
+                persisted.v
+            ));
+        }
+        Ok(Self {
+            state: RwLock::new(DynamicTokenState::from_tokens(persisted.tokens)),
+        })
+    }
+
+    pub(crate) fn create_token(
+        &self,
+        req: CreateTokenRequest,
+        now_ns: i64,
+        log: &BatchLog,
+    ) -> Result<CreateTokenResponse, ApiError> {
+        let agent_id = validate_non_empty_id(&req.agent_id, "agent_id")?;
+        let group_id = normalize_group_id(&req.group_id)?;
+        let expires_at_ns = match req.ttl_secs {
+            Some(0) => {
+                return Err(ApiError::new(
+                    error_code::INVALID_EVENT_PAYLOAD,
+                    "ttl_secs must be greater than 0",
+                ));
+            }
+            Some(secs) => {
+                let delta = i64::try_from(secs)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(NANOS_PER_SEC);
+                Some(now_ns.saturating_add(delta))
+            }
+            None => None,
+        };
+
+        let token_id = format!("tok_{}", random_nonce_hex());
+        let plaintext = format!("dwt_{}{}", random_nonce_hex(), random_nonce_hex());
+        let token_sha256 = sha256_hex(plaintext.as_bytes());
+        let note = req
+            .note
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
+
+        let record = PersistedDynamicToken {
+            token_id: token_id.clone(),
+            token_sha256,
+            agent_id: agent_id.clone(),
+            group_id: group_id.clone(),
+            ambient: req.ambient,
+            created_at_ns: now_ns,
+            expires_at_ns,
+            revoked: false,
+            note: note.clone(),
+        };
+
+        let mut guard = write_lock(&self.state);
+        let mut next_tokens = guard.tokens.clone();
+        next_tokens.push(record);
+        let bytes = Self::serialize(&next_tokens)
+            .map_err(|err| ApiError::new(error_code::STORAGE_UNAVAILABLE, err))?;
+        log.set_meta(META_DYNAMIC_TOKENS.to_string(), bytes)
+            .map_err(|err| ApiError::new(error_code::STORAGE_UNAVAILABLE, err))?;
+        *guard = DynamicTokenState::from_tokens(next_tokens);
+        drop(guard);
+
+        Ok(CreateTokenResponse {
+            token_id,
+            token: plaintext,
+            agent_id,
+            group_id,
+            ambient: req.ambient,
+            created_at_ns: now_ns,
+            expires_at_ns,
+            note,
+        })
+    }
+
+    pub(crate) fn list_tokens(&self, now_ns: i64) -> ListTokensResponse {
+        let guard = read_lock(&self.state);
+        let tokens = guard
+            .tokens
+            .iter()
+            .rev()
+            .map(|rec| {
+                let status = if rec.revoked {
+                    "revoked"
+                } else if rec.expires_at_ns.is_some_and(|exp| now_ns >= exp) {
+                    "expired"
+                } else {
+                    "active"
+                };
+                TokenInfo {
+                    token_id: rec.token_id.clone(),
+                    agent_id: rec.agent_id.clone(),
+                    group_id: rec.group_id.clone(),
+                    ambient: rec.ambient,
+                    created_at_ns: rec.created_at_ns,
+                    expires_at_ns: rec.expires_at_ns,
+                    revoked: rec.revoked,
+                    status: status.to_string(),
+                    note: rec.note.clone(),
+                }
+            })
+            .collect();
+        ListTokensResponse { tokens }
+    }
+
+    pub(crate) fn revoke_token(
+        &self,
+        token_id: &str,
+        log: &BatchLog,
+    ) -> Result<RevokeTokenResponse, ApiError> {
+        let token_id = token_id.trim();
+        let mut guard = write_lock(&self.state);
+        let Some(&idx) = guard.by_id.get(token_id) else {
+            return Err(ApiError::new(
+                error_code::NOT_FOUND,
+                format!("unknown token_id `{token_id}`"),
+            ));
+        };
+        if !guard.tokens[idx].revoked {
+            let mut next_tokens = guard.tokens.clone();
+            next_tokens[idx].revoked = true;
+            let bytes = Self::serialize(&next_tokens)
+                .map_err(|err| ApiError::new(error_code::STORAGE_UNAVAILABLE, err))?;
+            log.set_meta(META_DYNAMIC_TOKENS.to_string(), bytes)
+                .map_err(|err| ApiError::new(error_code::STORAGE_UNAVAILABLE, err))?;
+            *guard = DynamicTokenState::from_tokens(next_tokens);
+        }
+        Ok(RevokeTokenResponse {
+            token_id: token_id.to_string(),
+            revoked: true,
+        })
+    }
+
+    pub(crate) fn authenticate(&self, bearer_token: &str, now_ns: i64) -> DynamicTokenAuth {
+        let digest = sha256_hex(bearer_token.as_bytes());
+        let guard = read_lock(&self.state);
+        let Some(&idx) = guard.by_hash.get(&digest) else {
+            return DynamicTokenAuth::NotFound;
+        };
+        let rec = &guard.tokens[idx];
+        if rec.revoked {
+            return DynamicTokenAuth::RevokedOrExpired("token has been revoked");
+        }
+        if rec.expires_at_ns.is_some_and(|exp| now_ns >= exp) {
+            return DynamicTokenAuth::RevokedOrExpired("token has expired");
+        }
+        DynamicTokenAuth::Valid {
+            identity: NodeIdentity::new(&rec.agent_id, &rec.group_id),
+            ambient: rec.ambient,
+        }
+    }
+
+    fn serialize(tokens: &[PersistedDynamicToken]) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&PersistedDynamicTokenStore {
+            v: DYNAMIC_TOKEN_STORE_VERSION,
+            tokens: tokens.to_vec(),
+        })
+        .map_err(|err| format!("failed to serialize `{META_DYNAMIC_TOKENS}`: {err}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Policy Version History Store
+// ---------------------------------------------------------------------------
+
+/// Archived policy generation snapshot persisted in `META`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PolicyHistoryEntry {
+    pub(crate) generation: u64,
+    pub(crate) policy_hash: String,
+    pub(crate) rule_count: usize,
+    pub(crate) stable_ids: bool,
+    pub(crate) created_at_ns: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) restored_from: Option<u64>,
+    pub(crate) source: String,
+}
+
+impl PolicyHistoryEntry {
+    fn to_summary(&self) -> PolicyHistorySummary {
+        PolicyHistorySummary {
+            generation: self.generation,
+            policy_hash: self.policy_hash.clone(),
+            rule_count: self.rule_count,
+            stable_ids: self.stable_ids,
+            created_at_ns: self.created_at_ns,
+            author: self.author.clone(),
+            comment: self.comment.clone(),
+            restored_from: self.restored_from,
+        }
+    }
+
+    fn to_version_response(&self) -> PolicyHistoryVersionResponse {
+        PolicyHistoryVersionResponse {
+            generation: self.generation,
+            policy_hash: self.policy_hash.clone(),
+            rule_count: self.rule_count,
+            stable_ids: self.stable_ids,
+            created_at_ns: self.created_at_ns,
+            author: self.author.clone(),
+            comment: self.comment.clone(),
+            restored_from: self.restored_from,
+            source: self.source.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedPolicyHistory {
+    v: u8,
+    #[serde(default)]
+    entries: Vec<PolicyHistoryEntry>,
+}
+
+/// Bounded durable archive of historical policy generations (default 50 versions).
+pub(crate) struct PolicyHistoryStore {
+    entries: RwLock<Vec<PolicyHistoryEntry>>,
+    max_versions: usize,
+}
+
+impl PolicyHistoryStore {
+    pub(crate) fn from_persisted(
+        bytes: Option<Vec<u8>>,
+        max_versions: usize,
+    ) -> Result<Self, String> {
+        let max_versions = max_versions.max(1);
+        let Some(raw) = bytes else {
+            return Ok(Self {
+                entries: RwLock::new(Vec::new()),
+                max_versions,
+            });
+        };
+        if raw.is_empty() {
+            return Err("corrupt `dbox.policy.history` metadata: empty payload".to_string());
+        }
+        let mut persisted: PersistedPolicyHistory = serde_json::from_slice(&raw)
+            .map_err(|err| format!("corrupt `dbox.policy.history` metadata: {err}"))?;
+        if persisted.v != POLICY_HISTORY_VERSION {
+            return Err(format!(
+                "unsupported `dbox.policy.history` version {} (expected {POLICY_HISTORY_VERSION})",
+                persisted.v
+            ));
+        }
+        persisted.entries.sort_by_key(|e| e.generation);
+        if persisted.entries.len() > max_versions {
+            let drop_count = persisted.entries.len() - max_versions;
+            persisted.entries.drain(0..drop_count);
+        }
+        Ok(Self {
+            entries: RwLock::new(persisted.entries),
+            max_versions,
+        })
+    }
+
+    /// Returns a cloned archived entry for `generation`, if present.
+    pub(crate) fn find_entry(&self, generation: u64) -> Option<PolicyHistoryEntry> {
+        read_lock(&self.entries)
+            .iter()
+            .find(|e| e.generation == generation)
+            .cloned()
+    }
+
+    /// Stages recording an initial policy entry (generation 0) when initializing an empty database.
+    pub(crate) fn stage_initial(
+        &self,
+        entry: PolicyHistoryEntry,
+    ) -> Result<(Vec<PolicyHistoryEntry>, Vec<u8>), String> {
+        let mut list = read_lock(&self.entries).clone();
+        if let Some(slot) = list.iter_mut().find(|e| e.generation == entry.generation) {
+            *slot = entry;
+        } else {
+            list.push(entry);
+        }
+        list.sort_by_key(|e| e.generation);
+        if list.len() > self.max_versions {
+            let drop_count = list.len() - self.max_versions;
+            list.drain(0..drop_count);
+        }
+        let bytes = Self::serialize(&list)?;
+        Ok((list, bytes))
+    }
+
+    /// Stages archiving `previous` (if not yet recorded) and appending `next`, returning both the
+    /// updated entry list and its serialized `META` bytes without mutating in-memory state yet.
+    pub(crate) fn stage_transition(
+        &self,
+        previous: PolicyHistoryEntry,
+        next: PolicyHistoryEntry,
+    ) -> Result<(Vec<PolicyHistoryEntry>, Vec<u8>), String> {
+        let mut list = read_lock(&self.entries).clone();
+        if !list.iter().any(|e| e.generation == previous.generation) {
+            list.push(previous);
+        }
+        if let Some(slot) = list.iter_mut().find(|e| e.generation == next.generation) {
+            *slot = next;
+        } else {
+            list.push(next);
+        }
+        list.sort_by_key(|e| e.generation);
+        if list.len() > self.max_versions {
+            let drop_count = list.len() - self.max_versions;
+            list.drain(0..drop_count);
+        }
+        let bytes = Self::serialize(&list)?;
+        Ok((list, bytes))
+    }
+
+    pub(crate) fn serialize_current(&self) -> Result<Vec<u8>, String> {
+        Self::serialize(&read_lock(&self.entries))
+    }
+
+    pub(crate) fn commit(&self, next: Vec<PolicyHistoryEntry>) {
+        *write_lock(&self.entries) = next;
+    }
+
+    pub(crate) fn list(&self, active: &PolicyHistoryEntry) -> PolicyHistoryResponse {
+        let guard = read_lock(&self.entries);
+        let mut items: Vec<PolicyHistorySummary> = guard
+            .iter()
+            .rev()
+            .map(PolicyHistoryEntry::to_summary)
+            .collect();
+        if !items.iter().any(|i| i.generation == active.generation) {
+            items.insert(0, active.to_summary());
+            if items.len() > self.max_versions {
+                items.truncate(self.max_versions);
+            }
+        }
+        PolicyHistoryResponse {
+            current_generation: active.generation,
+            items,
+        }
+    }
+
+    pub(crate) fn get(
+        &self,
+        generation: u64,
+        active: &PolicyHistoryEntry,
+    ) -> Option<PolicyHistoryVersionResponse> {
+        if let Some(found) = read_lock(&self.entries)
+            .iter()
+            .find(|e| e.generation == generation)
+        {
+            return Some(found.to_version_response());
+        }
+        if active.generation == generation {
+            return Some(active.to_version_response());
+        }
+        None
+    }
+
+    fn serialize(entries: &[PolicyHistoryEntry]) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&PersistedPolicyHistory {
+            v: POLICY_HISTORY_VERSION,
+            entries: entries.to_vec(),
+        })
+        .map_err(|err| format!("failed to serialize `dbox.policy.history`: {err}"))
+    }
+}

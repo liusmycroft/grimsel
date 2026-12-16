@@ -1,0 +1,40 @@
+// 多 Agent 共享出口字节预算（语法对齐 grimsel-box/crates/policy/tests/policies/egress_byte_budget_e2e.dw）。
+// 同一共享组内所有 Agent 共用 60s 滚动窗口内累计 400 字节的出口预算。
+// 计量口径：上游只读 egress-gateway 在 ::request 仅上报请求体字节数（body_bytes），
+// ::response 才上报写入 socket 的完整 HTTP/1.1 wire bytes（含请求行与请求头），10 字节 body 约计 150 字节。
+//
+// 软上限（soft limit）语义：本规则只统计已交付的 ::response 事件，
+// 并发在途请求在结果到达前不计入累计值。多个 Agent 同时裁决时可能全部获准（TOCTOU），
+// 总量可短暂超过上限；被拒绝的请求不消耗预算，比较不含本次请求自身的字节数。
+//
+// 硬上限：需要严格防并发 TOCTOU 时，在 dbox-server 启用 --egress-budget-bytes <N>
+// （窗口由 --egress-budget-window-secs <S> 配置，默认 60s）。
+// 服务端在 /v1/decide 按 body_bytes + --egress-budget-overhead-bytes（默认 0）原子预占，
+// /v1/record 到达后按实际交付字节数核销。已用额度（已交付 + 在途预占）达到 max_bytes 时
+// 拒绝所有后续请求，包括 body_bytes == 0 的 GET/空体请求（max_bytes == 0 时同样拒绝全部）。
+// 如需将请求头字节纳入预占防并发超发，配置 --egress-budget-overhead-bytes <N>（例如 256–512）。
+// 在途预占按组持久化至 redb 元数据，重启后自动恢复，收到对应 ::response/::error
+// 或超过预占 TTL（min(窗口, 60s)）后核销；启用预算时要求 --retention-secs 不小于预算窗口与预占 TTL。
+
+// 允许建立出站连接（TLS 前的 L4 裁决）。
+@id("net_connect")
+permit (principal, action == Box::Action::"net:connect", resource);
+
+// http:request 的唯一 permit，因此可用 permit + temporal 表达预算软上限：
+// 对 60s 窗口内 http:request::response 的 input.body_bytes 求和，累计 < 400 才放行。
+@id("shared_egress_budget")
+permit (
+    principal,
+    action == Box::Action::"http:request",
+    resource
+)
+when temporal {
+    exists (total: Long). (
+        (sum b for (b: Long), (t: Timepoint). where (
+            formerly within 60s (
+                Box::Action::"http:request"::response{ input.host: _, input.body_bytes: b } && tp(t)
+            )
+        )) == total
+        && total < 400
+    )
+};

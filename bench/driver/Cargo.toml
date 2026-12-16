@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "dbox-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+dbox-proto = { path = "../../crates/dbox-proto" }
+dbox-server = { path = "../../crates/dbox-server" }
+dbox-node = { path = "../../crates/dbox-node" }
+dogwood-language = { version = "=1.2.0", default-features = false }
+dogwood-local-engine = "=1.2.0"
+box-shell = { package = "strands-box-shell", path = "../../../grimsel-box/crates/shell" }
+egress-gateway = { package = "strands-box-egress-gateway", path = "../../../grimsel-box/crates/egress-gateway" }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+ring = "0.17"
+hex = "0.4"
+toml = "1"

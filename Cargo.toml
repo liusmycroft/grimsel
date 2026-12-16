@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dbox-proto",
+    "crates/dbox-server",
+    "crates/dbox-node",
+    "crates/dbox-e2e",
+    "crates/dbox-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+readme = "README.md"
+rust-version = "1.98.1"
+
+[workspace.dependencies]
+# Internal workspace crates
+dbox-proto = { path = "crates/dbox-proto" }
+dbox-server = { path = "crates/dbox-server" }
+dbox-node = { path = "crates/dbox-node" }
+
+# Dogwood 1.2.0 from crates.io (no lean-frontend / mcp-schema)
+dogwood-language = { version = "=1.2.0", default-features = false }
+dogwood-local-engine = "=1.2.0"
+redb = "4.6"
+
+# Mechanism crates reused from ../grimsel-box (zero policy / dogwood dependencies)
+box-shell = { package = "strands-box-shell", path = "../grimsel-box/crates/shell" }
+egress-gateway = { package = "strands-box-egress-gateway", path = "../grimsel-box/crates/egress-gateway" }
+strands-shell = { git = "https://github.com/strands-agents/shell", rev = "754a534e49f54c9a02e76331280a10fd545fa2c3", default-features = false }
+
+# Runtime, HTTP, serialization, and CLI
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal"] }
+axum = "0.8"
+tower-http = { version = "0.6", default-features = false, features = ["cors"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+ureq = { version = "3", default-features = false, features = ["json", "gzip", "rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+url = "2"
+tempfile = "3"
+ring = "0.17"
+hex = "0.4"
+base64 = "0.22"
+toml = "1"
+flate2 = "1"

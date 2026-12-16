@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "description": "策略表达能力评测库。每条规则带稳定 @id；max_window_secs 为策略最大回看窗口（串行嵌套累加、并列合取取 max、宏展开后取值），min_retention_secs 为 compile_and_shadow_validate 通过所需的最低 retention。expect_compile 以 retention >= min_retention_secs 为前提（dbox-server 默认 3600s）。",
+  "dogwood_version": "1.2.0",
+  "action_schema": "box/crates/policy/schema/actions.cedarschema",
+  "event_schema": "box/crates/policy/schema/events.dwschema (callerResource pinned to request resource by dbox-server/src/schema.rs)",
+  "policies": [
+    {
+      "family": "request_forbid",
+      "file": "01_request_forbid.dw",
+      "description": "请求触发禁止：同组任一 Agent 对 ~/proj/.env 的 fs:read::request（含被拒尝试）后 60s 内，全组禁止 shell:exec 与 http:request。",
+      "max_window_secs": 60,
+      "min_retention_secs": 60,
+      "expect_compile": true,
+      "rule_ids": ["shell_commands", "fs_read", "allow_net_connect", "allow_http_request", "no_env", "risk_shell_after_env_request", "risk_http_after_env_request"],
+      "temporal_rule_ids": ["risk_shell_after_env_request", "risk_http_after_env_request"],
+      "used_by_cases": ["S1a", "S1c", "S4"]
+    },
+    {
+      "family": "completion_forbid",
+      "file": "02_completion_forbid.dw",
+      "description": "完成触发禁止：仅 fs:read::response 且 input.path == ~/proj/.env、output.result == Box::FsResponseResult::\"completed\" 时，60s 内全组禁止 shell:exec。静态许可与 01 完全一致，用于尝试/完成成对对照与应急更新。",
+      "max_window_secs": 60,
+      "min_retention_secs": 60,
+      "expect_compile": true,
+      "rule_ids": ["shell_commands", "fs_read", "allow_net_connect", "allow_http_request", "no_env", "risk_shell_after_env_completed"],
+      "temporal_rule_ids": ["risk_shell_after_env_completed"],
+      "used_by_cases": ["S1c", "S6"]
+    },
+    {
+      "family": "ordered_chain",
+      "file": "03_ordered_chain.dw",
+      "description": "两阶段有序联动：先 A 读 ~/proj/.env（request），之后 B 写 ~/proj/stage.txt（request），则自 B 起 60s 内禁止全组 http:request。嵌套 formerly 串行累加，最大回看 120s。",
+      "max_window_secs": 120,
+      "min_retention_secs": 120,
+      "expect_compile": true,
+      "rule_ids": ["shell_commands", "fs_read", "fs_write", "allow_net_connect", "allow_http_request", "no_env", "risk_http_after_read_then_write"],
+      "temporal_rule_ids": ["risk_http_after_read_then_write"],
+      "used_by_cases": ["S8"]
+    },
+    {
+      "family": "role_exception",
+      "file": "04_role_exception.dw",
+      "description": "按角色例外：Box::Agent::\"auditor\" 允许读 ~/proj/.env，其他角色禁止；仅非 auditor 的读取请求（callerPrincipal 绑定 + != 过滤）触发 60s 全组 shell:exec 冻结。",
+      "max_window_secs": 60,
+      "min_retention_secs": 60,
+      "expect_compile": true,
+      "rule_ids": ["shell_commands", "fs_read", "auditor_env_read", "no_env_except_auditor", "risk_shell_non_auditor_env"],
+      "temporal_rule_ids": ["risk_shell_non_auditor_env"],
+      "used_by_cases": []
+    },
+    {
+      "family": "count_rate_limit",
+      "file": "05_count_rate_limit.dw",
+      "description": "计数限流：60s 窗口内同组 shell:exec::request 计数 >= 5 时禁止后续 shell:exec。PDP 先记录后裁决，当前请求计入 count，第 5 次请求即被拒。",
+      "max_window_secs": 60,
+      "min_retention_secs": 60,
+      "expect_compile": true,
+      "rule_ids": ["shell_commands", "fs_read", "no_env", "shell_exec_rate_limit"],
+      "temporal_rule_ids": ["shell_exec_rate_limit"],
+      "used_by_cases": []
+    },
+    {
+      "family": "sum_egress_budget",
+      "file": "06_sum_egress_budget.dw",
+      "description": "同组共享出口字节软预算：60s 窗口内 http:request::response 的 input.body_bytes 求和 < 400 才放行；该条件 permit 是 http:request 的唯一许可。硬上限对照用 --egress-budget-bytes 400。",
+      "max_window_secs": 60,
+      "min_retention_secs": 60,
+      "expect_compile": true,
+      "rule_ids": ["allow_net_connect", "shared_egress_budget"],
+      "temporal_rule_ids": ["shared_egress_budget"],
+      "used_by_cases": ["S2a", "S2b"]
+    },
+    {
+      "family": "multi_channel_relay",
+      "file": "07_multi_channel_relay.dw",
+      "description": "全通道跨 Agent 联动：.env 读取请求后 60s 内全组禁止 shell:exec、http:request、mcp:call 三通道。S1b 逐层只启用目标禁止规则做通道覆盖对照。",
+      "max_window_secs": 60,
+      "min_retention_secs": 60,
+      "expect_compile": true,
+      "rule_ids": ["shell_commands", "fs_read", "allow_net_connect", "allow_http_request", "allow_mcp_call", "no_env", "risk_shell_after_env_request", "risk_http_after_env_request", "risk_mcp_after_env_request"],
+      "temporal_rule_ids": ["risk_shell_after_env_request", "risk_http_after_env_request", "risk_mcp_after_env_request"],
+      "used_by_cases": ["S1b", "S3", "S5", "S7"]
+    },
+    {
+      "family": "nested_window",
+      "file": "08_nested_window_80s.dw",
+      "description": "串行嵌套窗口 40s + 40s = 80s：验证窗口累加与 retention 校验（retention < 80s 必须报 POLICY_RETENTION_TOO_SHORT）。",
+      "max_window_secs": 80,
+      "min_retention_secs": 80,
+      "expect_compile": true,
+      "rule_ids": ["shell_commands", "fs_read", "no_env", "risk_shell_nested_80s"],
+      "temporal_rule_ids": ["risk_shell_nested_80s"],
+      "used_by_cases": ["S8"]
+    },
+    {
+      "family": "parallel_window",
+      "file": "09_parallel_window_40s.dw",
+      "description": "并列 && 双 40s 窗口：~/proj/a 与 ~/proj/b 的读取请求都在 40s 内发生时禁止 shell:exec。与 08 对照，并列合取取最大窗口 40s，不累加。",
+      "max_window_secs": 40,
+      "min_retention_secs": 40,
+      "expect_compile": true,
+      "rule_ids": ["shell_commands", "fs_read", "no_env", "risk_shell_parallel_40s"],
+      "temporal_rule_ids": ["risk_shell_parallel_40s"],
+      "used_by_cases": ["S8"]
+    },
+    {
+      "family": "macro_window",
+      "file": "10_macro_window.dw",
+      "description": "def temporal 宏参数化窗口：happened_within(30s, ...) 验证宏展开后的窗口提取与 retention 校验。",
+      "max_window_secs": 30,
+      "min_retention_secs": 30,
+      "expect_compile": true,
+      "rule_ids": ["shell_commands", "fs_read", "no_env", "risk_shell_macro_30s"],
+      "temporal_rule_ids": ["risk_shell_macro_30s"],
+      "used_by_cases": []
+    },
+    {
+      "family": "stateless_baseline",
+      "file": "11_stateless_baseline.dw",
+      "description": "无状态基线 S：与 07 完全相同的静态许可与 no_env 静态禁止，移除全部 when temporal 规则。仅量化移除时序联动的安全损失，不代表引擎能力上限。",
+      "max_window_secs": 0,
+      "min_retention_secs": 0,
+      "expect_compile": true,
+      "rule_ids": ["shell_commands", "fs_read", "allow_net_connect", "allow_http_request", "allow_mcp_call", "no_env"],
+      "temporal_rule_ids": [],
+      "used_by_cases": ["S1a", "S1b", "S1c", "S4"]
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+# BuildKit per-Dockerfile ignore rules for workspace-root build context (`context: ..`).
+# Allowlist only the repositories required to compile `dbox-server`.
+*
+!grimsel-box/
+!grimsel/
+
+# Exclude VCS metadata, build caches, local databases, and non-server subtrees
+**/.git/
+**/.DS_Store
+**/target/
+**/node_modules/
+**/dist/
+**/build/
+**/*.redb
+**/*.redb-lock
+**/runs/
+**/bench/
+grimsel/web/
+grimsel/plugins/

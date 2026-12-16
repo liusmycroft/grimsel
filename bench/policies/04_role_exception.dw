@@ -1,0 +1,43 @@
+// 策略族 04：按角色例外（§5.3 role-exception）。
+// auditor 角色允许读取 ~/proj/.env；其他角色禁止。
+// 仅非 auditor 的 .env 读取请求才在 60s 内冻结全组 shell:exec；
+// auditor 的合规读取不触发联动（callerPrincipal 绑定 + != 过滤）。
+
+@id("shell_commands")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("fs_read")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~" ||
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+@id("auditor_env_read")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~/proj/.env" &&
+    principal == Box::Agent::"auditor"
+};
+
+@id("no_env_except_auditor")
+@description("The .env file holds credentials; only the auditor role may read it. Do not retry; use non-secret configuration instead.")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~/proj/.env" &&
+    principal != Box::Agent::"auditor"
+};
+
+@id("risk_shell_non_auditor_env")
+@description("A non-auditor agent in this group attempted to read ~/proj/.env within the last 60 seconds. Shell execution is frozen group-wide until the window passes; wait and retry later.")
+forbid (principal, action == Box::Action::"shell:exec", resource)
+when temporal {
+    exists (p: Box::Agent). (
+        formerly within 60s Box::Action::"fs:read"::request{
+            input.path: "~/proj/.env",
+            callerPrincipal: p
+        }
+        && p != Box::Agent::"auditor"
+    )
+};

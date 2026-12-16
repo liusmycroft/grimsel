@@ -1,0 +1,161 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="490" viewBox="0 0 1140 490">
+  <title>Figure 3: Network RTT Sensitivity &amp; Policy Scale</title>
+  <desc>source=scale.jsonl; sha256=e8dee84463330c019863aa8fac4edb8741344d4400571ad89a6ffd13b57de229; rows=46; cmd=python3 bench/render.py --input core-eval-seed17</desc>
+  <style>text{font-family:Inter,-apple-system,BlinkMacSystemFont,'Helvetica Neue',Arial,sans-serif;}.title{font-size:15px;font-weight:700;fill:#111827;}.subtitle{font-size:11px;fill:#4b5563;}.panel-title{font-size:12.5px;font-weight:700;fill:#1f2937;}.axis-label{font-size:11px;font-weight:600;fill:#374151;}.tick{font-size:10px;fill:#4b5563;}.val{font-size:9px;font-weight:600;fill:#1f2937;}.legend{font-size:10.5px;fill:#1f2937;}.footer{font-size:8.8px;fill:#6b7280;}</style>
+  <rect x="0" y="0" width="1140" height="490" fill="#ffffff"/>
+  <text x="570.0" y="27" text-anchor="middle" class="title">Figure 3: Network RTT Sensitivity and Policy Rule-Count Scalability</text>
+  <text x="570.0" y="45" text-anchor="middle" class="subtitle">Impact of added cross-host RTT (0–50 ms) and active Dogwood rule count on decision latency</text>
+  <line x1="161.8" y1="68.0" x2="179.8" y2="68.0" stroke="#1f4e79" stroke-width="2.2"/>
+  <circle cx="170.75" cy="68.00" r="3.50" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <text x="183.8" y="72.0" class="legend">decide+record (2 RPC) (solid=p99, dash=p50)</text>
+  <line x1="152.0" y1="86.0" x2="170.0" y2="86.0" stroke="#d95f02" stroke-width="2.2"/>
+  <rect x="157.50" y="82.50" width="7.00" height="7.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <text x="174.0" y="90.0" class="legend">rename_overwrite (7 RPC) (solid=p99, dash=p50)</text>
+  <line x1="647.2" y1="68.0" x2="665.2" y2="68.0" stroke="#1f4e79" stroke-width="2.2"/>
+  <circle cx="656.25" cy="68.00" r="3.50" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <text x="669.2" y="72.0" class="legend">count (solid=p99, dash=p50)</text>
+  <line x1="866.8" y1="68.0" x2="884.8" y2="68.0" stroke="#d95f02" stroke-width="2.2"/>
+  <rect x="872.25" y="64.50" width="7.00" height="7.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <text x="888.8" y="72.0" class="legend">formerly (solid=p99, dash=p50)</text>
+  <line x1="660.2" y1="86.0" x2="678.2" y2="86.0" stroke="#1b9e77" stroke-width="2.2"/>
+  <polygon points="669.25,81.80 665.40,89.50 673.10,89.50" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <text x="682.2" y="90.0" class="legend">static (solid=p99, dash=p50)</text>
+  <line x1="886.2" y1="86.0" x2="904.2" y2="86.0" stroke="#7570b3" stroke-width="2.2"/>
+  <polygon points="895.25,81.80 899.10,86.00 895.25,90.20 891.40,86.00" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <text x="908.2" y="90.0" class="legend">sum (solid=p99, dash=p50)</text>
+  <rect x="78.0" y="134.0" width="475.0" height="260.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="315.5" y="124.0" text-anchor="middle" class="panel-title">(a) Latency vs Network RTT (0–50 ms)</text>
+  <line x1="78.0" y1="394.00" x2="553.0" y2="394.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="74.0" y1="394.00" x2="78.0" y2="394.00" stroke="#374151" stroke-width="1"/>
+  <text x="70.0" y="397.50" text-anchor="end" class="tick">0</text>
+  <line x1="78.0" y1="307.33" x2="553.0" y2="307.33" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="74.0" y1="307.33" x2="78.0" y2="307.33" stroke="#374151" stroke-width="1"/>
+  <text x="70.0" y="310.83" text-anchor="end" class="tick">200</text>
+  <line x1="78.0" y1="220.67" x2="553.0" y2="220.67" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="74.0" y1="220.67" x2="78.0" y2="220.67" stroke="#374151" stroke-width="1"/>
+  <text x="70.0" y="224.17" text-anchor="end" class="tick">400</text>
+  <line x1="78.0" y1="134.00" x2="553.0" y2="134.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="74.0" y1="134.00" x2="78.0" y2="134.00" stroke="#374151" stroke-width="1"/>
+  <text x="70.0" y="137.50" text-anchor="end" class="tick">600</text>
+  <line x1="78.0" y1="134.0" x2="78.0" y2="394.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="78.0" y1="394.0" x2="553.0" y2="394.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="28.0" y="264.0" text-anchor="middle" class="axis-label" transform="rotate(-90 28.0 264.0)">Decision Latency (ms)</text>
+  <line x1="112.00" y1="134.0" x2="112.00" y2="394.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="112.00" y1="394.0" x2="112.00" y2="398.0" stroke="#374151" stroke-width="1"/>
+  <text x="112.00" y="410.0" text-anchor="middle" class="tick">0</text>
+  <line x1="213.75" y1="134.0" x2="213.75" y2="394.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="213.75" y1="394.0" x2="213.75" y2="398.0" stroke="#374151" stroke-width="1"/>
+  <text x="213.75" y="410.0" text-anchor="middle" class="tick">1</text>
+  <line x1="315.50" y1="134.0" x2="315.50" y2="394.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="315.50" y1="394.0" x2="315.50" y2="398.0" stroke="#374151" stroke-width="1"/>
+  <text x="315.50" y="410.0" text-anchor="middle" class="tick">5</text>
+  <line x1="417.25" y1="134.0" x2="417.25" y2="394.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="417.25" y1="394.0" x2="417.25" y2="398.0" stroke="#374151" stroke-width="1"/>
+  <text x="417.25" y="410.0" text-anchor="middle" class="tick">20</text>
+  <line x1="519.00" y1="134.0" x2="519.00" y2="394.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="519.00" y1="394.0" x2="519.00" y2="398.0" stroke="#374151" stroke-width="1"/>
+  <text x="519.00" y="410.0" text-anchor="middle" class="tick">50</text>
+  <text x="315.5" y="429.0" text-anchor="middle" class="axis-label">Added Network RTT (ms)</text>
+  <polyline points="112.00,388.74 213.75,375.58 315.50,377.31 417.25,364.68 519.00,338.84" fill="none" stroke="#1f4e79" stroke-width="2.2"/>
+  <circle cx="112.00" cy="388.74" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="213.75" cy="375.58" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="315.50" cy="377.31" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="417.25" cy="364.68" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="519.00" cy="338.84" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <polyline points="112.00,390.73 213.75,386.44 315.50,382.37 417.25,368.53 519.00,342.49" fill="none" stroke="#1f4e79" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <circle cx="112.00" cy="390.73" r="4.00" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="213.75" cy="386.44" r="4.00" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="315.50" cy="382.37" r="4.00" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="417.25" cy="368.53" r="4.00" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="519.00" cy="342.49" r="4.00" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <polyline points="112.00,371.10 213.75,354.60 315.50,333.73 417.25,293.10 519.00,194.31" fill="none" stroke="#d95f02" stroke-width="2.2"/>
+  <rect x="108.00" y="367.10" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="209.75" y="350.60" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="311.50" y="329.73" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="413.25" y="289.10" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="515.00" y="190.31" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <polyline points="112.00,380.34 213.75,365.00 315.50,352.68 417.25,306.05 519.00,212.83" fill="none" stroke="#d95f02" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <rect x="108.00" y="376.34" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="209.75" y="361.00" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="311.50" y="348.68" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="413.25" y="302.05" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="515.00" y="208.83" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="631.0" y="134.0" width="475.0" height="260.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="868.5" y="124.0" text-anchor="middle" class="panel-title">(b) Evaluation Latency vs Rule Count</text>
+  <line x1="631.0" y1="394.00" x2="1106.0" y2="394.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="627.0" y1="394.00" x2="631.0" y2="394.00" stroke="#374151" stroke-width="1"/>
+  <text x="623.0" y="397.50" text-anchor="end" class="tick">0</text>
+  <line x1="631.0" y1="342.00" x2="1106.0" y2="342.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="627.0" y1="342.00" x2="631.0" y2="342.00" stroke="#374151" stroke-width="1"/>
+  <text x="623.0" y="345.50" text-anchor="end" class="tick">5</text>
+  <line x1="631.0" y1="290.00" x2="1106.0" y2="290.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="627.0" y1="290.00" x2="631.0" y2="290.00" stroke="#374151" stroke-width="1"/>
+  <text x="623.0" y="293.50" text-anchor="end" class="tick">10</text>
+  <line x1="631.0" y1="238.00" x2="1106.0" y2="238.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="627.0" y1="238.00" x2="631.0" y2="238.00" stroke="#374151" stroke-width="1"/>
+  <text x="623.0" y="241.50" text-anchor="end" class="tick">15</text>
+  <line x1="631.0" y1="186.00" x2="1106.0" y2="186.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="627.0" y1="186.00" x2="631.0" y2="186.00" stroke="#374151" stroke-width="1"/>
+  <text x="623.0" y="189.50" text-anchor="end" class="tick">20</text>
+  <line x1="631.0" y1="134.00" x2="1106.0" y2="134.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="627.0" y1="134.00" x2="631.0" y2="134.00" stroke="#374151" stroke-width="1"/>
+  <text x="623.0" y="137.50" text-anchor="end" class="tick">25</text>
+  <line x1="631.0" y1="134.0" x2="631.0" y2="394.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="631.0" y1="394.0" x2="1106.0" y2="394.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="581.0" y="264.0" text-anchor="middle" class="axis-label" transform="rotate(-90 581.0 264.0)">Evaluation Latency (ms)</text>
+  <line x1="665.00" y1="134.0" x2="665.00" y2="394.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="665.00" y1="394.0" x2="665.00" y2="398.0" stroke="#374151" stroke-width="1"/>
+  <text x="665.00" y="410.0" text-anchor="middle" class="tick">1</text>
+  <line x1="800.67" y1="134.0" x2="800.67" y2="394.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="800.67" y1="394.0" x2="800.67" y2="398.0" stroke="#374151" stroke-width="1"/>
+  <text x="800.67" y="410.0" text-anchor="middle" class="tick">10</text>
+  <line x1="936.33" y1="134.0" x2="936.33" y2="394.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="936.33" y1="394.0" x2="936.33" y2="398.0" stroke="#374151" stroke-width="1"/>
+  <text x="936.33" y="410.0" text-anchor="middle" class="tick">100</text>
+  <line x1="1072.00" y1="134.0" x2="1072.00" y2="394.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="1072.00" y1="394.0" x2="1072.00" y2="398.0" stroke="#374151" stroke-width="1"/>
+  <text x="1072.00" y="410.0" text-anchor="middle" class="tick">500</text>
+  <text x="868.5" y="429.0" text-anchor="middle" class="axis-label">Active Policy Rules</text>
+  <polyline points="665.00,291.33 800.67,290.19 936.33,294.77 1072.00,238.07" fill="none" stroke="#1f4e79" stroke-width="2.2"/>
+  <circle cx="665.00" cy="291.33" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="800.67" cy="290.19" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="936.33" cy="294.77" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="1072.00" cy="238.07" r="4.00" fill="#1f4e79" stroke="#1f4e79" stroke-width="1.8"/>
+  <polyline points="665.00,318.45 800.67,318.67 936.33,320.19 1072.00,288.18" fill="none" stroke="#1f4e79" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <circle cx="665.00" cy="318.45" r="4.00" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="800.67" cy="318.67" r="4.00" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="936.33" cy="320.19" r="4.00" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <circle cx="1072.00" cy="288.18" r="4.00" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <polyline points="665.00,289.43 800.67,277.93 936.33,226.85 1072.00,269.01" fill="none" stroke="#d95f02" stroke-width="2.2"/>
+  <rect x="661.00" y="285.43" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="796.67" y="273.93" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="932.33" y="222.85" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="1068.00" y="265.01" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <polyline points="665.00,320.50 800.67,307.56 936.33,320.68 1072.00,302.66" fill="none" stroke="#d95f02" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <rect x="661.00" y="316.50" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="796.67" y="303.56" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="932.33" y="316.68" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="1068.00" y="298.66" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <polyline points="665.00,288.53 800.67,237.89 936.33,309.49 1072.00,242.24" fill="none" stroke="#1b9e77" stroke-width="2.2"/>
+  <polygon points="665.00,283.73 660.60,292.53 669.40,292.53" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <polygon points="800.67,233.09 796.27,241.89 805.07,241.89" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <polygon points="936.33,304.69 931.93,313.49 940.73,313.49" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <polygon points="1072.00,237.44 1067.60,246.24 1076.40,246.24" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <polyline points="665.00,317.76 800.67,311.93 936.33,321.40 1072.00,286.82" fill="none" stroke="#1b9e77" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <polygon points="665.00,312.96 660.60,321.76 669.40,321.76" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <polygon points="800.67,307.13 796.27,315.93 805.07,315.93" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <polygon points="936.33,316.60 931.93,325.40 940.73,325.40" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <polygon points="1072.00,282.02 1067.60,290.82 1076.40,290.82" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <polyline points="665.00,198.11 800.67,273.48 936.33,295.64 1072.00,216.42" fill="none" stroke="#7570b3" stroke-width="2.2"/>
+  <polygon points="665.00,193.31 669.40,198.11 665.00,202.91 660.60,198.11" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="800.67,268.68 805.07,273.48 800.67,278.28 796.27,273.48" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="936.33,290.84 940.73,295.64 936.33,300.44 931.93,295.64" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="1072.00,211.62 1076.40,216.42 1072.00,221.22 1067.60,216.42" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polyline points="665.00,334.62 800.67,322.42 936.33,321.42 1072.00,278.58" fill="none" stroke="#7570b3" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <polygon points="665.00,329.82 669.40,334.62 665.00,339.42 660.60,334.62" fill="#ffffff" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="800.67,317.62 805.07,322.42 800.67,327.22 796.27,322.42" fill="#ffffff" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="936.33,316.62 940.73,321.42 936.33,326.22 931.93,321.42" fill="#ffffff" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="1072.00,273.78 1076.40,278.58 1072.00,283.38 1067.60,278.58" fill="#ffffff" stroke="#7570b3" stroke-width="1.8"/>
+  <text x="1122" y="480" text-anchor="end" class="footer">Source: scale.jsonl | SHA-256: e8dee8446333 | rows=46</text>
+</svg>

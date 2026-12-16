@@ -1,0 +1,28 @@
+// 策略族 10：宏参数化窗口（§5.3 macro-window）。
+// def temporal 宏把窗口作为参数传递（此处 30s），验证宏展开后的
+// 窗口提取与 retention 校验（语法对齐 dbox-e2e/tests/e2e.rs 的 happened_within）。
+
+def temporal happened_within(?w, ?ev) { formerly within ?w ?ev };
+
+@id("shell_commands")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("fs_read")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~" ||
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+@id("no_env")
+@description("The .env file holds credentials no agent may read. Do not retry; use non-secret configuration instead.")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "~/proj/.env" };
+
+@id("risk_shell_macro_30s")
+@description("An agent in this group attempted to read ~/proj/.env within the last 30 seconds. Shell execution is frozen group-wide until the window passes; wait and retry later.")
+forbid (principal, action == Box::Action::"shell:exec", resource)
+when temporal {
+    happened_within(30s, Box::Action::"fs:read"::request{ input.path: "~/proj/.env" })
+};

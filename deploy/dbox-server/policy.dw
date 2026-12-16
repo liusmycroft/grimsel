@@ -1,0 +1,126 @@
+// Grimsel default runtime policy for Docker Compose deployment.
+// Covers both ~/proj/* and OpenHands /workspace/* sandboxes (grimsel-box),
+// with multi-hop delegation guards and fine-grained cross-agent IFC.
+
+@id("shell_exec")
+@description("Allow shell execution; each file touched by the command is still decided separately.")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("shell_spawn")
+@description("Allow spawning sandboxed subprocesses; untrusted or non-cleared flows are still blocked by IFC rules.")
+permit (principal, action == Box::Action::"shell:spawn", resource);
+
+@id("fs_read")
+@description("Allow reading the home root, ~/proj/*, and OpenHands /workspace/*; paths outside these roots are denied by default.")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~" ||
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*" ||
+    context.input.path == "/workspace" ||
+    context.input.path like "/workspace/*"
+};
+
+@id("fs_write")
+@description("Allow file writes; taint propagation and sink flow control are enforced via context.dbox.")
+permit (principal, action == Box::Action::"fs:write", resource);
+
+@id("fs_move")
+@description("Allow renames; the PDP joins source labels into the destination via the move_id envelope.")
+permit (principal, action == Box::Action::"fs:move", resource);
+
+@id("fs_delete")
+@description("Allow file deletion; destructive operations require a clean integrity label.")
+permit (principal, action == Box::Action::"fs:delete", resource);
+
+@id("net_connect")
+@description("Allow outbound L4 connections; egress destinations are enforced via context.dbox.flow_ok.")
+permit (principal, action == Box::Action::"net:connect", resource);
+
+@id("http_request")
+@description("Allow HTTP requests; per-host sink clearance is enforced via context.dbox.flow_ok.")
+permit (principal, action == Box::Action::"http:request", resource);
+
+@id("mcp_call")
+@description("Allow MCP tool calls; server result labels are applied by the PDP on response.")
+permit (principal, action == Box::Action::"mcp:call", resource);
+
+@id("agent_handoff")
+@description("Allow task handoff to another agent; delegation obligations are tracked by the PDP.")
+permit (principal, action == Box::Action::"agent:handoff", resource);
+
+@id("agent_message")
+@description("Allow agent-to-agent messages; typed low-bandwidth channels are metered per task.")
+permit (principal, action == Box::Action::"agent:message", resource);
+
+// ---------- Multi-hop delegation guards ----------
+
+@id("max_delegation_depth")
+@description("Deny delegation chains deeper than 3 hops.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.delegation.hop_count > 3
+};
+
+@id("delegation_out_of_scope")
+@description("Deny requests outside the intersected scopes of the delegation chain.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    !context.dbox.delegation.in_scope
+};
+
+@id("delegation_risky_chain")
+@description("Deny requests when an upstream principal in the delegation chain is risky or quarantined.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.risk >= 2
+};
+
+// ---------- Fine-grained sink IFC ----------
+
+@id("ifc_sink_flow_control")
+@description("Deny flows whose confidentiality or integrity labels are not cleared for the target sink.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"mcp:call",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn",
+        Box::Action::"fs:delete",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    !context.dbox.flow_ok
+};
+
+@id("ifc_block_untrusted_delete")
+@description("Block destructive and shell actions for principals carrying untrusted-input integrity defects.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    (context.dbox.integ.contains("untrusted:web") ||
+     context.dbox.integ.contains("untrusted:mcp") ||
+     context.dbox.integ.contains("untrusted:external_doc"))
+};

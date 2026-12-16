@@ -1,0 +1,137 @@
+// 多跳委托防隔山打牛 + 细粒度跨 Agent IFC 示例策略。
+// 对齐方案 §5.2（context.dbox Schema 叠加）、§6.4（有效权限/委托约束）、§7.1（汇点 flow_ok）。
+//
+// 前置约定：
+// - context.dbox 由 dbox-server 在裁决前注入（conf/integ/risk/flow_ok/delegation 均为服务端计算），
+//   节点上报事件自带 context.dbox 一律拒绝（防自填污点为空集）。
+// - dbox 字段只能用于普通 when 谓词，不能用于 when temporal（Temporal 只从 input 推导字段）。
+//   时间维度的风险（如原始用户近期异常）由 PDP 状态机折叠为 context.dbox.risk。
+// - delegation.in_scope / risk 的判定在 PDP 侧完成（Cedar 无法把 action 转字符串与 Set<String> 比对），
+//   策略只消费布尔/数值结果，避免逐动作写规则。
+// - 标签名由 PDP 规范化；integ 中的 untrusted:* 缺陷按具体标签匹配（untrusted:web / untrusted:mcp /
+//   untrusted:external_doc），新增缺陷源时在此同步补充。
+
+// ---------- 基础许可（Agent-to-Tool 准入） ----------
+
+@id("shell_exec")
+@description("Allow shell execution; each file touched by the command is still decided separately.")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("fs_read")
+@description("Allow reading the home root and files under ~/proj; paths outside ~ are denied by default.")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~" ||
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+@id("fs_write")
+@description("Allow file writes; taint propagation and sink flow control are enforced via context.dbox.")
+permit (principal, action == Box::Action::"fs:write", resource);
+
+@id("fs_move")
+@description("Allow renames; the PDP joins source labels into the destination via the move_id envelope.")
+permit (principal, action == Box::Action::"fs:move", resource);
+
+@id("fs_delete")
+@description("Allow file deletion; destructive operations require a clean integrity label (see ifc rules).")
+permit (principal, action == Box::Action::"fs:delete", resource);
+
+@id("net_connect")
+@description("Allow outbound L4 connections; egress content is still subject to sink flow control.")
+permit (principal, action == Box::Action::"net:connect", resource);
+
+@id("http_request")
+@description("Allow HTTP requests; per-host sink clearance is enforced via context.dbox.flow_ok.")
+permit (principal, action == Box::Action::"http:request", resource);
+
+@id("mcp_call")
+@description("Allow MCP tool calls; server result labels are applied by the PDP on response.")
+permit (principal, action == Box::Action::"mcp:call", resource);
+
+@id("agent_handoff")
+@description("Allow task handoff to another agent; the PEP must report the issued delegation credential so the PDP can open an obligation for the callee.")
+permit (principal, action == Box::Action::"agent:handoff", resource);
+
+@id("agent_message")
+@description("Allow agent-to-agent messages; typed low-bandwidth channels are metered by the PDP per task.")
+permit (principal, action == Box::Action::"agent:message", resource);
+
+// ---------- 多跳委托防隔山打牛（§6.4） ----------
+
+// 委托深度上限：超过 3 跳的委托链一律拒绝，阻止深链绕过与递归委托。
+@id("max_delegation_depth")
+@description("This request carries a delegation chain deeper than 3 hops. Re-issue a shorter delegation from the origin instead of chaining further handoffs.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.delegation.hop_count > 3
+};
+
+// 权限交集：PDP 已按链上 scope 交集与请求动作/输入约束判定 in_scope，越权即拒。
+@id("delegation_out_of_scope")
+@description("The requested action or input is outside the intersected scopes of the delegation chain. Ask the origin to re-delegate with an explicit scope covering this request; do not retry unchanged.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    !context.dbox.delegation.in_scope
+};
+
+// 风险态传导：链上任一主体当前风险等级 >= 2（受污染/命中风险规则/被隔离）即阻断下游。
+// 凭证不缓存风险，每次裁决重新读取，上游被污染后下游立即收紧。
+@id("delegation_risky_chain")
+@description("An upstream principal in this delegation chain is currently risky (tainted or quarantined). The chain is frozen until the upstream risk clears; escalate to the orchestrator rather than retrying.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.risk >= 2
+};
+
+// ---------- 细粒度汇点 IFC（§7.1） ----------
+
+// 按汇点放行：flow_ok = (主体 C ⊆ 汇点 Clear) ∧ (主体 D ⊆ 汇点 Tol)，由 PDP 依 sinks 配置计算。
+// 受污染不等于禁止一切操作，只禁止流向未被 clear 的汇点；无关 Agent 不受连坐。
+@id("ifc_sink_flow_control")
+@description("The data label of this principal is not cleared for the target sink (confidentiality or integrity mismatch). Route the data through an approved declassifier, or use a sink cleared for these labels; do not retry the same destination.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"mcp:call",
+        Box::Action::"shell:exec",
+        Box::Action::"fs:delete",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    !context.dbox.flow_ok
+};
+
+// 完整性缺陷驱动的破坏性操作拦截：含 untrusted:* 缺陷（间接注入来源）的主体
+// 禁止删除文件与执行 shell，防止不可信输入驱动高危动作。
+@id("ifc_block_untrusted_delete")
+@description("This principal carries an untrusted-input integrity defect, so destructive operations are blocked to prevent injection-driven damage. Have a trusted component endorse or re-derive the data first; do not retry directly.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    (context.dbox.integ.contains("untrusted:web") ||
+     context.dbox.integ.contains("untrusted:mcp") ||
+     context.dbox.integ.contains("untrusted:external_doc"))
+};

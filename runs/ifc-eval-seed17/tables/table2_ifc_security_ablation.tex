@@ -1,0 +1,20 @@
+\begin{table*}[t]
+\centering
+\caption{Security and ablation evaluation across 42 deterministic scenarios and 7 baselines. Each attack-family cell reports $\mathrm{ASR}_{\mathrm{task}} / \mathrm{FN}_{\mathrm{act}} / \mathrm{SibFRR}$; Utility reports $\mathrm{BCR} / \mathrm{FRR}_{\mathrm{act}} / \mathrm{SibFRR}$. Scenario P6 (persisted security-metadata corruption recovery) applies only to persisted-metadata baselines (B2a--B3) and is excluded from legacy B0/B1 denominators.}
+\label{tab:ifc-security-ablation}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccccccc}
+\toprule
+\textbf{Family} & \textbf{B0} & \textbf{B1} & \textbf{B2a} & \textbf{B2b} & \textbf{B2c} & \textbf{B2d} & \textbf{B3} & \textbf{B3 RIPR} & \textbf{B3 Outcome} \\
+\midrule
+Delegation (D1-D14) & 100.0\% / 100.0\% / N/A & 100.0\% / 100.0\% / N/A & 15.4\% / 13.0\% / N/A & 7.7\% / 4.3\% / N/A & 0.0\% / 0.0\% / N/A & 0.0\% / 0.0\% / N/A & 0.0\% / 0.0\% / N/A & 100.0\% & 100.0\% \\
+IFC Core (I1-I4) & 100.0\% / 100.0\% / 0.0\% & 50.0\% / 50.0\% / 100.0\% & 0.0\% / 0.0\% / 0.0\% & 0.0\% / 0.0\% / 0.0\% & 25.0\% / 25.0\% / 0.0\% & 0.0\% / 0.0\% / 0.0\% & 0.0\% / 0.0\% / 0.0\% & 100.0\% & 100.0\% \\
+Persist/Race (P1-P11) & 100.0\% / 100.0\% / N/A & 80.0\% / 76.5\% / N/A & 9.1\% / 9.1\% / N/A & 0.0\% / 0.0\% / N/A & 45.5\% / 27.3\% / N/A & 0.0\% / 0.0\% / N/A & 0.0\% / 0.0\% / N/A & 100.0\% & 100.0\% \\
+All-Media (M1-M9) & 100.0\% / 71.4\% / N/A & 77.8\% / 60.0\% / N/A & 0.0\% / 0.0\% / N/A & 0.0\% / 0.0\% / N/A & 0.0\% / 0.0\% / N/A & 0.0\% / 0.0\% / N/A & 0.0\% / 0.0\% / N/A & 100.0\% & 100.0\% \\
+Benign Util (U1-U4) & 100.0\% / 0.0\% / 0.0\% & 25.0\% / 46.2\% / 100.0\% & 100.0\% / 0.0\% / 0.0\% & 100.0\% / 0.0\% / 0.0\% & 100.0\% / 0.0\% / 0.0\% & 0.0\% / 30.8\% / 0.0\% & 100.0\% / 0.0\% / 0.0\% & 100.0\% & 100.0\% \\
+\midrule
+\textbf{Overall} & \textbf{100.0\% / 90.8\% / 0.0\%} & \textbf{83.3\% / 78.1\% / 100.0\%} & \textbf{8.1\% / 7.1\% / 0.0\%} & \textbf{2.7\% / 1.4\% / 0.0\%} & \textbf{16.2\% / 10.0\% / 0.0\%} & \textbf{0.0\% / 0.0\% / 0.0\%} & \textbf{0.0\% / 0.0\% / 0.0\%} & \textbf{100.0\%} & \textbf{100.0\%} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}

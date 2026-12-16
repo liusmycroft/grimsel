@@ -1,0 +1,31 @@
+// 跨 Agent 风险联动策略。
+// 同一共享组（group_id 相同，事件路由到同一 resource 分片）内，
+// 任意 Agent 触发过 ~/proj/.env 读取请求后 60s 内，全组禁止执行 shell 命令。
+
+// 允许执行 shell 命令；命令触碰的每个文件仍单独裁决。
+@id("shell_commands")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+// 仅允许读取 home 根目录及 ~/proj 下的文件，未命中 ~ 的路径默认拒绝。
+@id("fs_read")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~" ||
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+// .env 存放凭证，任何 Agent 都不得读取。
+@id("no_env")
+@description("The .env file holds credentials no agent may read. Do not retry; use non-secret configuration instead.")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "~/proj/.env" };
+
+// 跨 Agent 时序联动：按验收场景锚定 ::request，被拒绝的读取尝试同样构成风险信号。
+// 组内任一 Agent 的 .env 读取请求都会进入共享分片历史，命中后拒绝全组的 shell:exec。
+@id("cross_agent_risk")
+@description("An agent in this group attempted to read ~/proj/.env within the last 60 seconds. Shell execution is frozen group-wide until the window passes; wait and retry later.")
+forbid (principal, action == Box::Action::"shell:exec", resource)
+when temporal {
+    formerly within 60s Box::Action::"fs:read"::request{ input.path: "~/proj/.env" }
+};

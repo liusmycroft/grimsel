@@ -1,0 +1,13 @@
+[package]
+name = "dbox-local-baseline"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+policy = { package = "strands-box-policy", path = "../../../grimsel-box/crates/policy" }
+serde_json = "1"
+tempfile = "3"

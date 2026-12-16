@@ -1,0 +1,112 @@
+# Grimsel default IFC configuration for Docker Compose deployment.
+# Covers both ~/proj/* examples and OpenHands /workspace/* sandboxes (grimsel-box).
+
+# ---------- Sources ----------
+
+[[sources]]
+match = "fs:read:path=~/proj/.env"
+conf = ["secret:env"]
+
+[[sources]]
+match = "fs:read:path=/**/.env"
+conf = ["secret:env"]
+
+[[sources]]
+match = "fs:read:path=~/proj/pii/*"
+conf = ["secret:pii"]
+
+[[sources]]
+match = "fs:read:path=/workspace/pii/*"
+conf = ["secret:pii"]
+
+[[sources]]
+match = "http:request:host=untrusted.example"
+integ = ["untrusted:web"]
+
+# ---------- Sinks (first-match) ----------
+
+[[sinks]]
+match = "http:request:host=vault.internal"
+clear = ["secret:env:*", "public"]
+tol = []
+
+[[sinks]]
+match = "net:connect:host=vault.internal"
+clear = ["secret:env:*", "public"]
+tol = []
+
+[[sinks]]
+match = "http:request"
+clear = ["public"]
+tol = ["untrusted:*"]
+
+[[sinks]]
+match = "net:connect"
+clear = ["public"]
+tol = ["untrusted:*"]
+
+[[sinks]]
+match = "fs:delete"
+clear = ["*"]
+tol = []
+
+[[sinks]]
+match = "shell:exec"
+clear = ["*"]
+tol = []
+
+[[sinks]]
+match = "shell:spawn"
+clear = ["*"]
+tol = []
+
+# ---------- A2A over HTTP peers ----------
+
+[[peers]]
+host = "agent-b.internal"
+port = 8443
+agent_id = "agent-b"
+group_id = "g2"
+
+[[peers]]
+host = "agent-c.internal"
+port = 8443
+agent_id = "agent-c"
+group_id = "g1"
+
+# ---------- MCP server result labels ----------
+
+[[mcp_servers]]
+server = "issues-mcp"
+result_integ = ["untrusted:mcp", "untrusted:mcp:issues"]
+
+[[mcp_servers]]
+server = "docs-mcp"
+result_integ = ["untrusted:mcp", "untrusted:mcp:docs"]
+
+# ---------- External shared stores ----------
+
+[[external_stores]]
+host = "kv.internal"
+
+[[external_stores]]
+host = "git.internal"
+
+# ---------- Declassifiers ----------
+
+[[declassifiers]]
+agent_id = "redactor"
+from_conf = ["secret:env:*"]
+to_conf = ["public"]
+
+[[declassifiers]]
+agent_id = "pii-redactor"
+from_conf = ["secret:pii:*"]
+to_conf = ["public"]
+
+# ---------- Typed channels ----------
+
+[[typed_channels]]
+name = "task_status"
+max_enum_size = 3
+max_bits = 8.0

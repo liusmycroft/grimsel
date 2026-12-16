@@ -1,0 +1,117 @@
+//! Centralized Dogwood policy decision point (PDP) server for `grimsel`.
+//!
+//! Exposes [`PdpService`] for durable, retrospective temporal policy evaluation and
+//! [`build_router`] / [`build_router_with_auth`] to serve the PDP over HTTP with
+//! optional Bearer token authentication ([`AuthConfig`]) and per-endpoint body limits.
+
+mod deleg;
+mod engine;
+mod http;
+mod pdp;
+mod registry;
+mod schema;
+mod taint;
+
+pub use dbox_proto::IfcConfig;
+pub use deleg::DelegationConfig;
+pub use engine::RetentionConfig;
+pub use http::{
+    AuthConfig, HttpOptions, ScopedToken, build_router, build_router_with_auth,
+    build_router_with_options,
+};
+pub use pdp::{
+    ControlPlaneConfig, DEFAULT_AUDIT_RETENTION_DAYS, DEFAULT_HEARTBEAT_TTL_SECS,
+    DEFAULT_POLICY_HISTORY_LIMIT, EgressBudgetConfig, ObjectSnapshot, ObligationSnapshot,
+    PdpConfig, PdpError, PdpMetrics, PdpService, RuntimeOptions, SecurityBenchOptions,
+    SecurityConfig, SecuritySnapshot, parse_ifc_config_toml,
+};
+pub use schema::{augmented_action_schema, export_schemas, pinned_event_schema};
+
+/// Number of nanoseconds in one second.
+pub(crate) const NANOS_PER_SEC: i64 = 1_000_000_000;
+
+/// Shared server test fixtures.
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use dbox_proto::{
+        ACTION_FS_READ, ACTION_SHELL_EXEC, FS_READ_OPERATION_TYPE, FS_RESPONSE_RESULT_TYPE,
+        KIND_REQUEST, KIND_RESPONSE, NodeIdentity, build_event, entity_value, event_from_json,
+        event_to_json,
+    };
+    use dogwood_language::{Event, Value};
+
+    /// Builds a serialized file read event.
+    pub(crate) fn fs_read_event_json(
+        agent_id: &str,
+        group_id: &str,
+        kind: &str,
+        req_id: &str,
+        path: &str,
+    ) -> serde_json::Value {
+        let id = NodeIdentity::new(agent_id, group_id);
+        let outputs = [("result", entity_value(FS_RESPONSE_RESULT_TYPE, "completed"))];
+        let event = build_event(
+            &id,
+            ACTION_FS_READ,
+            kind,
+            req_id,
+            &[
+                ("path", Value::String(path.to_string())),
+                (
+                    "operation",
+                    entity_value(FS_READ_OPERATION_TYPE, "read_content"),
+                ),
+            ],
+            (kind == KIND_RESPONSE).then_some(outputs.as_slice()),
+        );
+        event_to_json(&event)
+    }
+
+    /// Builds a timestamped file read event.
+    pub(crate) fn make_fs_read_event(
+        agent_id: &str,
+        group_id: &str,
+        kind: &str,
+        req_id: &str,
+        path: &str,
+        ts_ns: i64,
+    ) -> Event {
+        let json = fs_read_event_json(agent_id, group_id, kind, req_id, path);
+        event_from_json(&json, ts_ns).expect("roundtrip fs:read event")
+    }
+
+    /// Builds a serialized shell request.
+    pub(crate) fn shell_exec_event_json(
+        agent_id: &str,
+        group_id: &str,
+        req_id: &str,
+    ) -> serde_json::Value {
+        let id = NodeIdentity::new(agent_id, group_id);
+        let event = build_event(
+            &id,
+            ACTION_SHELL_EXEC,
+            KIND_REQUEST,
+            req_id,
+            &[
+                ("command", Value::String("echo hi".to_string())),
+                ("program", Value::String("echo".to_string())),
+                ("arg1", Value::String("hi".to_string())),
+                ("arg_count", Value::Int(1)),
+                ("cwd", Value::String("/work".to_string())),
+            ],
+            None,
+        );
+        event_to_json(&event)
+    }
+
+    /// Builds a timestamped shell request.
+    pub(crate) fn make_shell_exec_event(
+        agent_id: &str,
+        group_id: &str,
+        req_id: &str,
+        ts_ns: i64,
+    ) -> Event {
+        let json = shell_exec_event_json(agent_id, group_id, req_id);
+        event_from_json(&json, ts_ns).expect("roundtrip shell:exec event")
+    }
+}

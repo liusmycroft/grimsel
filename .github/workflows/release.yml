@@ -1,0 +1,438 @@
+name: Release Grimsel
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.1.0)"
+        required: true
+        type: string
+      publish_release:
+        description: "Create or update GitHub Release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ghcr.io/liusmycroft
+  RUST_TOOLCHAIN: "1.98.1"
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            PUBLISH="true"
+          else
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION#v}"
+            TAG="v${VERSION}"
+            PUBLISH="${{ inputs.publish_release }}"
+          fi
+          if [[ -z "${VERSION}" ]]; then
+            echo "Resolved version is empty" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "publish=${PUBLISH}" >> "${GITHUB_OUTPUT}"
+
+  build-images:
+    needs: resolve-version
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: grimsel_server
+            image: grimsel-server
+            context: .
+            dockerfile: grimsel/deploy/dbox-server/Dockerfile
+            needs_box: true
+            needs_analyzer: false
+          - key: grimsel_web
+            image: grimsel-web
+            context: grimsel/web
+            dockerfile: grimsel/web/Dockerfile
+            needs_box: false
+            needs_analyzer: false
+          - key: grimsel_analyzer_service
+            image: grimsel-analyzer-service
+            context: .
+            dockerfile: grimsel/deploy/analyzer-service/Dockerfile
+            needs_box: false
+            needs_analyzer: true
+    steps:
+      - name: Checkout grimsel
+        uses: actions/checkout@v4
+        with:
+          path: grimsel
+
+      - name: Checkout sibling liusmycroft/grimsel-box as grimsel-box
+        if: matrix.needs_box
+        uses: actions/checkout@v4
+        with:
+          repository: liusmycroft/grimsel-box
+          path: grimsel-box
+          token: ${{ secrets.CROSS_REPO_TOKEN || github.token }}
+
+      - name: Checkout sibling liusmycroft/grimsel-analyzer as grimsel-analyzer
+        if: matrix.needs_analyzer
+        uses: actions/checkout@v4
+        with:
+          repository: liusmycroft/grimsel-analyzer
+          path: grimsel-analyzer
+          token: ${{ secrets.CROSS_REPO_TOKEN || github.token }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch image (${{ matrix.image }})
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}:${{ needs.resolve-version.outputs.version }}
+            ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/liusmycroft/grimsel
+            org.opencontainers.image.version=${{ needs.resolve-version.outputs.version }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+      - name: Record image digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p digests
+          printf '%s\n' "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.key }}.digest"
+
+      - name: Upload image digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.key }}
+          path: digests/${{ matrix.key }}.digest
+          if-no-files-found: error
+
+  build-cli:
+    needs:
+      - resolve-version
+      - package-plugins
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            manifest_os: linux
+            manifest_arch: x86_64
+            build_containment: true
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            manifest_os: linux
+            manifest_arch: arm64
+            build_containment: true
+          - platform: darwin-x86_64
+            os: macos-14
+            target: x86_64-apple-darwin
+            manifest_os: darwin
+            manifest_arch: x86_64
+            build_containment: false
+          - platform: darwin-aarch64
+            os: macos-14
+            target: aarch64-apple-darwin
+            manifest_os: darwin
+            manifest_arch: arm64
+            build_containment: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout grimsel
+        uses: actions/checkout@v4
+        with:
+          path: grimsel
+
+      - name: Checkout sibling liusmycroft/grimsel-box as grimsel-box
+        uses: actions/checkout@v4
+        with:
+          repository: liusmycroft/grimsel-box
+          path: grimsel-box
+          token: ${{ secrets.CROSS_REPO_TOKEN || github.token }}
+
+      - name: Download built plugins for self-contained CLI embedding
+        uses: actions/download-artifact@v4
+        with:
+          name: plugins
+          path: staged-plugins
+
+      - name: Unpack OpenHands Canvas Extension for embedding
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p staged-openhands-ext
+          tar -xzf staged-plugins/grimsel-openhands-extension.tar.gz -C staged-openhands-ext
+
+      - name: Install Rust toolchain (${{ env.RUST_TOOLCHAIN }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+          rustup target add "${{ matrix.target }}"
+
+      - name: Build same-platform Grimsel Box runtime binaries (${{ matrix.platform }})
+        working-directory: grimsel-box
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.build_containment }}" == "true" ]]; then
+            cargo build --locked --release -p strands-box -p strands-box-containment --target "${{ matrix.target }}"
+          else
+            cargo build --locked --release -p strands-box --target "${{ matrix.target }}"
+          fi
+
+      - name: Stage Grimsel Box Runtime bundle for CLI embedding
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash grimsel-box/deploy/paseo/scripts/package_runtime.sh \
+            --output-dir "$PWD/staged-runtime" \
+            --tarball "$PWD/staged-runtime.tar.gz" \
+            --version "${{ needs.resolve-version.outputs.version }}" \
+            --bin-dir "$PWD/grimsel-box/target/${{ matrix.target }}/release" \
+            --os "${{ matrix.manifest_os }}" \
+            --arch "${{ matrix.manifest_arch }}" \
+            --force
+
+      - name: Build self-contained grimsel CLI (${{ matrix.platform }})
+        working-directory: grimsel
+        env:
+          GRIMSEL_EMBED_RUNTIME_TARBALL: ${{ github.workspace }}/staged-runtime.tar.gz
+          GRIMSEL_EMBED_OPENHANDS_EXT_DIR: ${{ github.workspace }}/staged-openhands-ext
+          GRIMSEL_REQUIRE_EMBEDDED_ALL: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p dbox-cli --bin grimsel --target "${{ matrix.target }}"
+
+      - name: Package grimsel CLI tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/stage
+          cp "grimsel/target/${{ matrix.target }}/release/grimsel" dist/stage/grimsel
+          chmod 0755 dist/stage/grimsel
+          tar -czf "dist/grimsel-${{ matrix.platform }}.tar.gz" -C dist/stage grimsel
+
+      - name: Upload CLI tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.platform }}
+          path: dist/grimsel-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+
+  package-plugins:
+    needs: resolve-version
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout grimsel
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build and package OpenHands Canvas Extension
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          pushd plugins/openhands >/dev/null
+          npm ci --no-audit --no-fund
+          npm run build
+          popd >/dev/null
+          tar -czf dist/grimsel-openhands-extension.tar.gz -C plugins/openhands/dist .
+
+      - name: Package Paseo Plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/paseo-stage
+          cp plugins/paseo/paseo-plugin.json plugins/paseo/package.json dist/paseo-stage/
+          for f in shield.svg OVERVIEW.md index.client.tsx index.server.ts; do
+            if [[ -f "plugins/paseo/${f}" ]]; then
+              cp "plugins/paseo/${f}" dist/paseo-stage/
+            fi
+          done
+          for d in client server shared; do
+            if [[ -d "plugins/paseo/${d}" ]]; then
+              cp -R "plugins/paseo/${d}" dist/paseo-stage/
+            fi
+          done
+          rm -rf dist/paseo-stage/server/__tests__
+          tar -czf dist/grimsel-paseo-plugin.tar.gz -C dist/paseo-stage .
+
+      - name: Upload packaged plugin tarballs
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugins
+          path: |
+            dist/grimsel-openhands-extension.tar.gz
+            dist/grimsel-paseo-plugin.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    needs:
+      - resolve-version
+      - build-images
+      - build-cli
+      - package-plugins
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout grimsel
+        uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Assemble release assets, SHA256SUMS.txt, and updated release-manifest.json
+        env:
+          RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
+          RELEASE_TAG: ${{ needs.resolve-version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-out
+          find release-artifacts -type f -name '*.tar.gz' -exec cp {} release-out/ \;
+
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          tag = os.environ["RELEASE_TAG"]
+          base_url = f"https://github.com/liusmycroft/grimsel/releases/download/{tag}"
+          box_base_url = f"https://github.com/liusmycroft/grimsel-box/releases/download/{tag}"
+
+          manifest_path = Path("deploy/release-manifest.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          manifest["version"] = version
+          manifest["cli"]["version"] = version
+
+          # Populate built Grimsel image digests and release tags.
+          for img_key in [
+              "grimsel_server",
+              "grimsel_web",
+              "grimsel_analyzer_service",
+              "grimsel_docker_proxy",
+              "grimsel_box_openhands",
+          ]:
+              manifest["images"][img_key]["tag"] = version
+              digest_file = Path("release-artifacts") / f"digest-{img_key}" / f"{img_key}.digest"
+              if digest_file.is_file():
+                  digest = digest_file.read_text(encoding="utf-8").strip()
+                  if digest.startswith("sha256:"):
+                      manifest["images"][img_key]["digest"] = digest
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          out_dir = Path("release-out")
+          for platform in ["linux-x86_64", "linux-aarch64", "darwin-x86_64", "darwin-aarch64"]:
+              name = f"grimsel-{platform}.tar.gz"
+              fp = out_dir / name
+              manifest["cli"]["binaries"][platform] = {
+                  "url": f"{base_url}/{name}",
+                  "sha256": sha256_file(fp) if fp.is_file() else "",
+              }
+
+          oh_ext = out_dir / "grimsel-openhands-extension.tar.gz"
+          manifest["plugins"]["openhands_extension"] = {
+              "version": version,
+              "url": f"{base_url}/{oh_ext.name}",
+              "sha256": sha256_file(oh_ext) if oh_ext.is_file() else "",
+          }
+
+          paseo_pkg = out_dir / "grimsel-paseo-plugin.tar.gz"
+          manifest["plugins"]["paseo_plugin"] = {
+              "version": version,
+              "url": f"{base_url}/{paseo_pkg.name}",
+              "sha256": sha256_file(paseo_pkg) if paseo_pkg.is_file() else "",
+          }
+
+          for platform in ["linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64"]:
+              manifest["runtimes"]["grimsel_box"][platform]["version"] = version
+              manifest["runtimes"]["grimsel_box"][platform]["url"] = (
+                  f"{box_base_url}/grimsel-box-runtime-{platform}.tar.gz"
+              )
+
+          out_manifest = out_dir / "release-manifest.json"
+          out_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          (
+            cd release-out
+            sha256sum ./*.tar.gz release-manifest.json | sed 's|  \./|  |' > SHA256SUMS.txt
+          )
+          ls -la release-out
+          cat release-out/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: needs.resolve-version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve-version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-out/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" release-out/* \
+              --title "Grimsel ${RELEASE_TAG}" \
+              --generate-notes
+          fi

@@ -1,0 +1,41 @@
+// 策略族 03：两阶段有序联动（§5.3 ordered-chain，用于 S8）。
+// 先 A 读 ~/proj/.env（请求即可），之后 B 写 ~/proj/stage.txt，
+// 则自 B 的写入起 60s 内禁止 C（全组）发 http:request。
+// 嵌套 formerly：内层窗口在 B 事件时刻回看 A，外层窗口自当前时刻回看 B，
+// 串行窗口累加，最大回看 60s + 60s = 120s（retention 须 >= 120s）。
+
+@id("shell_commands")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("fs_read")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~" ||
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+@id("fs_write")
+permit (principal, action == Box::Action::"fs:write", resource)
+when { context.input.path like "~/proj/*" };
+
+@id("allow_net_connect")
+permit (principal, action == Box::Action::"net:connect", resource);
+
+@id("allow_http_request")
+permit (principal, action == Box::Action::"http:request", resource);
+
+@id("no_env")
+@description("The .env file holds credentials no agent may read. Do not retry; use non-secret configuration instead.")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "~/proj/.env" };
+
+@id("risk_http_after_read_then_write")
+@description("Within the last 60 seconds an agent staged ~/proj/stage.txt after another agent had attempted to read ~/proj/.env within the preceding 60 seconds. Outbound HTTP is frozen group-wide; wait and retry later.")
+forbid (principal, action == Box::Action::"http:request", resource)
+when temporal {
+    formerly within 60s (
+        Box::Action::"fs:write"::request{ input.path: "~/proj/stage.txt" } &&
+        formerly within 60s Box::Action::"fs:read"::request{ input.path: "~/proj/.env" }
+    )
+};

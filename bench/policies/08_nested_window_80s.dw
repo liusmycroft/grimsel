@@ -1,0 +1,29 @@
+// 策略族 08：串行嵌套窗口 40s + 40s = 80s（§5.3 nested-window）。
+// 验证窗口累加语义与 retention 校验：嵌套 formerly 的最大回看为内外窗口之和，
+// retention_secs < 80 时 compile_and_shadow_validate 必须报 POLICY_RETENTION_TOO_SHORT。
+// 语义：过去 40s 内存在一个时刻，其之前 40s 内发生过 .env 读取请求。
+
+@id("shell_commands")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("fs_read")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~" ||
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+@id("no_env")
+@description("The .env file holds credentials no agent may read. Do not retry; use non-secret configuration instead.")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "~/proj/.env" };
+
+@id("risk_shell_nested_80s")
+@description("An agent in this group attempted to read ~/proj/.env within a nested 40s+40s look-back. Shell execution is frozen group-wide until the outer window passes; wait and retry later.")
+forbid (principal, action == Box::Action::"shell:exec", resource)
+when temporal {
+    formerly within 40s (
+        formerly within 40s Box::Action::"fs:read"::request{ input.path: "~/proj/.env" }
+    )
+};

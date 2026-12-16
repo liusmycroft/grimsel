@@ -1,0 +1,662 @@
+import {
+  type PluginComposerPillItemProps,
+  type PluginComposerPillPopoverProps,
+  useAgent,
+  useRpc,
+  useSettings,
+  useWorkspaceLayout,
+} from "@getpaseo/plugin/client";
+import {
+  ComposerPill,
+  Icon,
+  ScrollView,
+  useToast,
+} from "@getpaseo/plugin/client/ui";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
+import { Text, View } from "react-native";
+import {
+  grimselGetAgentOverviewRpc,
+  grimselQuarantineAgentRpc,
+  grimselResetAgentRiskRpc,
+} from "../shared/contracts";
+import { isManagedGrimselProvider } from "../shared/identity";
+import {
+  type ComposerPillOverviewSnapshot,
+  type ComposerPillPresentation,
+  resolveComposerPillPresentation,
+} from "../shared/pillState";
+import {
+  DEFAULT_DBOX_URL,
+  DEFAULT_WEB_CONSOLE_URL,
+  grimselSettings,
+} from "../shared/settings";
+import {
+  buildConsoleDeepLink,
+  formatRelativeNs,
+  formatShortHash,
+  getErrorMessage,
+  getProtectionStateLabel,
+  getProtectionStateTone,
+  getTaintCount,
+  grimselQueryKeys,
+  resolveFontSizes,
+} from "./themeHelpers";
+import {
+  ActionButton,
+  AlertBanner,
+  Card,
+  MONOSPACE_FONT,
+  StatusBadge,
+} from "./uiPrimitives";
+import { openExternal } from "./web";
+
+export {
+  type ComposerPillOverviewSnapshot,
+  type ComposerPillPresentation,
+  resolveComposerPillPresentation,
+};
+
+function GrimselStatusPopover({
+  agentId,
+  workspaceId,
+  theme,
+  layout,
+  close,
+  openScreen,
+}: PluginComposerPillPopoverProps) {
+  const fonts = resolveFontSizes(theme);
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const settings = useSettings(grimselSettings);
+  const workspaceLayout = useWorkspaceLayout(workspaceId);
+
+  const agentMeta = useAgent(agentId, (agent) => ({
+    provider: agent.provider,
+    workspaceId: agent.workspaceId,
+    title: agent.title,
+    status: agent.status,
+  }));
+
+  const effectiveWorkspaceId = agentMeta?.workspaceId ?? workspaceId;
+  const dboxUrl =
+    settings.status === "ready" && settings.values.dboxUrl.trim().length > 0
+      ? settings.values.dboxUrl
+      : DEFAULT_DBOX_URL;
+  const getAgentOverview = useRpc(grimselGetAgentOverviewRpc);
+  const quarantineAgent = useRpc(grimselQuarantineAgentRpc);
+  const resetAgentRisk = useRpc(grimselResetAgentRiskRpc);
+
+  const [confirmMode, setConfirmMode] = useState<null | {
+    action: "quarantine" | "reset";
+    agentId: string;
+  }>(null);
+
+  const overviewQuery = useQuery({
+    queryKey: grimselQueryKeys.agentOverview(
+      dboxUrl,
+      agentId,
+      effectiveWorkspaceId,
+      agentMeta?.provider,
+    ),
+    queryFn: () =>
+      getAgentOverview({
+        paseoAgentId: agentId,
+        workspaceId: effectiveWorkspaceId,
+        provider: agentMeta?.provider,
+      }),
+    refetchInterval: 10_000,
+    staleTime: 4_000,
+    retry: 1,
+  });
+
+  const invalidateGrimselQueries = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: grimselQueryKeys.allAgentOverviews }),
+      queryClient.invalidateQueries({ queryKey: grimselQueryKeys.allAssets }),
+    ]);
+  };
+
+  const quarantineMutation = useMutation({
+    mutationFn: (grimselAgentId: string) =>
+      quarantineAgent({
+        agentId: grimselAgentId,
+        reason: "Quarantined from Paseo composer pill",
+      }),
+    onSuccess: async () => {
+      setConfirmMode(null);
+      await invalidateGrimselQueries();
+      toast.show("已隔离该 Agent，后续受控调用将被阻断", { variant: "warning" });
+    },
+    onError: (err) => {
+      toast.error(getErrorMessage(err, "隔离操作失败"));
+    },
+  });
+
+  const resetMutation = useMutation({
+    mutationFn: (grimselAgentId: string) => resetAgentRisk({ agentId: grimselAgentId }),
+    onSuccess: async () => {
+      setConfirmMode(null);
+      await invalidateGrimselQueries();
+      toast.show("已解封并重置该 Agent 风险状态", { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(getErrorMessage(err, "解封操作失败"));
+    },
+  });
+
+  const overview = overviewQuery.data;
+  const grimselAgent = overview?.agent ?? null;
+  const health = overview?.health ?? null;
+  const targetGrimselAgentId = grimselAgent?.agent_id ?? overview?.grimselAgentId ?? null;
+  const taintCount = getTaintCount(grimselAgent?.taints);
+  const controlPlaneGeneration = health?.generation ?? null;
+  const agentGeneration = grimselAgent?.policy_generation ?? null;
+  const webConsoleBaseUrl =
+    settings.status === "ready" && settings.values.webConsoleUrl.trim().length > 0
+      ? settings.values.webConsoleUrl
+      : DEFAULT_WEB_CONSOLE_URL;
+  const consoleUrl = useMemo(
+    () => buildConsoleDeepLink(webConsoleBaseUrl),
+    [webConsoleBaseUrl],
+  );
+
+  useEffect(() => {
+    setConfirmMode((prev) =>
+      prev && prev.agentId !== targetGrimselAgentId ? null : prev,
+    );
+  }, [targetGrimselAgentId]);
+
+  const handleOpenPanel = () => {
+    try {
+      workspaceLayout.open(
+        { panelId: "grimsel-runtime", params: { agentId } },
+        { placement: { type: "explorer" }, intent: "reveal" },
+      );
+      close();
+      return;
+    } catch {
+      try {
+        workspaceLayout.open({ panelId: "grimsel-runtime", params: { agentId } });
+        close();
+        return;
+      } catch {
+        openScreen({ screenId: "overview", params: { agentId } });
+        close();
+      }
+    }
+  };
+
+  const handleOpenConsole = async () => {
+    try {
+      await openExternal(consoleUrl);
+      close();
+    } catch (err) {
+      toast.error(getErrorMessage(err, "无法打开完整控制台"));
+    }
+  };
+
+  const isBusy = quarantineMutation.isPending || resetMutation.isPending;
+  const isQuarantined = grimselAgent?.quarantined === true;
+  const protectionState = overview?.protectionState ?? "starting";
+  const pad = layout.compact ? 12 : 14;
+
+  return (
+    <View
+      style={{
+        flex: 1,
+        minHeight: 0,
+        backgroundColor: theme.colors.surface0,
+      }}
+    >
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: pad,
+          paddingTop: 12,
+          paddingBottom: 10,
+          borderBottomWidth: 1,
+          borderBottomColor: theme.colors.border,
+          gap: 8,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
+          <Icon
+            name={isQuarantined ? "ShieldAlert" : "Shield"}
+            size={16}
+            color={
+              isQuarantined || protectionState === "failed"
+                ? theme.colors.statusDanger
+                : theme.colors.accent
+            }
+          />
+          <Text
+            numberOfLines={1}
+            style={{
+              color: theme.colors.foreground,
+              fontSize: fonts.base,
+              fontWeight: "700",
+              flex: 1,
+            }}
+          >
+            Grimsel 运行态
+          </Text>
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+          {controlPlaneGeneration != null ? (
+            <StatusBadge theme={theme} label={`Grimsel gen-${controlPlaneGeneration}`} tone="accent" />
+          ) : null}
+          {agentGeneration != null ? (
+            <StatusBadge
+              theme={theme}
+              label={`Agent gen-${agentGeneration}`}
+              tone={
+                controlPlaneGeneration != null && agentGeneration !== controlPlaneGeneration
+                  ? "warning"
+                  : "muted"
+              }
+            />
+          ) : null}
+        </View>
+      </View>
+
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={{
+          padding: pad,
+          gap: 10,
+        }}
+      >
+        {overview?.launchError ? (
+          <AlertBanner
+            theme={theme}
+            tone="danger"
+            title="Grimsel Box 启动失败"
+            message={overview.launchError}
+            icon="ShieldOff"
+          />
+        ) : null}
+
+        {overviewQuery.isError || (overview && !overview.reachable) ? (
+          <AlertBanner
+            theme={theme}
+            tone="danger"
+            title="Grimsel 不可达"
+            message={
+              overview?.error ??
+              getErrorMessage(overviewQuery.error, "无法连接 dbox-server，请检查插件设置")
+            }
+            icon="ShieldOff"
+            trailing={
+              <ActionButton
+                theme={theme}
+                compact
+                tone="danger"
+                icon="RefreshCw"
+                label="重试"
+                onPress={() => {
+                  void overviewQuery.refetch();
+                }}
+              />
+            }
+          />
+        ) : overview && overview.reachable && overview.error ? (
+          <AlertBanner
+            theme={theme}
+            tone="warning"
+            title="控制面数据拉取异常"
+            message={overview.error}
+            icon="AlertTriangle"
+            trailing={
+              <ActionButton
+                theme={theme}
+                compact
+                tone="warning"
+                icon="RefreshCw"
+                label="重试"
+                onPress={() => {
+                  void overviewQuery.refetch();
+                }}
+              />
+            }
+          />
+        ) : null}
+
+        {health?.poisoned ? (
+          <AlertBanner
+            theme={theme}
+            tone="danger"
+            title="控制面处于 POISONED 状态"
+            message="dbox-server 策略引擎或状态处于保护锁定态，请立即检查控制面日志。"
+            icon="AlertTriangle"
+          />
+        ) : null}
+
+        {health?.storage_error ? (
+          <AlertBanner
+            theme={theme}
+            tone="danger"
+            title="控制面存储异常"
+            message={health.storage_error}
+            icon="AlertTriangle"
+          />
+        ) : null}
+
+        <Card theme={theme} padding={10}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 6,
+            }}
+          >
+            <StatusBadge
+              theme={theme}
+              showDot
+              tone={getProtectionStateTone(protectionState)}
+              label={getProtectionStateLabel(protectionState)}
+            />
+            <StatusBadge
+              theme={theme}
+              tone={
+                !grimselAgent
+                  ? "muted"
+                  : taintCount > 0
+                    ? "warning"
+                    : grimselAgent.status === "offline"
+                      ? "muted"
+                      : "success"
+              }
+              label={
+                !grimselAgent
+                  ? "污点未知"
+                  : taintCount > 0
+                    ? `污点 ${taintCount}`
+                    : grimselAgent.status === "offline"
+                      ? "离线（历史无污点）"
+                      : "Clean"
+              }
+            />
+            <StatusBadge
+              theme={theme}
+              tone={(grimselAgent?.deny_count ?? 0) > 0 ? "danger" : "muted"}
+              label={`Deny ${grimselAgent?.deny_count ?? 0}`}
+            />
+          </View>
+
+          {overview?.protectionReason ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.sm }}>
+              {overview.protectionReason}
+            </Text>
+          ) : null}
+
+          <View style={{ gap: 4 }}>
+            <Text
+              numberOfLines={1}
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: fonts.sm,
+              }}
+            >
+              Agent ID:{" "}
+              <Text
+                style={{
+                  color: theme.colors.foreground,
+                  fontFamily: MONOSPACE_FONT,
+                  fontSize: fonts.code,
+                }}
+              >
+                {targetGrimselAgentId ?? "--"}
+              </Text>
+            </Text>
+            <Text
+              numberOfLines={1}
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: fonts.sm,
+              }}
+            >
+              分组:{" "}
+              <Text
+                style={{
+                  color: theme.colors.foreground,
+                  fontFamily: MONOSPACE_FONT,
+                  fontSize: fonts.code,
+                }}
+              >
+                {grimselAgent?.group_id ?? overview?.groupId ?? "--"}
+              </Text>
+            </Text>
+            <Text
+              numberOfLines={1}
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: fonts.sm,
+              }}
+            >
+              风险分: {grimselAgent?.risk ?? 0} · 心跳:{" "}
+              {formatRelativeNs(grimselAgent?.last_seen_ns)} · 哈希:{" "}
+              {formatShortHash(health?.policy_hash, 8)}
+            </Text>
+          </View>
+
+          {taintCount > 0 && grimselAgent ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+              {grimselAgent.taints.conf.map((label) => (
+                <StatusBadge
+                  key={`c-${label}`}
+                  theme={theme}
+                  tone="danger"
+                  label={`conf:${label}`}
+                />
+              ))}
+              {grimselAgent.taints.integ.map((label) => (
+                <StatusBadge
+                  key={`i-${label}`}
+                  theme={theme}
+                  tone="warning"
+                  label={`integ:${label}`}
+                />
+              ))}
+            </View>
+          ) : null}
+        </Card>
+
+        {confirmMode && targetGrimselAgentId && confirmMode.agentId === targetGrimselAgentId ? (
+          <Card
+            theme={theme}
+            padding={10}
+            borderColor={
+              confirmMode.action === "quarantine"
+                ? theme.colors.statusDanger
+                : theme.colors.statusSuccess
+            }
+          >
+            <Text
+              style={{
+                color: theme.colors.foreground,
+                fontSize: fonts.sm,
+                fontWeight: "600",
+              }}
+            >
+              {confirmMode.action === "quarantine"
+                ? `确认立即隔离 ${confirmMode.agentId}？`
+                : `确认解封 ${confirmMode.agentId} 并重置风险分？`}
+            </Text>
+            <Text
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: fonts.sm,
+              }}
+            >
+              {confirmMode.action === "quarantine"
+                ? "隔离后该沙箱 Agent 后续受控工具调用将被 Grimsel 立即拦截。"
+                : "解封后将解除隔离标志并将累计风险分归零。"}
+            </Text>
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              <View style={{ flex: 1 }}>
+                <ActionButton
+                  theme={theme}
+                  compact
+                  solid
+                  tone={confirmMode.action === "quarantine" ? "danger" : "success"}
+                  label={
+                    isBusy
+                      ? "提交中..."
+                      : confirmMode.action === "quarantine"
+                        ? "确认隔离"
+                        : "确认解封"
+                  }
+                  disabled={isBusy}
+                  onPress={() => {
+                    if (confirmMode.action === "quarantine") {
+                      quarantineMutation.mutate(confirmMode.agentId);
+                    } else {
+                      resetMutation.mutate(confirmMode.agentId);
+                    }
+                  }}
+                />
+              </View>
+              <ActionButton
+                theme={theme}
+                compact
+                tone="muted"
+                label="取消"
+                disabled={isBusy}
+                onPress={() => setConfirmMode(null)}
+              />
+            </View>
+          </Card>
+        ) : null}
+
+        <View style={{ gap: 8 }}>
+          <ActionButton
+            theme={theme}
+            solid
+            tone="accent"
+            icon="Shield"
+            label="打开风控面板"
+            onPress={handleOpenPanel}
+          />
+          <ActionButton
+            theme={theme}
+            tone={isQuarantined ? "success" : "danger"}
+            icon={isQuarantined ? "Unlock" : "Lock"}
+            label={isQuarantined ? "一键解封 / 重置风险" : "一键隔离 Agent"}
+            disabled={!targetGrimselAgentId || !overview?.reachable || isBusy}
+            onPress={() => {
+              if (!targetGrimselAgentId) return;
+              setConfirmMode({
+                action: isQuarantined ? "reset" : "quarantine",
+                agentId: targetGrimselAgentId,
+              });
+            }}
+          />
+          <ActionButton
+            theme={theme}
+            tone="muted"
+            icon="ExternalLink"
+            label="在浏览器打开完整控制台"
+            onPress={() => {
+              void handleOpenConsole();
+            }}
+          />
+        </View>
+      </ScrollView>
+    </View>
+  );
+}
+
+export function GrimselComposerPill({
+  agentId,
+  workspaceId,
+  openPopover,
+}: PluginComposerPillItemProps) {
+  const settings = useSettings(grimselSettings);
+  const dboxUrl =
+    settings.status === "ready" && settings.values.dboxUrl.trim().length > 0
+      ? settings.values.dboxUrl
+      : DEFAULT_DBOX_URL;
+
+  const agentMeta = useAgent(agentId, (agent) => ({
+    provider: agent.provider,
+    workspaceId: agent.workspaceId,
+    title: agent.title,
+    status: agent.status,
+    grimselAgentId:
+      typeof agent.metadata?.["grimsel.agentId"] === "string"
+        ? agent.metadata["grimsel.agentId"]
+        : null,
+  }));
+
+  const isManagedProvider = isManagedGrimselProvider(agentMeta?.provider);
+  const hasTaggedGrimselSession = Boolean(agentMeta?.grimselAgentId);
+  const legacyWrapEnabled =
+    settings.status === "ready" &&
+    (settings.values.wrapAllLegacyProviders === true ||
+      settings.values.wrapAgents === true);
+
+  // Zero-overhead for ordinary Paseo agents: only poll Grimsel when the agent uses a
+  // managed `grimsel-*` provider, was explicitly tagged with a Grimsel session, or legacy wrap is on.
+  const shouldQueryGrimsel =
+    Boolean(agentMeta) &&
+    (isManagedProvider || hasTaggedGrimselSession || legacyWrapEnabled);
+
+  const effectiveWorkspaceId = agentMeta?.workspaceId ?? workspaceId;
+  const getAgentOverview = useRpc(grimselGetAgentOverviewRpc);
+
+  const overviewQuery = useQuery({
+    queryKey: grimselQueryKeys.agentOverview(
+      dboxUrl,
+      agentId,
+      effectiveWorkspaceId,
+      agentMeta?.provider,
+    ),
+    queryFn: () =>
+      getAgentOverview({
+        paseoAgentId: agentId,
+        workspaceId: effectiveWorkspaceId,
+        provider: agentMeta?.provider,
+      }),
+    enabled: shouldQueryGrimsel,
+    refetchInterval: 10_000,
+    staleTime: 5_000,
+    retry: 1,
+  });
+
+  const pill = useMemo(() => {
+    if (!agentMeta || !shouldQueryGrimsel) {
+      return null;
+    }
+    return resolveComposerPillPresentation({
+      provider: agentMeta.provider,
+      agentStatus: agentMeta.status,
+      isLoading: overviewQuery.isLoading,
+      isError: overviewQuery.isError,
+      overview: overviewQuery.data ?? null,
+    });
+  }, [
+    agentMeta,
+    shouldQueryGrimsel,
+    overviewQuery.data,
+    overviewQuery.isError,
+    overviewQuery.isLoading,
+  ]);
+
+  if (!pill) {
+    return null;
+  }
+
+  return (
+    <ComposerPill
+      icon={pill.icon}
+      label={pill.label}
+      title={pill.title}
+      onPress={() => openPopover(GrimselStatusPopover)}
+    />
+  );
+}

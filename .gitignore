@@ -1,0 +1,17 @@
+/target/
+bench/*/target/
+**/node_modules/
+**/dist/
+*.redb
+*.redb-lock
+/data/
+/tmp/
+bench/agents/runs/
+__pycache__/
+*.pyc
+.DS_Store
+**/.DS_Store
+*.swp
+*~
+.idea/
+.vscode/

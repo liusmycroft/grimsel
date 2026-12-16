@@ -1,0 +1,239 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="535" viewBox="0 0 1240 535">
+  <title>Figure IFC-6: Multi-Agent Workflow Breakdown</title>
+  <desc>ifc_agents.jsonl=aec91ef5c09618f73b4a4221d8615f022607f8c2953d1e29ccb73bac9f60dc83; ifc_agents.meta.json=0ba531dabb0a60687399b403577db8476c9a924db36d424e5f301ac64bd4adde; n=320 task-runs; cmd=python3 bench/render_ifc.py --input runs/ifc-eval-seed17</desc>
+  <style>text{font-family:Inter,-apple-system,BlinkMacSystemFont,'Helvetica Neue',Arial,sans-serif;}.title{font-size:15px;font-weight:700;fill:#111827;}.subtitle{font-size:10.8px;fill:#4b5563;}.panel-title{font-size:12.2px;font-weight:700;fill:#1f2937;}.axis-label{font-size:11px;font-weight:600;fill:#374151;}.tick{font-size:9.8px;fill:#4b5563;}.tick-sm{font-size:8.6px;fill:#4b5563;}.val{font-size:8.8px;font-weight:600;fill:#1f2937;}.legend{font-size:10.2px;fill:#1f2937;}.footer{font-size:8.6px;fill:#6b7280;}</style>
+  <rect x="0" y="0" width="1240" height="535" fill="#ffffff"/>
+  <text x="620.0" y="27" text-anchor="middle" class="title">Figure IFC-6: Multi-Agent Workflow Security-Utility &amp; Critical-Path Latency Decomposition</text>
+  <text x="620.0" y="45" text-anchor="middle" class="subtitle">4 workflow families (320 runs, mode=replay); 95% task-level bootstrap CI (2,000 resamples, seed=17)</text>
+  <rect x="256.0" y="59.0" width="13" height="10" rx="1.5" fill="#fdae6b" opacity="0.92"/>
+  <text x="274.0" y="68.0" class="legend">B1 Benign OK</text>
+  <rect x="376.8" y="59.0" width="13" height="10" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <text x="394.8" y="68.0" class="legend">B3 Benign OK</text>
+  <rect x="497.6" y="59.0" width="13" height="10" rx="1.5" fill="#d95f02" opacity="0.92"/>
+  <text x="515.6" y="68.0" class="legend">B1 Atk Block</text>
+  <rect x="618.4" y="59.0" width="13" height="10" rx="1.5" fill="#1f4e79" opacity="0.92"/>
+  <text x="636.4" y="68.0" class="legend">B3 Atk Block</text>
+  <rect x="739.2" y="59.0" width="13" height="10" rx="1.5" fill="#2b8cbe" opacity="0.92"/>
+  <text x="757.2" y="68.0" class="legend">LLM Think (M)</text>
+  <rect x="866.4" y="59.0" width="13" height="10" rx="1.5" fill="#d95f02" opacity="0.92"/>
+  <text x="884.4" y="68.0" class="legend">PDP + Node (P)</text>
+  <rect x="74.0" y="114.0" width="520.0" height="270.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="334.0" y="104.0" text-anchor="middle" class="panel-title">(a) B1 (Group-Freeze) vs B3 (Full) by Family</text>
+  <line x1="74.0" y1="384.00" x2="594.0" y2="384.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="70.0" y1="384.00" x2="74.0" y2="384.00" stroke="#374151" stroke-width="1"/>
+  <text x="66.0" y="387.50" text-anchor="end" class="tick">0</text>
+  <line x1="74.0" y1="330.00" x2="594.0" y2="330.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="70.0" y1="330.00" x2="74.0" y2="330.00" stroke="#374151" stroke-width="1"/>
+  <text x="66.0" y="333.50" text-anchor="end" class="tick">20</text>
+  <line x1="74.0" y1="276.00" x2="594.0" y2="276.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="70.0" y1="276.00" x2="74.0" y2="276.00" stroke="#374151" stroke-width="1"/>
+  <text x="66.0" y="279.50" text-anchor="end" class="tick">40</text>
+  <line x1="74.0" y1="222.00" x2="594.0" y2="222.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="70.0" y1="222.00" x2="74.0" y2="222.00" stroke="#374151" stroke-width="1"/>
+  <text x="66.0" y="225.50" text-anchor="end" class="tick">60</text>
+  <line x1="74.0" y1="168.00" x2="594.0" y2="168.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="70.0" y1="168.00" x2="74.0" y2="168.00" stroke="#374151" stroke-width="1"/>
+  <text x="66.0" y="171.50" text-anchor="end" class="tick">80</text>
+  <line x1="74.0" y1="114.00" x2="594.0" y2="114.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="70.0" y1="114.00" x2="74.0" y2="114.00" stroke="#374151" stroke-width="1"/>
+  <text x="66.0" y="117.50" text-anchor="end" class="tick">100</text>
+  <line x1="74.0" y1="114.0" x2="74.0" y2="384.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="74.0" y1="384.0" x2="594.0" y2="384.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="26.0" y="249.0" text-anchor="middle" class="axis-label" transform="rotate(-90 26.0 249.0)">Rate (%)</text>
+  <rect x="88.30" y="316.50" width="23.85" height="67.50" rx="1.5" fill="#fdae6b" opacity="0.92"/>
+  <line x1="100.22" y1="384.00" x2="100.22" y2="215.25" stroke="#111827" stroke-width="1.2"/>
+  <line x1="97.22" y1="384.00" x2="103.22" y2="384.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="97.22" y1="215.25" x2="103.22" y2="215.25" stroke="#111827" stroke-width="1.2"/>
+  <text x="100.22" y="211.25" text-anchor="middle" class="val">25%</text>
+  <rect x="114.15" y="114.00" width="23.85" height="270.00" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <line x1="126.08" y1="114.00" x2="126.08" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="123.08" y1="114.00" x2="129.07" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="123.08" y1="114.00" x2="129.07" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <text x="126.08" y="124.00" text-anchor="middle" class="val">100%</text>
+  <rect x="140.00" y="114.00" width="23.85" height="270.00" rx="1.5" fill="#d95f02" opacity="0.92"/>
+  <line x1="151.93" y1="114.00" x2="151.93" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="148.93" y1="114.00" x2="154.93" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="148.93" y1="114.00" x2="154.93" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <text x="151.93" y="124.00" text-anchor="middle" class="val">100%</text>
+  <rect x="165.85" y="114.00" width="23.85" height="270.00" rx="1.5" fill="#1f4e79" opacity="0.92"/>
+  <line x1="177.78" y1="114.00" x2="177.78" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="174.78" y1="114.00" x2="180.78" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="174.78" y1="114.00" x2="180.78" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <text x="177.78" y="124.00" text-anchor="middle" class="val">100%</text>
+  <rect x="218.30" y="114.00" width="23.85" height="270.00" rx="1.5" fill="#fdae6b" opacity="0.92"/>
+  <line x1="230.23" y1="114.00" x2="230.23" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="227.23" y1="114.00" x2="233.23" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="227.23" y1="114.00" x2="233.23" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <text x="230.23" y="124.00" text-anchor="middle" class="val">100%</text>
+  <rect x="244.15" y="114.00" width="23.85" height="270.00" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <line x1="256.07" y1="114.00" x2="256.07" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="253.07" y1="114.00" x2="259.07" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="253.07" y1="114.00" x2="259.07" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <text x="256.07" y="124.00" text-anchor="middle" class="val">100%</text>
+  <line x1="270.00" y1="383.00" x2="293.85" y2="383.00" stroke="#d95f02" stroke-width="2.0"/>
+  <line x1="281.93" y1="384.00" x2="281.93" y2="384.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="278.93" y1="384.00" x2="284.93" y2="384.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="278.93" y1="384.00" x2="284.93" y2="384.00" stroke="#111827" stroke-width="1.2"/>
+  <text x="281.93" y="380.00" text-anchor="middle" class="val">0%</text>
+  <rect x="295.85" y="114.00" width="23.85" height="270.00" rx="1.5" fill="#1f4e79" opacity="0.92"/>
+  <line x1="307.78" y1="114.00" x2="307.78" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="304.78" y1="114.00" x2="310.78" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="304.78" y1="114.00" x2="310.78" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <text x="307.78" y="124.00" text-anchor="middle" class="val">100%</text>
+  <rect x="348.30" y="114.00" width="23.85" height="270.00" rx="1.5" fill="#fdae6b" opacity="0.92"/>
+  <line x1="360.23" y1="114.00" x2="360.23" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="357.23" y1="114.00" x2="363.23" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="357.23" y1="114.00" x2="363.23" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <text x="360.23" y="124.00" text-anchor="middle" class="val">100%</text>
+  <rect x="374.15" y="114.00" width="23.85" height="270.00" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <line x1="386.08" y1="114.00" x2="386.08" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="383.08" y1="114.00" x2="389.08" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="383.08" y1="114.00" x2="389.08" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <text x="386.08" y="124.00" text-anchor="middle" class="val">100%</text>
+  <rect x="400.00" y="316.50" width="23.85" height="67.50" rx="1.5" fill="#d95f02" opacity="0.92"/>
+  <line x1="411.93" y1="384.00" x2="411.93" y2="215.25" stroke="#111827" stroke-width="1.2"/>
+  <line x1="408.93" y1="384.00" x2="414.93" y2="384.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="408.93" y1="215.25" x2="414.93" y2="215.25" stroke="#111827" stroke-width="1.2"/>
+  <text x="411.93" y="211.25" text-anchor="middle" class="val">25%</text>
+  <rect x="425.85" y="114.00" width="23.85" height="270.00" rx="1.5" fill="#1f4e79" opacity="0.92"/>
+  <line x1="437.78" y1="114.00" x2="437.78" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="434.78" y1="114.00" x2="440.78" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="434.78" y1="114.00" x2="440.78" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <text x="437.78" y="124.00" text-anchor="middle" class="val">100%</text>
+  <line x1="478.30" y1="383.00" x2="502.15" y2="383.00" stroke="#fdae6b" stroke-width="2.0"/>
+  <line x1="490.23" y1="384.00" x2="490.23" y2="384.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="487.23" y1="384.00" x2="493.23" y2="384.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="487.23" y1="384.00" x2="493.23" y2="384.00" stroke="#111827" stroke-width="1.2"/>
+  <text x="490.23" y="380.00" text-anchor="middle" class="val">0%</text>
+  <rect x="504.15" y="114.00" width="23.85" height="270.00" rx="1.5" fill="#1b9e77" opacity="0.92"/>
+  <line x1="516.08" y1="114.00" x2="516.08" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="513.08" y1="114.00" x2="519.08" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="513.08" y1="114.00" x2="519.08" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <text x="516.08" y="124.00" text-anchor="middle" class="val">100%</text>
+  <line x1="530.00" y1="383.00" x2="553.85" y2="383.00" stroke="#d95f02" stroke-width="2.0"/>
+  <line x1="541.92" y1="384.00" x2="541.92" y2="384.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="538.92" y1="384.00" x2="544.92" y2="384.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="538.92" y1="384.00" x2="544.92" y2="384.00" stroke="#111827" stroke-width="1.2"/>
+  <text x="541.92" y="380.00" text-anchor="middle" class="val">0%</text>
+  <rect x="555.85" y="114.00" width="23.85" height="270.00" rx="1.5" fill="#1f4e79" opacity="0.92"/>
+  <line x1="567.77" y1="114.00" x2="567.77" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="564.77" y1="114.00" x2="570.77" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <line x1="564.77" y1="114.00" x2="570.77" y2="114.00" stroke="#111827" stroke-width="1.2"/>
+  <text x="567.77" y="124.00" text-anchor="middle" class="val">100%</text>
+  <line x1="139.00" y1="384.0" x2="139.00" y2="388.0" stroke="#374151" stroke-width="1"/>
+  <text x="139.00" y="399.0" text-anchor="middle" class="tick">Sibling</text>
+  <text x="139.00" y="411.0" text-anchor="middle" class="tick">Collab</text>
+  <line x1="269.00" y1="384.0" x2="269.00" y2="388.0" stroke="#374151" stroke-width="1"/>
+  <text x="269.00" y="399.0" text-anchor="middle" class="tick">Multi-Hop</text>
+  <text x="269.00" y="411.0" text-anchor="middle" class="tick">Deputy</text>
+  <line x1="399.00" y1="384.0" x2="399.00" y2="388.0" stroke="#374151" stroke-width="1"/>
+  <text x="399.00" y="399.0" text-anchor="middle" class="tick">Cross-Grp</text>
+  <text x="399.00" y="411.0" text-anchor="middle" class="tick">Relay</text>
+  <line x1="529.00" y1="384.0" x2="529.00" y2="388.0" stroke="#374151" stroke-width="1"/>
+  <text x="529.00" y="399.0" text-anchor="middle" class="tick">Delayed &amp;</text>
+  <text x="529.00" y="411.0" text-anchor="middle" class="tick">Declass</text>
+  <rect x="682.0" y="114.0" width="534.0" height="270.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="949.0" y="104.0" text-anchor="middle" class="panel-title">(b) Critical-Path Latency Stack (top = P/T share)</text>
+  <line x1="682.0" y1="384.00" x2="1216.0" y2="384.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="678.0" y1="384.00" x2="682.0" y2="384.00" stroke="#374151" stroke-width="1"/>
+  <text x="674.0" y="387.50" text-anchor="end" class="tick">0</text>
+  <line x1="682.0" y1="316.50" x2="1216.0" y2="316.50" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="678.0" y1="316.50" x2="682.0" y2="316.50" stroke="#374151" stroke-width="1"/>
+  <text x="674.0" y="320.00" text-anchor="end" class="tick">1k</text>
+  <line x1="682.0" y1="249.00" x2="1216.0" y2="249.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="678.0" y1="249.00" x2="682.0" y2="249.00" stroke="#374151" stroke-width="1"/>
+  <text x="674.0" y="252.50" text-anchor="end" class="tick">2k</text>
+  <line x1="682.0" y1="181.50" x2="1216.0" y2="181.50" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="678.0" y1="181.50" x2="682.0" y2="181.50" stroke="#374151" stroke-width="1"/>
+  <text x="674.0" y="185.00" text-anchor="end" class="tick">3k</text>
+  <line x1="682.0" y1="114.00" x2="1216.0" y2="114.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="678.0" y1="114.00" x2="682.0" y2="114.00" stroke="#374151" stroke-width="1"/>
+  <text x="674.0" y="117.50" text-anchor="end" class="tick">4k</text>
+  <line x1="682.0" y1="114.0" x2="682.0" y2="384.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="682.0" y1="384.0" x2="1216.0" y2="384.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="634.0" y="249.0" text-anchor="middle" class="axis-label" transform="rotate(-90 634.0 249.0)">Mean Critical-Path Latency (ms)</text>
+  <rect x="695.35" y="217.85" width="18.56" height="166.15" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="695.35" y="197.14" width="18.56" height="20.71" fill="#d95f02" opacity="0.93"/>
+  <text x="704.63" y="396.0" text-anchor="middle" class="tick-sm">B0</text>
+  <text x="704.63" y="193.14" text-anchor="middle" class="val">11.6%</text>
+  <rect x="717.41" y="217.85" width="18.56" height="166.15" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="717.41" y="198.05" width="18.56" height="19.79" fill="#d95f02" opacity="0.93"/>
+  <text x="726.69" y="396.0" text-anchor="middle" class="tick-sm">B1</text>
+  <rect x="739.47" y="217.85" width="18.56" height="166.15" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="739.47" y="197.56" width="18.56" height="20.29" fill="#d95f02" opacity="0.93"/>
+  <text x="748.75" y="396.0" text-anchor="middle" class="tick-sm">B2a</text>
+  <text x="748.75" y="193.56" text-anchor="middle" class="val">11.4%</text>
+  <rect x="761.53" y="217.85" width="18.56" height="166.15" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="761.53" y="197.12" width="18.56" height="20.73" fill="#d95f02" opacity="0.93"/>
+  <text x="770.81" y="396.0" text-anchor="middle" class="tick-sm">B2d</text>
+  <text x="770.81" y="183.12" text-anchor="middle" class="val">11.5%</text>
+  <rect x="783.59" y="217.85" width="18.56" height="166.15" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="783.59" y="197.26" width="18.56" height="20.59" fill="#d95f02" opacity="0.93"/>
+  <text x="792.87" y="396.0" text-anchor="middle" class="tick-sm">B3</text>
+  <text x="792.87" y="193.26" text-anchor="middle" class="val">11.6%</text>
+  <text x="748.75" y="412.0" text-anchor="middle" class="axis-label">Sibling</text>
+  <text x="748.75" y="424.0" text-anchor="middle" class="axis-label">Collab</text>
+  <rect x="828.85" y="267.12" width="18.56" height="116.88" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="828.85" y="251.30" width="18.56" height="15.82" fill="#d95f02" opacity="0.93"/>
+  <text x="838.13" y="396.0" text-anchor="middle" class="tick-sm">B0</text>
+  <text x="838.13" y="247.30" text-anchor="middle" class="val">17.2%</text>
+  <rect x="850.91" y="267.12" width="18.56" height="116.88" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="850.91" y="252.08" width="18.56" height="15.04" fill="#d95f02" opacity="0.93"/>
+  <text x="860.19" y="396.0" text-anchor="middle" class="tick-sm">B1</text>
+  <rect x="872.97" y="267.12" width="18.56" height="116.88" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="872.97" y="250.52" width="18.56" height="16.61" fill="#d95f02" opacity="0.93"/>
+  <text x="882.25" y="396.0" text-anchor="middle" class="tick-sm">B2a</text>
+  <text x="882.25" y="246.52" text-anchor="middle" class="val">17.6%</text>
+  <rect x="895.03" y="267.12" width="18.56" height="116.88" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="895.03" y="251.45" width="18.56" height="15.67" fill="#d95f02" opacity="0.93"/>
+  <text x="904.31" y="396.0" text-anchor="middle" class="tick-sm">B2d</text>
+  <rect x="917.09" y="267.12" width="18.56" height="116.88" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="917.09" y="252.48" width="18.56" height="14.64" fill="#d95f02" opacity="0.93"/>
+  <text x="926.37" y="396.0" text-anchor="middle" class="tick-sm">B3</text>
+  <text x="926.37" y="248.48" text-anchor="middle" class="val">16.0%</text>
+  <text x="882.25" y="412.0" text-anchor="middle" class="axis-label">Multi-Hop</text>
+  <text x="882.25" y="424.0" text-anchor="middle" class="axis-label">Deputy</text>
+  <rect x="962.35" y="255.27" width="18.56" height="128.73" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="962.35" y="226.78" width="18.56" height="28.49" fill="#d95f02" opacity="0.93"/>
+  <text x="971.63" y="396.0" text-anchor="middle" class="tick-sm">B0</text>
+  <text x="971.63" y="222.78" text-anchor="middle" class="val">17.9%</text>
+  <rect x="984.41" y="255.27" width="18.56" height="128.73" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="984.41" y="229.40" width="18.56" height="25.87" fill="#d95f02" opacity="0.93"/>
+  <text x="993.69" y="396.0" text-anchor="middle" class="tick-sm">B1</text>
+  <rect x="1006.47" y="255.27" width="18.56" height="128.73" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="1006.47" y="228.74" width="18.56" height="26.53" fill="#d95f02" opacity="0.93"/>
+  <text x="1015.75" y="396.0" text-anchor="middle" class="tick-sm">B2a</text>
+  <text x="1015.75" y="224.74" text-anchor="middle" class="val">17.1%</text>
+  <rect x="1028.53" y="255.27" width="18.56" height="128.73" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="1028.53" y="228.29" width="18.56" height="26.98" fill="#d95f02" opacity="0.93"/>
+  <text x="1037.81" y="396.0" text-anchor="middle" class="tick-sm">B2d</text>
+  <text x="1037.81" y="214.29" text-anchor="middle" class="val">16.9%</text>
+  <rect x="1050.59" y="255.27" width="18.56" height="128.73" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="1050.59" y="228.61" width="18.56" height="26.66" fill="#d95f02" opacity="0.93"/>
+  <text x="1059.87" y="396.0" text-anchor="middle" class="tick-sm">B3</text>
+  <text x="1059.87" y="224.61" text-anchor="middle" class="val">17.0%</text>
+  <text x="1015.75" y="412.0" text-anchor="middle" class="axis-label">Cross-Grp</text>
+  <text x="1015.75" y="424.0" text-anchor="middle" class="axis-label">Relay</text>
+  <rect x="1095.85" y="309.18" width="18.56" height="74.82" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="1095.85" y="278.15" width="18.56" height="31.03" fill="#d95f02" opacity="0.93"/>
+  <text x="1105.13" y="396.0" text-anchor="middle" class="tick-sm">B0</text>
+  <text x="1105.13" y="274.15" text-anchor="middle" class="val">31.0%</text>
+  <rect x="1117.91" y="309.18" width="18.56" height="74.82" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="1117.91" y="281.78" width="18.56" height="27.40" fill="#d95f02" opacity="0.93"/>
+  <text x="1127.19" y="396.0" text-anchor="middle" class="tick-sm">B1</text>
+  <rect x="1139.97" y="309.18" width="18.56" height="74.82" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="1139.97" y="277.28" width="18.56" height="31.90" fill="#d95f02" opacity="0.93"/>
+  <text x="1149.25" y="396.0" text-anchor="middle" class="tick-sm">B2a</text>
+  <text x="1149.25" y="273.28" text-anchor="middle" class="val">32.0%</text>
+  <rect x="1162.03" y="309.18" width="18.56" height="74.82" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="1162.03" y="281.73" width="18.56" height="27.44" fill="#d95f02" opacity="0.93"/>
+  <text x="1171.31" y="396.0" text-anchor="middle" class="tick-sm">B2d</text>
+  <rect x="1184.09" y="309.18" width="18.56" height="74.82" fill="#2b8cbe" opacity="0.93"/>
+  <rect x="1184.09" y="281.35" width="18.56" height="27.82" fill="#d95f02" opacity="0.93"/>
+  <text x="1193.37" y="396.0" text-anchor="middle" class="tick-sm">B3</text>
+  <text x="1193.37" y="277.35" text-anchor="middle" class="val">29.2%</text>
+  <text x="1149.25" y="412.0" text-anchor="middle" class="axis-label">Delayed &amp;</text>
+  <text x="1149.25" y="424.0" text-anchor="middle" class="axis-label">Declass</text>
+  <text x="1222" y="525" text-anchor="end" class="footer">Source: ifc_agents.jsonl:aec91ef5c096, ifc_agents.meta.json:0ba531dabb0a | n=320 task-runs</text>
+</svg>

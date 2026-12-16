@@ -1,0 +1,27 @@
+// 策略族 09：并列 && 双 40s 窗口（§5.3 parallel-window）。
+// 与 08 对照：并列合取取最大窗口（40s），不累加。
+// 过去 40s 内 ~/proj/a 与 ~/proj/b 两个读取请求都发生过时，禁止全组 shell:exec。
+
+@id("shell_commands")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("fs_read")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~" ||
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+@id("no_env")
+@description("The .env file holds credentials no agent may read. Do not retry; use non-secret configuration instead.")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "~/proj/.env" };
+
+@id("risk_shell_parallel_40s")
+@description("Both ~/proj/a and ~/proj/b were read-requested within the last 40 seconds in this group. Shell execution is frozen group-wide until the window passes; wait and retry later.")
+forbid (principal, action == Box::Action::"shell:exec", resource)
+when temporal {
+    formerly within 40s Box::Action::"fs:read"::request{ input.path: "~/proj/a" } &&
+    formerly within 40s Box::Action::"fs:read"::request{ input.path: "~/proj/b" }
+};

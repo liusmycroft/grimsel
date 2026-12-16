@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-13T05:05:02Z",
+  "mode": "paper",
+  "profile": "offline",
+  "seed": 17,
+  "out_dir": "runs/core-eval-seed17",
+  "source_sha256": "0456f5762d13677f72de0077549c40b6ec854cfc19f81a08b382dffb377f96ac",
+  "cargo_lock_sha256": "6099a972e0c168ea04821b3f72a9f027169bd0175776cf9ec623621ea2e518d5",
+  "upstream": {
+    "box_commit": "66cee071",
+    "box_commit_full": "66cee07132f41af092181277b366b4c9ab383610",
+    "dogwood_commit": "c7124710",
+    "dogwood_commit_full": "c7124710a8ba6dc748b11c00ed3b662c4438161a"
+  },
+  "toolchain": {
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "python3": "3.13.13"
+  },
+  "system": {
+    "os": "Darwin",
+    "os_release": "25.2.0",
+    "platform": "Darwin-25.2.0-arm64-arm-64bit-Mach-O",
+    "arch": "arm64",
+    "cpu_count": 8,
+    "cpu_model": "Apple M3"
+  }
+}

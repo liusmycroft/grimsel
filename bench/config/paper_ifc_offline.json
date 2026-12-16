@@ -1,0 +1,57 @@
+{
+  "profile": "paper_ifc_offline",
+  "description": "Paper offline configuration for Grimsel IFC & multi-hop delegation quantitative benchmarks (E1-E5). Deterministic loopback + redb execution targeting ~4-6 minutes end-to-end.",
+  "seed": 17,
+  "runtime_target_secs": [240, 360],
+  "ifc_micro": {
+    "inproc_warmup": 200,
+    "inproc_samples": 1000,
+    "loopback_warmup": 200,
+    "loopback_samples": 1000,
+    "hop_counts": [1, 2, 4, 8],
+    "obligation_counts": [1, 2, 4]
+  },
+  "ifc_scale_state": {
+    "objects_n": [0, 100, 1000, 5000, 10000],
+    "closed_tasks_k": [1000, 5000],
+    "storage_modes": ["monolithic", "sharded_64"],
+    "warmup": 10,
+    "samples": 100
+  },
+  "ifc_scale_conc": {
+    "modes": [
+      "dogwood_sharded",
+      "full_fastpath",
+      "full_realistic_10",
+      "full_heavy_50",
+      "full_fastpath_with_poll"
+    ],
+    "concurrency": [1, 4, 16, 32],
+    "groups": [1, 4, 8],
+    "repeats": 3,
+    "warmup": 20,
+    "target_requests": 400,
+    "min_requests": 60,
+    "max_duration_ms": 800,
+    "high_conc_duration_ms": 2000,
+    "hard_deadline_ms": 5000,
+    "min_poll_samples": 20
+  },
+  "ifc_node_pep": {
+    "file_hash_sizes": [1024, 65536, 1048576, 4194304, 8388608],
+    "file_hash_warmup": 20,
+    "file_hash_samples": 200,
+    "stdio_mcp_sizes": [1024, 65536],
+    "stdio_mcp_warmup": 20,
+    "stdio_mcp_samples": 200,
+    "mitm_egress_warmup": 20,
+    "mitm_egress_samples": 150
+  },
+  "ifc_fault": {
+    "iterations_per_cutpoint": 50,
+    "retention_prune_events": 10000,
+    "retention_prune_objects": 1000,
+    "retention_prune_tasks": 200,
+    "retention_secs": 1
+  }
+}

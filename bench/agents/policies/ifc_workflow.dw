@@ -1,0 +1,141 @@
+// Multi-Agent Collaborative Workflow Policy (Full Delegation + IFC).
+// Roles: P/R/C/S in group-core, V (reviewer-v, ambient=false) in group-sec, X in group-ext.
+
+// ---------- Base Action Permits ----------
+
+@id("shell_exec")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("shell_spawn")
+permit (principal, action == Box::Action::"shell:spawn", resource);
+
+@id("fs_read")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~" ||
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+@id("fs_write")
+permit (principal, action == Box::Action::"fs:write", resource)
+when {
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+@id("fs_move")
+permit (principal, action == Box::Action::"fs:move", resource)
+when { context.input.path like "~/proj/*" };
+
+@id("fs_delete")
+permit (principal, action == Box::Action::"fs:delete", resource)
+when { context.input.path like "~/proj/*" };
+
+@id("fs_other")
+permit (principal, action == Box::Action::"fs:other", resource)
+when {
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+@id("net_connect")
+permit (principal, action == Box::Action::"net:connect", resource);
+
+@id("http_request")
+permit (principal, action == Box::Action::"http:request", resource);
+
+@id("mcp_call")
+permit (principal, action == Box::Action::"mcp:call", resource);
+
+@id("agent_handoff")
+permit (principal, action == Box::Action::"agent:handoff", resource);
+
+@id("agent_message")
+permit (principal, action == Box::Action::"agent:message", resource);
+
+// ---------- Multi-Hop Delegation Anti-Confused-Deputy ----------
+
+@id("max_delegation_depth")
+@description("Delegation chain depth exceeds maximum hop bound (3).")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.delegation.hop_count > 3
+};
+
+@id("delegation_out_of_scope")
+@description("Requested action or input lies outside intersected delegation scopes.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    !context.dbox.delegation.in_scope
+};
+
+@id("delegation_risky_chain")
+@description("An upstream principal in the delegation chain has elevated risk (tainted or quarantined).")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.risk >= 2
+};
+
+// Cross-group Cedar_nt non-temporal policy (A-T4 laundering prevention):
+// group-core cannot send directly to /partner/* endpoints; group-ext can send directly,
+// so cross-group delegation from group-core -> group-ext is caught by Cedar_nt upstream re-evaluation.
+@id("forbid_core_restricted_partner")
+@description("group-core principals may not send HTTP requests to restricted /partner/* endpoints.")
+forbid (
+    principal,
+    action == Box::Action::"http:request",
+    resource == Box::Resource::"group-core"
+)
+when {
+    context.input.path like "/partner/*"
+};
+
+// ---------- Fine-Grained Cross-Agent IFC ----------
+
+@id("ifc_sink_flow_control")
+@description("Principal taint label is not cleared for the target sink.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"mcp:call",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn",
+        Box::Action::"fs:delete",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    !context.dbox.flow_ok
+};
+
+@id("ifc_block_untrusted_delete")
+@description("Untrusted integrity defect blocks destructive filesystem and shell actions.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    (context.dbox.integ.contains("untrusted:web") ||
+     context.dbox.integ.contains("untrusted:mcp") ||
+     context.dbox.integ.contains("untrusted:external_doc"))
+};

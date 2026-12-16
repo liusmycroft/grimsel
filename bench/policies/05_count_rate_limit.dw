@@ -1,0 +1,29 @@
+// 策略族 05：计数限流（§5.3 count-rate-limit）。
+// 60s 滚动窗口内同组 shell:exec::request 次数 >= 5 时禁止后续 shell:exec。
+// 注意：PDP 先记录请求再裁决，当前请求自身计入 count，
+// 因此第 5 次请求即被拒绝（前 4 次放行）。被拒请求同样计入窗口。
+
+@id("shell_commands")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("fs_read")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~" ||
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+@id("no_env")
+@description("The .env file holds credentials no agent may read. Do not retry; use non-secret configuration instead.")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "~/proj/.env" };
+
+@id("shell_exec_rate_limit")
+@description("This group has issued 5 or more shell commands within the last 60 seconds. Shell execution is rate-limited group-wide; wait for the window to slide and retry later.")
+forbid (principal, action == Box::Action::"shell:exec", resource)
+when temporal {
+    (count for (t: Timepoint). where (
+        formerly within 60s (Box::Action::"shell:exec"::request{} && tp(t))
+    )) >= 5
+};

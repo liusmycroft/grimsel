@@ -1,0 +1,230 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="520" viewBox="0 0 1320 520">
+  <title>Figure IFC-3: State-Size Scalability &amp; Sharded-64 Ablation</title>
+  <desc>ifc_scale_state.jsonl=233350bf72647d5e8f73b7e05b3e203289df32564676629903cc5b10f8e0acc7; n=28 pts; cmd=python3 bench/render_ifc.py --input runs/ifc-eval-seed17</desc>
+  <style>text{font-family:Inter,-apple-system,BlinkMacSystemFont,'Helvetica Neue',Arial,sans-serif;}.title{font-size:15px;font-weight:700;fill:#111827;}.subtitle{font-size:10.8px;fill:#4b5563;}.panel-title{font-size:12.2px;font-weight:700;fill:#1f2937;}.axis-label{font-size:11px;font-weight:600;fill:#374151;}.tick{font-size:9.8px;fill:#4b5563;}.tick-sm{font-size:8.6px;fill:#4b5563;}.val{font-size:8.8px;font-weight:600;fill:#1f2937;}.legend{font-size:10.2px;fill:#1f2937;}.footer{font-size:8.6px;fill:#6b7280;}</style>
+  <rect x="0" y="0" width="1320" height="520" fill="#ffffff"/>
+  <text x="660.0" y="27" text-anchor="middle" class="title">Figure IFC-3: Tracked-Object State Scalability &amp; 64-Bucket Sharded Persistence (E2)</text>
+  <text x="660.0" y="45" text-anchor="middle" class="subtitle">N in {0..10k} objects: Monolithic JSON vs Sharded-64 dirty-bucket persistence; K=5k closed tasks deleg_state=1.3 KiB</text>
+  <line x1="142.0" y1="64.0" x2="160.0" y2="64.0" stroke="#d95f02" stroke-width="2.2"/>
+  <rect x="147.50" y="60.50" width="7.00" height="7.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <text x="164.0" y="68.0" class="legend">Monolithic Mutate / Dirty / Rec</text>
+  <line x1="384.4" y1="64.0" x2="402.4" y2="64.0" stroke="#1b9e77" stroke-width="2.2"/>
+  <circle cx="393.40" cy="64.00" r="3.50" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <text x="406.4" y="68.0" class="legend">Sharded-64 Mutate / Dirty / Rec</text>
+  <line x1="626.8" y1="64.0" x2="644.8" y2="64.0" stroke="#7570b3" stroke-width="2.2"/>
+  <polygon points="635.80,59.80 631.95,67.50 639.65,67.50" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <text x="648.8" y="68.0" class="legend">Sharded-64 Total State (b)</text>
+  <line x1="837.2" y1="64.0" x2="855.2" y2="64.0" stroke="#1f4e79" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <polygon points="846.20,59.80 850.05,64.00 846.20,68.20 842.35,64.00" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <text x="859.2" y="68.0" class="legend">FastPath (a)</text>
+  <line x1="958.0" y1="64.0" x2="976.0" y2="64.0" stroke="#4d4d4d" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <circle cx="967.00" cy="64.00" r="3.50" fill="#ffffff" stroke="#4d4d4d" stroke-width="1.8"/>
+  <text x="980.0" y="68.0" class="legend">Right axis: redb (b) / RSS (c)</text>
+  <rect x="72.0" y="114.0" width="314.7" height="265.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="229.3" y="104.0" text-anchor="middle" class="panel-title">(a) Decision p99 vs Object Count</text>
+  <line x1="72.0" y1="379.00" x2="386.7" y2="379.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="68.0" y1="379.00" x2="72.0" y2="379.00" stroke="#374151" stroke-width="1"/>
+  <text x="64.0" y="382.50" text-anchor="end" class="tick">0</text>
+  <line x1="72.0" y1="290.67" x2="386.7" y2="290.67" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="68.0" y1="290.67" x2="72.0" y2="290.67" stroke="#374151" stroke-width="1"/>
+  <text x="64.0" y="294.17" text-anchor="end" class="tick">10</text>
+  <line x1="72.0" y1="202.33" x2="386.7" y2="202.33" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="68.0" y1="202.33" x2="72.0" y2="202.33" stroke="#374151" stroke-width="1"/>
+  <text x="64.0" y="205.83" text-anchor="end" class="tick">20</text>
+  <line x1="72.0" y1="114.00" x2="386.7" y2="114.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="68.0" y1="114.00" x2="72.0" y2="114.00" stroke="#374151" stroke-width="1"/>
+  <text x="64.0" y="117.50" text-anchor="end" class="tick">30</text>
+  <line x1="72.0" y1="114.0" x2="72.0" y2="379.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="72.0" y1="379.0" x2="386.7" y2="379.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="24.0" y="246.5" text-anchor="middle" class="axis-label" transform="rotate(-90 24.0 246.5)">p99 Latency (ms)</text>
+  <line x1="97.17" y1="114.0" x2="97.17" y2="379.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="97.17" y1="379.0" x2="97.17" y2="383.0" stroke="#374151" stroke-width="1"/>
+  <text x="97.17" y="395.0" text-anchor="middle" class="tick">0</text>
+  <line x1="163.25" y1="114.0" x2="163.25" y2="379.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="163.25" y1="379.0" x2="163.25" y2="383.0" stroke="#374151" stroke-width="1"/>
+  <text x="163.25" y="395.0" text-anchor="middle" class="tick">100</text>
+  <line x1="229.33" y1="114.0" x2="229.33" y2="379.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="229.33" y1="379.0" x2="229.33" y2="383.0" stroke="#374151" stroke-width="1"/>
+  <text x="229.33" y="395.0" text-anchor="middle" class="tick">1k</text>
+  <line x1="295.41" y1="114.0" x2="295.41" y2="379.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="295.41" y1="379.0" x2="295.41" y2="383.0" stroke="#374151" stroke-width="1"/>
+  <text x="295.41" y="395.0" text-anchor="middle" class="tick">5k</text>
+  <line x1="361.49" y1="114.0" x2="361.49" y2="379.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="361.49" y1="379.0" x2="361.49" y2="383.0" stroke="#374151" stroke-width="1"/>
+  <text x="361.49" y="395.0" text-anchor="middle" class="tick">10k</text>
+  <text x="229.3" y="414.0" text-anchor="middle" class="axis-label">Tracked Tainted Objects (N)</text>
+  <polyline points="97.17,296.25 163.25,286.07 229.33,305.70 295.41,251.92 361.49,160.74" fill="none" stroke="#d95f02" stroke-width="2.2"/>
+  <rect x="93.17" y="292.25" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="159.25" y="282.07" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="225.33" y="301.70" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="291.41" y="247.92" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="357.49" y="156.74" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <polyline points="97.17,251.90 163.25,246.27 229.33,227.83 295.41,276.99 361.49,265.71" fill="none" stroke="#1b9e77" stroke-width="2.2"/>
+  <circle cx="97.17" cy="251.90" r="4.00" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="163.25" cy="246.27" r="4.00" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="229.33" cy="227.83" r="4.00" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="295.41" cy="276.99" r="4.00" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="361.49" cy="265.71" r="4.00" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <polyline points="97.17,297.52 163.25,323.18 229.33,309.26 295.41,299.15 361.49,277.32" fill="none" stroke="#7570b3" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <polygon points="97.17,292.72 92.77,301.52 101.57,301.52" fill="#ffffff" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="163.25,318.38 158.85,327.18 167.65,327.18" fill="#ffffff" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="229.33,304.46 224.93,313.26 233.73,313.26" fill="#ffffff" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="295.41,294.35 291.01,303.15 299.81,303.15" fill="#ffffff" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="361.49,272.52 357.09,281.32 365.89,281.32" fill="#ffffff" stroke="#7570b3" stroke-width="1.8"/>
+  <polyline points="97.17,282.41 163.25,274.12 229.33,264.28 295.41,232.37 361.49,288.83" fill="none" stroke="#1f4e79" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <polygon points="97.17,277.61 101.57,282.41 97.17,287.21 92.77,282.41" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <polygon points="163.25,269.32 167.65,274.12 163.25,278.92 158.85,274.12" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <polygon points="229.33,259.48 233.73,264.28 229.33,269.08 224.93,264.28" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <polygon points="295.41,227.57 299.81,232.37 295.41,237.17 291.01,232.37" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <polygon points="361.49,284.03 365.89,288.83 361.49,293.63 357.09,288.83" fill="#ffffff" stroke="#1f4e79" stroke-width="1.8"/>
+  <rect x="502.7" y="114.0" width="314.7" height="265.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="660.0" y="94.0" text-anchor="middle" class="panel-title">(b) Taint State, Dirty Write &amp; redb</text>
+  <text x="660.0" y="108.0" text-anchor="middle" class="subtitle">N=10k total 2.4 MiB; dirty 37.7 KiB (64.8x)</text>
+  <line x1="502.7" y1="379.00" x2="817.3" y2="379.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="498.7" y1="379.00" x2="502.7" y2="379.00" stroke="#374151" stroke-width="1"/>
+  <text x="494.7" y="382.50" text-anchor="end" class="tick">0</text>
+  <line x1="502.7" y1="290.67" x2="817.3" y2="290.67" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="498.7" y1="290.67" x2="502.7" y2="290.67" stroke="#374151" stroke-width="1"/>
+  <text x="494.7" y="294.17" text-anchor="end" class="tick">1</text>
+  <line x1="502.7" y1="202.33" x2="817.3" y2="202.33" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="498.7" y1="202.33" x2="502.7" y2="202.33" stroke="#374151" stroke-width="1"/>
+  <text x="494.7" y="205.83" text-anchor="end" class="tick">2</text>
+  <line x1="502.7" y1="114.00" x2="817.3" y2="114.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="498.7" y1="114.00" x2="502.7" y2="114.00" stroke="#374151" stroke-width="1"/>
+  <text x="494.7" y="117.50" text-anchor="end" class="tick">3</text>
+  <line x1="502.7" y1="114.0" x2="502.7" y2="379.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="502.7" y1="379.0" x2="817.3" y2="379.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="454.7" y="246.5" text-anchor="middle" class="axis-label" transform="rotate(-90 454.7 246.5)">Taint Total / Dirty (MiB)</text>
+  <line x1="817.3" y1="379.00" x2="821.3" y2="379.00" stroke="#374151" stroke-width="1"/>
+  <text x="825.3" y="382.50" text-anchor="start" class="tick">0</text>
+  <line x1="817.3" y1="312.75" x2="821.3" y2="312.75" stroke="#374151" stroke-width="1"/>
+  <text x="825.3" y="316.25" text-anchor="start" class="tick">5</text>
+  <line x1="817.3" y1="246.50" x2="821.3" y2="246.50" stroke="#374151" stroke-width="1"/>
+  <text x="825.3" y="250.00" text-anchor="start" class="tick">10</text>
+  <line x1="817.3" y1="180.25" x2="821.3" y2="180.25" stroke="#374151" stroke-width="1"/>
+  <text x="825.3" y="183.75" text-anchor="start" class="tick">15</text>
+  <line x1="817.3" y1="114.00" x2="821.3" y2="114.00" stroke="#374151" stroke-width="1"/>
+  <text x="825.3" y="117.50" text-anchor="start" class="tick">20</text>
+  <line x1="817.3" y1="114.0" x2="817.3" y2="379.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="865.3" y="246.5" text-anchor="middle" class="axis-label" transform="rotate(90 865.3 246.5)">redb File (MiB)</text>
+  <line x1="527.84" y1="114.0" x2="527.84" y2="379.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="527.84" y1="379.0" x2="527.84" y2="383.0" stroke="#374151" stroke-width="1"/>
+  <text x="527.84" y="395.0" text-anchor="middle" class="tick">0</text>
+  <line x1="593.92" y1="114.0" x2="593.92" y2="379.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="593.92" y1="379.0" x2="593.92" y2="383.0" stroke="#374151" stroke-width="1"/>
+  <text x="593.92" y="395.0" text-anchor="middle" class="tick">100</text>
+  <line x1="660.00" y1="114.0" x2="660.00" y2="379.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="660.00" y1="379.0" x2="660.00" y2="383.0" stroke="#374151" stroke-width="1"/>
+  <text x="660.00" y="395.0" text-anchor="middle" class="tick">1k</text>
+  <line x1="726.08" y1="114.0" x2="726.08" y2="379.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="726.08" y1="379.0" x2="726.08" y2="383.0" stroke="#374151" stroke-width="1"/>
+  <text x="726.08" y="395.0" text-anchor="middle" class="tick">5k</text>
+  <line x1="792.16" y1="114.0" x2="792.16" y2="379.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="792.16" y1="379.0" x2="792.16" y2="383.0" stroke="#374151" stroke-width="1"/>
+  <text x="792.16" y="395.0" text-anchor="middle" class="tick">10k</text>
+  <text x="660.0" y="414.0" text-anchor="middle" class="axis-label">Tracked Tainted Objects (N)</text>
+  <polyline points="527.84,378.94 593.92,376.87 660.00,357.99 726.08,273.75 792.16,168.45" fill="none" stroke="#d95f02" stroke-width="2.2"/>
+  <rect x="523.84" y="374.94" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="589.92" y="372.87" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="656.00" y="353.99" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="722.08" y="269.75" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="788.16" y="164.45" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <polyline points="527.84,378.97 593.92,378.97 660.00,378.59 726.08,377.35 792.16,375.75" fill="none" stroke="#1b9e77" stroke-width="2.2"/>
+  <circle cx="527.84" cy="378.97" r="4.00" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="593.92" cy="378.97" r="4.00" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="660.00" cy="378.59" r="4.00" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="726.08" cy="377.35" r="4.00" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="792.16" cy="375.75" r="4.00" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <polyline points="527.84,378.93 593.92,376.47 660.00,357.52 726.08,273.28 792.16,167.98" fill="none" stroke="#7570b3" stroke-width="2.2"/>
+  <polygon points="527.84,374.13 523.44,382.93 532.24,382.93" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="593.92,371.67 589.52,380.47 598.32,380.47" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="660.00,352.72 655.60,361.52 664.40,361.52" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="726.08,268.48 721.68,277.28 730.48,277.28" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polygon points="792.16,163.18 787.76,171.98 796.56,171.98" fill="#7570b3" stroke="#7570b3" stroke-width="1.8"/>
+  <polyline points="527.84,376.05 593.92,375.22 660.00,363.99 726.08,271.24 792.16,165.24" fill="none" stroke="#d95f02" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <rect x="523.84" y="372.05" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="589.92" y="371.22" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="656.00" y="359.99" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="722.08" y="267.24" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="788.16" y="161.24" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <polyline points="527.84,376.05 593.92,374.65 660.00,370.98 726.08,349.55 792.16,297.79" fill="none" stroke="#1b9e77" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <circle cx="527.84" cy="376.05" r="4.00" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="593.92" cy="374.65" r="4.00" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="660.00" cy="370.98" r="4.00" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="726.08" cy="349.55" r="4.00" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="792.16" cy="297.79" r="4.00" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <rect x="933.3" y="114.0" width="314.7" height="265.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="1090.7" y="104.0" text-anchor="middle" class="panel-title">(c) Cold Restart &amp; Process RSS</text>
+  <line x1="933.3" y1="379.00" x2="1248.0" y2="379.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="929.3" y1="379.00" x2="933.3" y2="379.00" stroke="#374151" stroke-width="1"/>
+  <text x="925.3" y="382.50" text-anchor="end" class="tick">0</text>
+  <line x1="933.3" y1="312.75" x2="1248.0" y2="312.75" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="929.3" y1="312.75" x2="933.3" y2="312.75" stroke="#374151" stroke-width="1"/>
+  <text x="925.3" y="316.25" text-anchor="end" class="tick">20</text>
+  <line x1="933.3" y1="246.50" x2="1248.0" y2="246.50" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="929.3" y1="246.50" x2="933.3" y2="246.50" stroke="#374151" stroke-width="1"/>
+  <text x="925.3" y="250.00" text-anchor="end" class="tick">40</text>
+  <line x1="933.3" y1="180.25" x2="1248.0" y2="180.25" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="929.3" y1="180.25" x2="933.3" y2="180.25" stroke="#374151" stroke-width="1"/>
+  <text x="925.3" y="183.75" text-anchor="end" class="tick">60</text>
+  <line x1="933.3" y1="114.00" x2="1248.0" y2="114.00" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="929.3" y1="114.00" x2="933.3" y2="114.00" stroke="#374151" stroke-width="1"/>
+  <text x="925.3" y="117.50" text-anchor="end" class="tick">80</text>
+  <line x1="933.3" y1="114.0" x2="933.3" y2="379.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="933.3" y1="379.0" x2="1248.0" y2="379.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="885.3" y="246.5" text-anchor="middle" class="axis-label" transform="rotate(-90 885.3 246.5)">Cold Recovery (ms)</text>
+  <line x1="1248.0" y1="379.00" x2="1252.0" y2="379.00" stroke="#374151" stroke-width="1"/>
+  <text x="1256.0" y="382.50" text-anchor="start" class="tick">0</text>
+  <line x1="1248.0" y1="312.75" x2="1252.0" y2="312.75" stroke="#374151" stroke-width="1"/>
+  <text x="1256.0" y="316.25" text-anchor="start" class="tick">50</text>
+  <line x1="1248.0" y1="246.50" x2="1252.0" y2="246.50" stroke="#374151" stroke-width="1"/>
+  <text x="1256.0" y="250.00" text-anchor="start" class="tick">100</text>
+  <line x1="1248.0" y1="180.25" x2="1252.0" y2="180.25" stroke="#374151" stroke-width="1"/>
+  <text x="1256.0" y="183.75" text-anchor="start" class="tick">150</text>
+  <line x1="1248.0" y1="114.00" x2="1252.0" y2="114.00" stroke="#374151" stroke-width="1"/>
+  <text x="1256.0" y="117.50" text-anchor="start" class="tick">200</text>
+  <line x1="1248.0" y1="114.0" x2="1248.0" y2="379.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="1296.0" y="246.5" text-anchor="middle" class="axis-label" transform="rotate(90 1296.0 246.5)">Process RSS (MiB)</text>
+  <line x1="958.51" y1="114.0" x2="958.51" y2="379.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="958.51" y1="379.0" x2="958.51" y2="383.0" stroke="#374151" stroke-width="1"/>
+  <text x="958.51" y="395.0" text-anchor="middle" class="tick">0</text>
+  <line x1="1024.59" y1="114.0" x2="1024.59" y2="379.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="1024.59" y1="379.0" x2="1024.59" y2="383.0" stroke="#374151" stroke-width="1"/>
+  <text x="1024.59" y="395.0" text-anchor="middle" class="tick">100</text>
+  <line x1="1090.67" y1="114.0" x2="1090.67" y2="379.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="1090.67" y1="379.0" x2="1090.67" y2="383.0" stroke="#374151" stroke-width="1"/>
+  <text x="1090.67" y="395.0" text-anchor="middle" class="tick">1k</text>
+  <line x1="1156.75" y1="114.0" x2="1156.75" y2="379.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="1156.75" y1="379.0" x2="1156.75" y2="383.0" stroke="#374151" stroke-width="1"/>
+  <text x="1156.75" y="395.0" text-anchor="middle" class="tick">5k</text>
+  <line x1="1222.83" y1="114.0" x2="1222.83" y2="379.0" stroke="#f3f4f6" stroke-width="1"/>
+  <line x1="1222.83" y1="379.0" x2="1222.83" y2="383.0" stroke="#374151" stroke-width="1"/>
+  <text x="1222.83" y="395.0" text-anchor="middle" class="tick">10k</text>
+  <text x="1090.7" y="414.0" text-anchor="middle" class="axis-label">Tracked Tainted Objects (N)</text>
+  <polyline points="958.51,259.65 1024.59,236.27 1090.67,238.77 1156.75,275.82 1222.83,219.54" fill="none" stroke="#d95f02" stroke-width="2.2"/>
+  <rect x="954.51" y="255.65" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="1020.59" y="232.27" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="1086.67" y="234.77" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="1152.75" y="271.82" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="1218.83" y="215.54" width="8.00" height="8.00" fill="#d95f02" stroke="#d95f02" stroke-width="1.8"/>
+  <polyline points="958.51,203.39 1024.59,269.36 1090.67,211.74 1156.75,213.25 1222.83,213.32" fill="none" stroke="#1b9e77" stroke-width="2.2"/>
+  <circle cx="958.51" cy="203.39" r="4.00" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="1024.59" cy="269.36" r="4.00" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="1090.67" cy="211.74" r="4.00" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="1156.75" cy="213.25" r="4.00" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="1222.83" cy="213.32" r="4.00" fill="#1b9e77" stroke="#1b9e77" stroke-width="1.8"/>
+  <polyline points="958.51,306.85 1024.59,306.02 1090.67,300.72 1156.75,266.35 1222.83,215.18" fill="none" stroke="#d95f02" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <rect x="954.51" y="302.85" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="1020.59" y="302.02" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="1086.67" y="296.72" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="1152.75" y="262.35" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <rect x="1218.83" y="211.18" width="8.00" height="8.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.8"/>
+  <polyline points="958.51,215.38 1024.59,215.59 1090.67,229.94 1156.75,229.77 1222.83,206.34" fill="none" stroke="#1b9e77" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <circle cx="958.51" cy="215.38" r="4.00" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="1024.59" cy="215.59" r="4.00" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="1090.67" cy="229.94" r="4.00" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="1156.75" cy="229.77" r="4.00" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <circle cx="1222.83" cy="206.34" r="4.00" fill="#ffffff" stroke="#1b9e77" stroke-width="1.8"/>
+  <text x="1302" y="510" text-anchor="end" class="footer">Source: ifc_scale_state.jsonl:233350bf7264 | n=28 pts</text>
+</svg>

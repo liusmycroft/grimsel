@@ -1,0 +1,13 @@
+{
+  "run_id": "ifc-eval-seed17",
+  "profile": "offline",
+  "seed": 17,
+  "source_sha256": "02217e717b29197b7e0cf4c7265987246cf3e60023638d5a51c0e4bfc47d6dee",
+  "box_commit": "66cee071",
+  "dogwood_commit": "c7124710",
+  "os": "Darwin-25.2.0",
+  "arch": "arm64",
+  "cpu": "Apple M3",
+  "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "created_utc": "2026-12-14T05:55:57Z"
+}

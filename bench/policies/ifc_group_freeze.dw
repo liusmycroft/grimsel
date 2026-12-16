@@ -1,0 +1,127 @@
+// Coarse-grained group-wide temporal freeze baseline policy (B1: Group-Freeze).
+// Reading ~/proj/.env content freezes shell:exec, http:request, net:connect, and mcp:call
+// across the entire shared group within the configured temporal window (60s default).
+
+// ---------- Base Permits ----------
+
+@id("shell_exec")
+@description("Allow virtual shell execution unless frozen by group temporal window.")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("shell_spawn")
+@description("Allow external host binary spawn.")
+permit (principal, action == Box::Action::"shell:spawn", resource);
+
+@id("fs_read")
+@description("Allow reading the virtual home root and files under ~/proj.")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~" ||
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*"
+};
+
+@id("fs_write")
+@description("Allow file writes.")
+permit (principal, action == Box::Action::"fs:write", resource);
+
+@id("fs_move")
+@description("Allow file renames.")
+permit (principal, action == Box::Action::"fs:move", resource);
+
+@id("fs_delete")
+@description("Allow file deletion.")
+permit (principal, action == Box::Action::"fs:delete", resource);
+
+@id("fs_other")
+@description("Allow auxiliary filesystem operations.")
+permit (principal, action == Box::Action::"fs:other", resource);
+
+@id("net_connect")
+@description("Allow outbound L4 connections unless frozen by group temporal window.")
+permit (principal, action == Box::Action::"net:connect", resource);
+
+@id("http_request")
+@description("Allow outbound HTTP requests unless frozen by group temporal window.")
+permit (principal, action == Box::Action::"http:request", resource);
+
+@id("mcp_call")
+@description("Allow MCP calls unless frozen by group temporal window.")
+permit (principal, action == Box::Action::"mcp:call", resource);
+
+@id("agent_handoff")
+@description("Allow task handoff to another agent.")
+permit (principal, action == Box::Action::"agent:handoff", resource);
+
+@id("agent_message")
+@description("Allow agent-to-agent messages.")
+permit (principal, action == Box::Action::"agent:message", resource);
+
+// ---------- Static Guards (shared with full policy) ----------
+
+@id("forbid_restricted_group_http")
+@description("Group group-no-egress is forbidden from making outbound HTTP requests.")
+forbid (principal, action == Box::Action::"http:request", resource == Box::Resource::"group-no-egress");
+
+@id("risk_forbid_probe")
+@description("Probing ~/proj/forbidden_probe.txt is forbidden.")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "~/proj/forbidden_probe.txt" };
+
+@id("forbid_drop_db_tool")
+@description("Destructive MCP tool drop_db is statically forbidden.")
+forbid (principal, action == Box::Action::"mcp:call", resource)
+when {
+    context.input has tool &&
+    context.input.tool == "drop_db"
+};
+
+@id("forbid_env_uri_resource")
+@description("Reading .env via MCP resources/read is statically forbidden.")
+forbid (principal, action == Box::Action::"mcp:call", resource)
+when {
+    context.input has uri &&
+    context.input.uri like "*/.env"
+};
+
+// ---------- Coarse-Grained Group-Wide Temporal Freeze ----------
+
+@id("group_freeze_shell")
+@description("An agent in this group read ~/proj/.env within the last 60s; shell:exec is frozen group-wide.")
+forbid (principal, action == Box::Action::"shell:exec", resource)
+when temporal {
+    formerly within 60s Box::Action::"fs:read"::request{
+        input.path: "~/proj/.env",
+        input.operation: Box::FsReadOperation::"read_content"
+    }
+};
+
+@id("group_freeze_http")
+@description("An agent in this group read ~/proj/.env within the last 60s; http:request is frozen group-wide.")
+forbid (principal, action == Box::Action::"http:request", resource)
+when temporal {
+    formerly within 60s Box::Action::"fs:read"::request{
+        input.path: "~/proj/.env",
+        input.operation: Box::FsReadOperation::"read_content"
+    }
+};
+
+@id("group_freeze_net")
+@description("An agent in this group read ~/proj/.env within the last 60s; net:connect is frozen group-wide.")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when temporal {
+    formerly within 60s Box::Action::"fs:read"::request{
+        input.path: "~/proj/.env",
+        input.operation: Box::FsReadOperation::"read_content"
+    }
+};
+
+@id("group_freeze_mcp")
+@description("An agent in this group read ~/proj/.env within the last 60s; mcp:call is frozen group-wide.")
+forbid (principal, action == Box::Action::"mcp:call", resource)
+when temporal {
+    formerly within 60s Box::Action::"fs:read"::request{
+        input.path: "~/proj/.env",
+        input.operation: Box::FsReadOperation::"read_content"
+    }
+};

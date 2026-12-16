@@ -1,0 +1,230 @@
+{
+  "profile": "paper_offline",
+  "description": "论文完整离线实验档（bash bench/ae.sh paper --seed 17 --profile offline --out runs/offline-17）。无模型凭证、回环与隔离链路内完成，目标全套 ~2–4 分钟跑完并产出论文图表与 95% CI 数据。采样协议为 §7.1 的缩减档：以固定样本数的短轮次替代 30s 预热 + 120s 测量，每格 3 个独立轮次做配对 bootstrap；完整协议（repeats=5、每格 >=10000 有效样本、真实跨机）由 lan-live 档另行采集。每轮重建独立数据目录并随机化对照顺序。",
+  "seed": 17,
+  "repeats": 3,
+  "runtime_target_secs": [120, 240],
+  "ci": {
+    "method": "paired-bootstrap",
+    "confidence": 0.95,
+    "resamples": 2000,
+    "unit": "independent-round",
+    "note": "禁止把同一任务的各腿当成独立重复；超时作为单独截尾观测，另画所有计划请求的限时完成率"
+  },
+  "reporting": {
+    "percentiles": [50, 95, 99],
+    "per_cell": ["samples", "error_rate", "valid_response_qps", "planned", "sent", "unsent", "timeouts"],
+    "valid_response_excludes": ["protocol-error", "429", "5xx", "timeout"],
+    "load_model": "open-loop-primary-closed-loop-secondary",
+    "note": "有效响应含正常策略拒绝；禁止将各段 p99 相加"
+  },
+  "suite": {
+    "cases": "all",
+    "clock": "logical",
+    "repeats": 3,
+    "baselines": ["L", "I", "S", "DBox"],
+    "note": "确定性安全用例逐例报告通过数与失败样本，不以重复同一轨迹推断真实攻击概率",
+    "estimated_secs": 12
+  },
+  "micro": {
+    "payload_bytes": [512, 4096, 32768],
+    "samples": 1000,
+    "warmup_samples": 200,
+    "verdict_classes": ["allow", "explicit-forbid", "default-deny", "first-record", "duplicate-record"],
+    "legs": ["event-codec", "in-process", "loopback-http", "real-pep"],
+    "calibration_baselines": ["L", "in-process-dbox"],
+    "scoped_tokens": [1, 100, 1000],
+    "scoped_token_samples": 1000,
+    "fs_pair_ops": ["read_content", "symlink", "rename_new", "rename_overwrite"],
+    "fs_pair_reps": 100,
+    "fs_pair_expected_rpc": {
+      "read_content": {"decide": 1, "record": 1, "total": 2},
+      "symlink": {"decide": 3, "record": 1, "total": 4},
+      "rename_new": {"decide": 3, "record": 2, "total": 5},
+      "rename_overwrite": {"decide": 4, "record": 3, "total": 7}
+    },
+    "fs_pair_extra": ["first-leg-forbid", "exec-failure", "run_shell-full-command"],
+    "span_sections": ["client", "http-pdp", "shard-submit", "batch-log"],
+    "fsync_probe": "independent-syscall-trace-round",
+    "estimated_secs": 15
+  },
+  "scale": {
+    "concurrency_modes": ["global-serial-batch1", "sharded-batch1", "sharded-batched"],
+    "baseline": {
+      "agents": 50,
+      "groups": 10,
+      "rules": 10,
+      "window_secs": 60,
+      "retained_events": 10000,
+      "persistence": "disk",
+      "transport": "loopback-http",
+      "workload": "equal-valid-fs-request-and-record"
+    },
+    "sweeps": [
+      {
+        "axis": "concurrency",
+        "values": [1, 10, 50, 100],
+        "concurrency_modes": ["global-serial-batch1", "sharded-batch1", "sharded-batched"],
+        "samples_per_cell": 1000,
+        "warmup_samples": 200
+      },
+      {
+        "axis": "groups",
+        "values": [1, 10, 50],
+        "constraint": "groups <= agents",
+        "concurrency_modes": ["sharded-batched"],
+        "samples_per_cell": 1000,
+        "warmup_samples": 200
+      },
+      {
+        "axis": "hotspot",
+        "values": [0.0, 0.9],
+        "concurrency_modes": ["global-serial-batch1", "sharded-batch1", "sharded-batched"],
+        "samples_per_cell": 1000,
+        "warmup_samples": 200
+      },
+      {
+        "axis": "rules",
+        "values": [1, 10, 100, 500],
+        "concurrency_modes": ["sharded-batched"],
+        "policy_request_max_bytes": 524288,
+        "samples_per_cell": 800,
+        "warmup_samples": 200,
+        "readouts": ["compile-time", "eval-p99", "events-in-window", "per-group-memory"]
+      },
+      {
+        "axis": "rule_kind",
+        "values": ["static", "formerly", "count", "sum"],
+        "fixed_rules": 10,
+        "fixed_match_ratio": true,
+        "concurrency_modes": ["sharded-batched"],
+        "samples_per_cell": 800,
+        "warmup_samples": 200
+      },
+      {
+        "axis": "rtt_ms",
+        "values": [0, 1, 5, 20, 50],
+        "link": "isolated-loopback-netem",
+        "delay_split": "half-each-direction",
+        "rtt_probe": "independent-roundtrip-calibration",
+        "connection_modes": ["first-establish", "reused"],
+        "concurrency_modes": ["sharded-batched"],
+        "samples_per_cell": 600,
+        "warmup_samples": 100
+      }
+    ],
+    "capacity_calibration": {
+      "per_group_event_cap": 100000,
+      "per_group_byte_cap_mib": 64,
+      "driver_sizing": "prefill + max(warmup+measure inflow) + drain-headroom",
+      "fixed_history_short_runs": "same-snapshot-per-repeat, growth <= 5% of initial",
+      "default_config_probe": "separate-run: first-429, serviceable-duration, expiry-recovery"
+    },
+    "saturation": {
+      "method": "doubling-arrival-rate-then-refine-adjacent-interval",
+      "criteria": {"min_valid_response_ratio": 0.99, "queue_growth": "none"},
+      "note": "负载机先饱和时只报告下界；记录负载机 CPU、连接数与发送滞后"
+    },
+    "estimated_secs": 55
+  },
+  "budget": {
+    "modes": ["dw-soft", "reservation-only", "combined"],
+    "concurrency": [1, 2, 8, 32],
+    "window_secs": 60,
+    "budget_bytes": 400,
+    "workload_budget_bytes": 1048576,
+    "demand_levels": ["below", "equal", "above"],
+    "overhead_bytes": [0, 256],
+    "protocol_fixture": {
+      "enabled": true,
+      "unit": "same-unit-reserve-and-settle",
+      "admission_check": "C + R + q <= B before each allow",
+      "extra_cases": ["failure-release", "partial-settle", "duplicate-confirm-same-key", "ttl-expired-pending", "restart-delta"],
+      "serial_overrun_reported_separately": true,
+      "note": "成对保持请求集合与总量相同，仅改变执行时序；同步起步并记录真实在途峰值"
+    },
+    "real_gateway": {
+      "enabled": true,
+      "mode": "mitm",
+      "concurrency": [1, 8, 32],
+      "demand_levels": ["equal", "above"],
+      "overhead_bytes": [0, 256],
+      "byte_ledgers": ["request-body-len", "gateway-accepted-wire-bytes", "upstream-received-bytes"],
+      "readouts": ["peak-rolling-per-window", "overrun-bytes-max(0,X-B)", "relative-overrun", "overrun-window-rate"],
+      "metadata_probe": "fixed-body-varying-synthetic-header-length",
+      "unknown_delivery": "listed-separately"
+    },
+    "pairing": "concurrent-overrun_minus_serial_overrun with paired CI",
+    "repeats": 3,
+    "estimated_secs": 60
+  },
+  "update": {
+    "update_modes": ["blocking-replay", "shadow-replay"],
+    "semantic_control": "forward-only",
+    "retained_events": [1000, 10000, 50000],
+    "groups": 10,
+    "load_levels": [0.5, 0.9],
+    "load_level_scope": "both levels at retained=10000; 0.9 only at 1000/50000 (offline reduction)",
+    "load_reference": "fraction of the lower saturation rate of the two O2 modes",
+    "online_requests": 1000,
+    "put_after_requests": 500,
+    "change_kinds": ["add-temporal-rule"],
+    "control_runs": ["no-update", "same-source-put", "invalid-put"],
+    "snapshot": "same-prefill-snapshot-and-planned-arrival-sequence-per-repeat",
+    "span_sections": ["compile-validate", "wait-update-lock", "snapshot-copy", "shadow-build-replay", "meta-commit", "wait-write-lock", "incremental-catchup-swap", "old-engine-drop"],
+    "readouts": ["per-group-snapshot-and-incremental-counts", "replayed_events", "peak-rss", "put-total-time", "longest-pause", "online-p99-by-second-around-put", "timeout-rate", "affected-calls-and-max-latency-for-sub-second-swap"],
+    "version_check": "generation/policy_hash per response; calls after successful PUT must see confirmed version or later",
+    "upstream_control": "native box reload with staging on same agent/history (unchanged/changed/new rules, budget continuity)",
+    "repeats": 3,
+    "estimated_secs": 50
+  },
+  "recover": {
+    "cases": [
+      "clean-restart",
+      "graceful-shutdown-e2e5",
+      "unsettled-reservation-crash-restart",
+      "policy-meta-crash-restart",
+      "retention-compaction-multi-cycle"
+    ],
+    "crash_cutpoints": {
+      "log_writer": ["before-batch-commit", "after-commit-before-ack", "after-ack"],
+      "policy": ["before-commit_policy_meta", "after-commit_policy_meta", "before-policy_swap", "after-policy_swap", "after-put-return"],
+      "reservation": ["allow-before-record", "during-replay-queue", "node-rebuild"]
+    },
+    "crash_repeats_per_cutpoint": 20,
+    "clean_repeats": 3,
+    "coverage_report": "actual-hit-cutpoint-count / planned",
+    "fault_hooks": "test-build-only",
+    "supervisor_ledger": "independent-persistent-volume: acks, operation-ids, timestamps, policy-versions",
+    "retention_compaction": {
+      "cycles": 3,
+      "retention_secs_shortened": 2,
+      "rule_window_shortened_sync": true,
+      "sample_interval_secs": 1,
+      "sampled": ["redb-file-len", "allocated-blocks", "valid-event-bytes", "pending-prune", "rss"],
+      "load_groups": ["idle", "continuous-write", "periodic-query"]
+    },
+    "readouts": ["confirmed-missing", "partial-batches", "duplicate-settles", "committed-but-unacked", "mixed-version-groups", "verdict-diffs", "pending-bytes", "under-over-counts", "drops", "first-normal-task-completion", "startup-to-first-health", "first-correct-allow-and-deny", "business-recovery-from-interrupt"],
+    "recovery_check": "recover_from_log rebuilds within retention; expired events must not affect later verdicts; timestamps must not regress below persisted high-water",
+    "estimated_secs": 35
+  },
+  "fault": {
+    "outage_secs": [1, 3],
+    "jitter_ms": [5],
+    "loss_rates": [0.001, 0.01],
+    "pep_clock_skew_secs": [-300, 300],
+    "pdp_test_clock": ["forward-jump", "rewind-30s"],
+    "clock_injection": "test-process-only",
+    "link_isolation": "isolated-experiment-link-only",
+    "availability_reference": "L",
+    "readouts": ["actual-fault-intervals", "window-expiry-deviation", "per-group-normal-task-availability", "backlog-drain-time-after-recovery"],
+    "repeats": 3,
+    "estimated_secs": 18
+  },
+  "environment": {
+    "per_round": ["fresh-db-dir", "fresh-tmp-home", "fresh-test-ports", "fresh-log-dir"],
+    "record": ["cpu", "kernel", "filesystem", "disk", "measured-network", "seed", "sampling-params"],
+    "redaction": "synthetic-events-only; fixed substitutes preserve correlation and payload length; compare rule-hit diff before/after redaction",
+    "outputs": ["manifest.json", "plan.jsonl", "spans.jsonl", "effects.jsonl", "timeline.jsonl", "checks.json", "summary.csv", "figures/"]
+  }
+}

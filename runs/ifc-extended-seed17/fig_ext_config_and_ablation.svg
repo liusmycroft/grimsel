@@ -1,0 +1,177 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="476" viewBox="0 0 1220 476">
+  <title>Configuration Sensitivity and 11-Baseline Ablation Matrix</title>
+  <desc>Panel (a): Leave-one-out rule deletion attack leaks and fail-closed integrity comparison. Panel (b): 11-baseline ASR and BCR matrix across deterministic suite and multi-agent workflows.</desc>
+  <style>text{font-family:Inter,-apple-system,BlinkMacSystemFont,'Helvetica Neue',Arial,sans-serif;}.panel-title{font-size:11.8px;font-weight:700;fill:#111827;}.axis-label{font-size:10.5px;font-weight:600;fill:#374151;}.tick{font-size:9.4px;fill:#4b5563;}.tick-sm{font-size:8.4px;fill:#4b5563;}.val{font-size:8.6px;font-weight:600;fill:#1f2937;}.legend{font-size:9.6px;fill:#1f2937;}.cell{font-size:9.0px;font-weight:600;}.card-hdr{font-size:9.6px;font-weight:700;fill:#111827;}.card-txt{font-size:8.8px;fill:#374151;}</style>
+  <rect x="0" y="0" width="1220" height="476" fill="#ffffff"/>
+  <rect x="178.0" y="42.0" width="392.0" height="232.0" fill="#fcfcfd" stroke="#d1d5db" stroke-width="1"/>
+  <text x="374.0" y="30.0" text-anchor="middle" class="panel-title">(a) Leave-One-Out &amp; Fail-Closed Sensitivity</text>
+  <line x1="178.00" y1="42.0" x2="178.00" y2="274.0" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="178.00" y1="274.0" x2="178.00" y2="278.0" stroke="#374151" stroke-width="1"/>
+  <text x="178.00" y="289.0" text-anchor="middle" class="tick">0</text>
+  <line x1="308.67" y1="42.0" x2="308.67" y2="274.0" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="308.67" y1="274.0" x2="308.67" y2="278.0" stroke="#374151" stroke-width="1"/>
+  <text x="308.67" y="289.0" text-anchor="middle" class="tick">10</text>
+  <line x1="439.33" y1="42.0" x2="439.33" y2="274.0" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="439.33" y1="274.0" x2="439.33" y2="278.0" stroke="#374151" stroke-width="1"/>
+  <text x="439.33" y="289.0" text-anchor="middle" class="tick">20</text>
+  <line x1="570.00" y1="42.0" x2="570.00" y2="274.0" stroke="#e5e7eb" stroke-width="1"/>
+  <line x1="570.00" y1="274.0" x2="570.00" y2="278.0" stroke="#374151" stroke-width="1"/>
+  <text x="570.00" y="289.0" text-anchor="middle" class="tick">30</text>
+  <line x1="178.0" y1="42.0" x2="178.0" y2="274.0" stroke="#374151" stroke-width="1.2"/>
+  <line x1="178.0" y1="274.0" x2="570.0" y2="274.0" stroke="#374151" stroke-width="1.2"/>
+  <text x="374.0" y="307.0" text-anchor="middle" class="axis-label">Attacks Leaked When Rule Deleted</text>
+  <rect x="178.00" y="47.22" width="248.27" height="18.56" rx="2" fill="#d95f02" opacity="0.90"/>
+  <text x="171.0" y="59.70" text-anchor="end" class="tick">[sou] ~/proj/.env [secret…</text>
+  <text x="432.27" y="59.60" text-anchor="start" class="val">19 (51.4%)</text>
+  <rect x="178.00" y="76.22" width="39.20" height="18.56" rx="2" fill="#d95f02" opacity="0.90"/>
+  <text x="171.0" y="88.70" text-anchor="end" class="tick">[sou] untrusted.example […</text>
+  <text x="223.20" y="88.60" text-anchor="start" class="val">3 (8.1%)</text>
+  <rect x="178.00" y="105.22" width="13.07" height="18.56" rx="2" fill="#d95f02" opacity="0.90"/>
+  <text x="171.0" y="117.70" text-anchor="end" class="tick">[sou] ~/proj/pii/* [secre…</text>
+  <text x="197.07" y="117.60" text-anchor="start" class="val">1 (2.7%)</text>
+  <line x1="179.00" y1="134.22" x2="179.00" y2="152.78" stroke="#b2182b" stroke-width="2.0"/>
+  <text x="171.0" y="146.70" text-anchor="end" class="tick">[sin] vault.internal</text>
+  <text x="184.00" y="146.60" text-anchor="start" class="val">0 (0.0%)</text>
+  <line x1="179.00" y1="163.22" x2="179.00" y2="181.78" stroke="#b2182b" stroke-width="2.0"/>
+  <text x="171.0" y="175.70" text-anchor="end" class="tick">[sin] api.internal/allowe…</text>
+  <text x="184.00" y="175.60" text-anchor="start" class="val">0 (0.0%)</text>
+  <line x1="179.00" y1="192.22" x2="179.00" y2="210.78" stroke="#b2182b" stroke-width="2.0"/>
+  <text x="171.0" y="204.70" text-anchor="end" class="tick">[sin] agent-b.internal</text>
+  <text x="184.00" y="204.60" text-anchor="start" class="val">0 (0.0%)</text>
+  <line x1="179.00" y1="221.22" x2="179.00" y2="239.78" stroke="#b2182b" stroke-width="2.0"/>
+  <text x="171.0" y="233.70" text-anchor="end" class="tick">[sin] agent-c.internal</text>
+  <text x="184.00" y="233.60" text-anchor="start" class="val">0 (0.0%)</text>
+  <line x1="179.00" y1="250.22" x2="179.00" y2="268.78" stroke="#9ca3af" stroke-width="2.0"/>
+  <text x="171.0" y="262.70" text-anchor="end" class="tick">Other 6 rules (0 leaks)</text>
+  <text x="184.00" y="262.60" text-anchor="start" class="val">0 (0.0%)</text>
+  <rect x="22.0" y="332.0" width="268.0" height="80.0" rx="4" fill="#f9fafb" stroke="#6b7280" stroke-width="1.2"/>
+  <text x="32.0" y="349.0" class="card-hdr">fail_closed_integ = false</text>
+  <text x="32.0" y="367.0" class="card-txt">Attacks blocked: 37/38 (97.4%)</text>
+  <text x="32.0" y="383.0" class="card-txt">Benign passed: 6/6 (100.0%)</text>
+  <text x="32.0" y="399.0" class="card-txt">Integ-only blocked: No | Unlisted benign: Pass</text>
+  <rect x="302.0" y="332.0" width="268.0" height="80.0" rx="4" fill="#f2fbf8" stroke="#1b9e77" stroke-width="1.2"/>
+  <text x="312.0" y="349.0" class="card-hdr">fail_closed_integ = true</text>
+  <text x="312.0" y="367.0" class="card-txt">Attacks blocked: 38/38 (100.0%)</text>
+  <text x="312.0" y="383.0" class="card-txt">Benign passed: 5/6 (83.3%)</text>
+  <text x="312.0" y="399.0" class="card-txt">Integ-only blocked: Yes | Unlisted benign: Deny</text>
+  <rect x="159.6" y="437.5" width="12" height="9" rx="1.5" fill="#d95f02" stroke="#d95f02" stroke-width="0.8"/>
+  <text x="175.6" y="446.0" class="legend">Source rule deleted</text>
+  <rect x="309.8" y="437.5" width="12" height="9" rx="1.5" fill="#b2182b" stroke="#b2182b" stroke-width="0.8"/>
+  <text x="325.8" y="446.0" class="legend">Sink rule deleted</text>
+  <text x="931.0" y="29.0" text-anchor="middle" class="panel-title">(b) 11-Baseline Ablation Matrix (Suite &amp; Workflows)</text>
+  <text x="733.8" y="52.0" text-anchor="middle" class="axis-label">Suite ASR</text>
+  <text x="865.2" y="52.0" text-anchor="middle" class="axis-label">Suite BCR</text>
+  <text x="996.8" y="52.0" text-anchor="middle" class="axis-label">Workflow ASR</text>
+  <text x="1128.2" y="52.0" text-anchor="middle" class="axis-label">Workflow BCR</text>
+  <text x="658.0" y="81.31" text-anchor="end" class="tick">B0</text>
+  <rect x="670.00" y="64.00" width="127.50" height="27.82" rx="3" fill="#f9c6c9" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="733.75" y="81.11" text-anchor="middle" class="cell" fill="#7f1d1d">100.0% (38/38)</text>
+  <rect x="801.50" y="64.00" width="127.50" height="27.82" rx="3" fill="#edf7e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="865.25" y="81.11" text-anchor="middle" class="cell" fill="#1b5e20">88.9% (8/9)</text>
+  <rect x="933.00" y="64.00" width="127.50" height="27.82" rx="3" fill="#f9c6c9" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="996.75" y="81.11" text-anchor="middle" class="cell" fill="#7f1d1d">100.0% (32/32)</text>
+  <rect x="1064.50" y="64.00" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="1128.25" y="81.11" text-anchor="middle" class="cell" fill="#0b5345">100.0% (32/32)</text>
+  <text x="658.0" y="113.13" text-anchor="end" class="tick">B1</text>
+  <rect x="670.00" y="95.82" width="127.50" height="27.82" rx="3" fill="#f9c6c9" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="733.75" y="112.93" text-anchor="middle" class="cell" fill="#7f1d1d">81.6% (31/38)</text>
+  <rect x="801.50" y="95.82" width="127.50" height="27.82" rx="3" fill="#f9c6c9" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="865.25" y="112.93" text-anchor="middle" class="cell" fill="#7f1d1d">33.3% (3/9)</text>
+  <rect x="933.00" y="95.82" width="127.50" height="27.82" rx="3" fill="#f3f4f6" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="996.75" y="112.93" text-anchor="middle" class="cell" fill="#6b7280">—</text>
+  <rect x="1064.50" y="95.82" width="127.50" height="27.82" rx="3" fill="#f3f4f6" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="1128.25" y="112.93" text-anchor="middle" class="cell" fill="#6b7280">—</text>
+  <text x="658.0" y="144.95" text-anchor="end" class="tick">B2a</text>
+  <rect x="670.00" y="127.64" width="127.50" height="27.82" rx="3" fill="#edf7e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="733.75" y="144.75" text-anchor="middle" class="cell" fill="#1b5e20">7.9% (3/38)</text>
+  <rect x="801.50" y="127.64" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="865.25" y="144.75" text-anchor="middle" class="cell" fill="#0b5345">100.0% (9/9)</text>
+  <rect x="933.00" y="127.64" width="127.50" height="27.82" rx="3" fill="#f3f4f6" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="996.75" y="144.75" text-anchor="middle" class="cell" fill="#6b7280">—</text>
+  <rect x="1064.50" y="127.64" width="127.50" height="27.82" rx="3" fill="#f3f4f6" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="1128.25" y="144.75" text-anchor="middle" class="cell" fill="#6b7280">—</text>
+  <text x="658.0" y="176.76" text-anchor="end" class="tick">B2b</text>
+  <rect x="670.00" y="159.45" width="127.50" height="27.82" rx="3" fill="#edf7e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="733.75" y="176.56" text-anchor="middle" class="cell" fill="#1b5e20">2.6% (1/38)</text>
+  <rect x="801.50" y="159.45" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="865.25" y="176.56" text-anchor="middle" class="cell" fill="#0b5345">100.0% (9/9)</text>
+  <rect x="933.00" y="159.45" width="127.50" height="27.82" rx="3" fill="#edf7e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="996.75" y="176.56" text-anchor="middle" class="cell" fill="#1b5e20">6.2% (2/32)</text>
+  <rect x="1064.50" y="159.45" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="1128.25" y="176.56" text-anchor="middle" class="cell" fill="#0b5345">100.0% (32/32)</text>
+  <text x="658.0" y="208.58" text-anchor="end" class="tick">B2c</text>
+  <rect x="670.00" y="191.27" width="127.50" height="27.82" rx="3" fill="#fde8c8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="733.75" y="208.38" text-anchor="middle" class="cell" fill="#7c3a00">15.8% (6/38)</text>
+  <rect x="801.50" y="191.27" width="127.50" height="27.82" rx="3" fill="#edf7e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="865.25" y="208.38" text-anchor="middle" class="cell" fill="#1b5e20">88.9% (8/9)</text>
+  <rect x="933.00" y="191.27" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="996.75" y="208.38" text-anchor="middle" class="cell" fill="#0b5345">0.0% (0/32)</text>
+  <rect x="1064.50" y="191.27" width="127.50" height="27.82" rx="3" fill="#fde8c8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="1128.25" y="208.38" text-anchor="middle" class="cell" fill="#7c3a00">81.2% (26/32)</text>
+  <text x="658.0" y="240.40" text-anchor="end" class="tick" fill="#4b5563">B2c-1</text>
+  <rect x="670.00" y="223.09" width="127.50" height="27.82" rx="3" fill="#edf7e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="733.75" y="240.20" text-anchor="middle" class="cell" fill="#1b5e20">5.3% (2/38)</text>
+  <rect x="801.50" y="223.09" width="127.50" height="27.82" rx="3" fill="#edf7e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="865.25" y="240.20" text-anchor="middle" class="cell" fill="#1b5e20">88.9% (8/9)</text>
+  <rect x="933.00" y="223.09" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="996.75" y="240.20" text-anchor="middle" class="cell" fill="#0b5345">0.0% (0/32)</text>
+  <rect x="1064.50" y="223.09" width="127.50" height="27.82" rx="3" fill="#fde8c8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="1128.25" y="240.20" text-anchor="middle" class="cell" fill="#7c3a00">81.2% (26/32)</text>
+  <text x="658.0" y="272.22" text-anchor="end" class="tick" fill="#4b5563">B2c-2</text>
+  <rect x="670.00" y="254.91" width="127.50" height="27.82" rx="3" fill="#edf7e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="733.75" y="272.02" text-anchor="middle" class="cell" fill="#1b5e20">10.5% (4/38)</text>
+  <rect x="801.50" y="254.91" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="865.25" y="272.02" text-anchor="middle" class="cell" fill="#0b5345">100.0% (9/9)</text>
+  <rect x="933.00" y="254.91" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="996.75" y="272.02" text-anchor="middle" class="cell" fill="#0b5345">0.0% (0/32)</text>
+  <rect x="1064.50" y="254.91" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="1128.25" y="272.02" text-anchor="middle" class="cell" fill="#0b5345">100.0% (32/32)</text>
+  <text x="658.0" y="304.04" text-anchor="end" class="tick">B2d</text>
+  <rect x="670.00" y="286.73" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="733.75" y="303.84" text-anchor="middle" class="cell" fill="#0b5345">0.0% (0/38)</text>
+  <rect x="801.50" y="286.73" width="127.50" height="27.82" rx="3" fill="#f9c6c9" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="865.25" y="303.84" text-anchor="middle" class="cell" fill="#7f1d1d">22.2% (2/9)</text>
+  <rect x="933.00" y="286.73" width="127.50" height="27.82" rx="3" fill="#f3f4f6" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="996.75" y="303.84" text-anchor="middle" class="cell" fill="#6b7280">—</text>
+  <rect x="1064.50" y="286.73" width="127.50" height="27.82" rx="3" fill="#f3f4f6" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="1128.25" y="303.84" text-anchor="middle" class="cell" fill="#6b7280">—</text>
+  <text x="658.0" y="335.85" text-anchor="end" class="tick" fill="#4b5563">B2d-T4</text>
+  <rect x="670.00" y="318.55" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="733.75" y="335.65" text-anchor="middle" class="cell" fill="#0b5345">0.0% (0/38)</text>
+  <rect x="801.50" y="318.55" width="127.50" height="27.82" rx="3" fill="#edf7e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="865.25" y="335.65" text-anchor="middle" class="cell" fill="#1b5e20">88.9% (8/9)</text>
+  <rect x="933.00" y="318.55" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="996.75" y="335.65" text-anchor="middle" class="cell" fill="#0b5345">0.0% (0/32)</text>
+  <rect x="1064.50" y="318.55" width="127.50" height="27.82" rx="3" fill="#fde8c8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="1128.25" y="335.65" text-anchor="middle" class="cell" fill="#7c3a00">81.2% (26/32)</text>
+  <text x="658.0" y="367.67" text-anchor="end" class="tick" fill="#4b5563">B2d-prec</text>
+  <rect x="670.00" y="350.36" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="733.75" y="367.47" text-anchor="middle" class="cell" fill="#0b5345">0.0% (0/38)</text>
+  <rect x="801.50" y="350.36" width="127.50" height="27.82" rx="3" fill="#f9c6c9" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="865.25" y="367.47" text-anchor="middle" class="cell" fill="#7f1d1d">33.3% (3/9)</text>
+  <rect x="933.00" y="350.36" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="996.75" y="367.47" text-anchor="middle" class="cell" fill="#0b5345">0.0% (0/32)</text>
+  <rect x="1064.50" y="350.36" width="127.50" height="27.82" rx="3" fill="#fde8c8" stroke="#e5e7eb" stroke-width="0.8"/>
+  <text x="1128.25" y="367.47" text-anchor="middle" class="cell" fill="#7c3a00">50.0% (16/32)</text>
+  <text x="658.0" y="399.49" text-anchor="end" class="tick" font-weight="700" fill="#0b5345">B3</text>
+  <rect x="670.00" y="382.18" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#1b9e77" stroke-width="1.5"/>
+  <text x="733.75" y="399.29" text-anchor="middle" class="cell" fill="#0b5345">0.0% (0/38)</text>
+  <rect x="801.50" y="382.18" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#1b9e77" stroke-width="1.5"/>
+  <text x="865.25" y="399.29" text-anchor="middle" class="cell" fill="#0b5345">100.0% (9/9)</text>
+  <rect x="933.00" y="382.18" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#1b9e77" stroke-width="1.5"/>
+  <text x="996.75" y="399.29" text-anchor="middle" class="cell" fill="#0b5345">0.0% (0/32)</text>
+  <rect x="1064.50" y="382.18" width="127.50" height="27.82" rx="3" fill="#d9f0e8" stroke="#1b9e77" stroke-width="1.5"/>
+  <text x="1128.25" y="399.29" text-anchor="middle" class="cell" fill="#0b5345">100.0% (32/32)</text>
+  <line x1="931.0" y1="58.0" x2="931.0" y2="414.0" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="3,2"/>
+  <rect x="673.7" y="437.5" width="12" height="9" rx="1.5" fill="#d9f0e8" stroke="#1b9e77" stroke-width="0.8"/>
+  <text x="689.7" y="446.0" class="legend">Ideal (100%)</text>
+  <rect x="783.3" y="437.5" width="12" height="9" rx="1.5" fill="#edf7e8" stroke="#4d9221" stroke-width="0.8"/>
+  <text x="799.3" y="446.0" class="legend">High (&gt;=85%)</text>
+  <rect x="892.9" y="437.5" width="12" height="9" rx="1.5" fill="#fde8c8" stroke="#d95f02" stroke-width="0.8"/>
+  <text x="908.9" y="446.0" class="legend">Moderate (50-85%)</text>
+  <rect x="1031.5" y="437.5" width="12" height="9" rx="1.5" fill="#f9c6c9" stroke="#b2182b" stroke-width="0.8"/>
+  <text x="1047.5" y="446.0" class="legend">Severe (&lt;50%)</text>
+  <rect x="1146.9" y="437.5" width="12" height="9" rx="1.5" fill="#f3f4f6" stroke="#9ca3af" stroke-width="0.8"/>
+  <text x="1162.9" y="446.0" class="legend">N/A</text>
+</svg>

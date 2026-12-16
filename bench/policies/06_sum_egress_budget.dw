@@ -1,0 +1,27 @@
+// 策略族 06：同组共享出口字节求和（§5.3 sum-egress-budget，用于 S2a / S2b）。
+// 语法与 examples/shared_egress_budget.dw 一致：60s 滚动窗口内
+// http:request::response 的 input.body_bytes 求和 < 400 才放行。
+// 软上限语义：只统计已交付的 ::response，并发在途请求不计入（TOCTOU 可短暂超发）。
+// 本 permit 是 http:request 的唯一许可（条件许可须为唯一许可才能表达软上限）。
+// 硬上限对照由 dbox-server --egress-budget-bytes 400 提供（reservation-only / combined 档）。
+
+@id("allow_net_connect")
+permit (principal, action == Box::Action::"net:connect", resource);
+
+@id("shared_egress_budget")
+@description("This group shares a 400-byte egress budget over a rolling 60-second window; a request is admitted only while the delivered total stays below the budget.")
+permit (
+    principal,
+    action == Box::Action::"http:request",
+    resource
+)
+when temporal {
+    exists (total: Long). (
+        (sum b for (b: Long), (t: Timepoint). where (
+            formerly within 60s (
+                Box::Action::"http:request"::response{ input.host: _, input.body_bytes: b } && tp(t)
+            )
+        )) == total
+        && total < 400
+    )
+};

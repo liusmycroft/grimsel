@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "version": "0.1.0",
+  "registry": "ghcr.io/liusmycroft",
+  "compatibility": {
+    "paseo": ">=0.21.4",
+    "openhands": ">=0.30.0",
+    "docker_compose": ">=2.0.0"
+  },
+  "images": {
+    "grimsel_server": {
+      "repository": "ghcr.io/liusmycroft/grimsel-server",
+      "tag": "0.1.0",
+      "digest": null,
+      "local_ref": "grimsel-server:local"
+    },
+    "grimsel_web": {
+      "repository": "ghcr.io/liusmycroft/grimsel-web",
+      "tag": "0.1.0",
+      "digest": null,
+      "local_ref": "grimsel-web:local"
+    },
+    "grimsel_analyzer_service": {
+      "repository": "ghcr.io/liusmycroft/grimsel-analyzer-service",
+      "tag": "0.1.0",
+      "digest": null,
+      "local_ref": "grimsel-analyzer-service:local"
+    },
+    "grimsel_docker_proxy": {
+      "repository": "ghcr.io/liusmycroft/grimsel-docker-proxy",
+      "tag": "0.1.0",
+      "digest": null,
+      "local_ref": "grimsel-docker-proxy:local"
+    },
+    "grimsel_box_openhands": {
+      "repository": "ghcr.io/liusmycroft/grimsel-box-openhands",
+      "tag": "0.1.0",
+      "digest": null,
+      "local_ref": "grimsel-box-openhands:local"
+    },
+    "openhands_app": {
+      "repository": "ghcr.io/openhands/openhands",
+      "tag": "latest",
+      "digest": null,
+      "local_ref": "ghcr.io/openhands/openhands:latest"
+    },
+    "nginx_gateway": {
+      "repository": "nginx",
+      "tag": "1.27-alpine",
+      "digest": null,
+      "local_ref": "nginx:1.27-alpine"
+    }
+  },
+  "cli": {
+    "version": "0.1.0",
+    "binaries": {
+      "linux-x86_64": {
+        "url": "https://github.com/liusmycroft/grimsel/releases/download/v0.1.0/grimsel-linux-x86_64.tar.gz",
+        "sha256": ""
+      },
+      "linux-aarch64": {
+        "url": "https://github.com/liusmycroft/grimsel/releases/download/v0.1.0/grimsel-linux-aarch64.tar.gz",
+        "sha256": ""
+      },
+      "darwin-x86_64": {
+        "url": "https://github.com/liusmycroft/grimsel/releases/download/v0.1.0/grimsel-darwin-x86_64.tar.gz",
+        "sha256": ""
+      },
+      "darwin-aarch64": {
+        "url": "https://github.com/liusmycroft/grimsel/releases/download/v0.1.0/grimsel-darwin-aarch64.tar.gz",
+        "sha256": ""
+      }
+    }
+  },
+  "plugins": {
+    "openhands_extension": {
+      "version": "0.1.0",
+      "url": "https://github.com/liusmycroft/grimsel/releases/download/v0.1.0/grimsel-openhands-extension.tar.gz",
+      "sha256": ""
+    },
+    "paseo_plugin": {
+      "version": "0.1.0",
+      "url": "https://github.com/liusmycroft/grimsel/releases/download/v0.1.0/grimsel-paseo-plugin.tar.gz",
+      "sha256": ""
+    }
+  },
+  "runtimes": {
+    "grimsel_box": {
+      "linux-x86_64": {
+        "version": "0.1.0",
+        "url": "https://github.com/liusmycroft/grimsel-box/releases/download/v0.1.0/grimsel-box-runtime-linux-x86_64.tar.gz",
+        "sha256": ""
+      },
+      "linux-aarch64": {
+        "version": "0.1.0",
+        "url": "https://github.com/liusmycroft/grimsel-box/releases/download/v0.1.0/grimsel-box-runtime-linux-aarch64.tar.gz",
+        "sha256": ""
+      },
+      "macos-x86_64": {
+        "version": "0.1.0",
+        "url": "https://github.com/liusmycroft/grimsel-box/releases/download/v0.1.0/grimsel-box-runtime-macos-x86_64.tar.gz",
+        "sha256": ""
+      },
+      "macos-aarch64": {
+        "version": "0.1.0",
+        "url": "https://github.com/liusmycroft/grimsel-box/releases/download/v0.1.0/grimsel-box-runtime-macos-aarch64.tar.gz",
+        "sha256": ""
+      }
+    }
+  }
+}

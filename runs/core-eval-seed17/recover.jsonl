@@ -1,0 +1,5 @@
+{"suite":"recover","scenario":"clean_restart_5k","retained_events":5000,"recovery_ms":60.922,"confirmed_missing":0,"reservation_lost":0,"verdict_mismatch":0,"redb_bytes_before":4243456,"redb_bytes_after":4243456}
+{"suite":"recover","scenario":"clean_restart_10k","retained_events":10000,"recovery_ms":85.465,"confirmed_missing":0,"reservation_lost":0,"verdict_mismatch":0,"redb_bytes_before":6676480,"redb_bytes_after":6676480}
+{"suite":"recover","scenario":"crash_unsettled_reservation","retained_events":1,"recovery_ms":11.093,"confirmed_missing":0,"reservation_lost":0,"verdict_mismatch":0,"redb_bytes_before":53248,"redb_bytes_after":102400}
+{"suite":"recover","scenario":"policy_meta_restart","retained_events":2,"recovery_ms":17.628,"confirmed_missing":0,"reservation_lost":0,"verdict_mismatch":0,"redb_bytes_before":69632,"redb_bytes_after":69632}
+{"suite":"recover","scenario":"retention_compaction","retained_events":753,"recovery_ms":20.76,"confirmed_missing":0,"reservation_lost":0,"verdict_mismatch":0,"redb_bytes_before":282624,"redb_bytes_after":270336}
