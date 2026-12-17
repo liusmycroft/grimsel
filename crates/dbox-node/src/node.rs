@@ -1216,6 +1216,7 @@ mod tests {
                             errors: Vec::new(),
                             taint_version: None,
                             delegation_task_id: None,
+                            ro_runtime_cacheable: false,
                         })
                         .unwrap()
                     } else {
@@ -1338,6 +1339,7 @@ mod tests {
                             errors: Vec::new(),
                             taint_version: None,
                             delegation_task_id: None,
+                            ro_runtime_cacheable: false,
                         })
                         .unwrap()
                     } else {
@@ -1444,6 +1446,7 @@ mod tests {
                             errors: Vec::new(),
                             taint_version: None,
                             delegation_task_id: None,
+                            ro_runtime_cacheable: false,
                         })
                         .unwrap()
                     } else {
@@ -1547,6 +1550,7 @@ mod tests {
                             errors: Vec::new(),
                             taint_version: None,
                             delegation_task_id: None,
+                            ro_runtime_cacheable: false,
                         })
                         .unwrap()
                     } else {
@@ -1913,6 +1917,7 @@ mod tests {
                             errors: Vec::new(),
                             taint_version: None,
                             delegation_task_id: None,
+                            ro_runtime_cacheable: false,
                         })
                         .unwrap()
                     } else {
@@ -2083,6 +2088,7 @@ mod tests {
                             errors: Vec::new(),
                             taint_version: None,
                             delegation_task_id: None,
+                            ro_runtime_cacheable: false,
                         })
                         .unwrap()
                     } else {
@@ -2236,6 +2242,7 @@ mod tests {
                             errors: Vec::new(),
                             taint_version: None,
                             delegation_task_id: None,
+                            ro_runtime_cacheable: false,
                         })
                         .unwrap()
                     } else {

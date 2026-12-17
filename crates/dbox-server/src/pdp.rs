@@ -3233,6 +3233,7 @@ impl PdpService {
                 errors,
                 taint_version: final_taint_version,
                 delegation_task_id: deleg_outcome.and_then(|o| o.task_id),
+                ro_runtime_cacheable: false,
             },
             audit_ctx,
         ))
@@ -3524,6 +3525,7 @@ impl PdpService {
                 errors,
                 taint_version: None,
                 delegation_task_id: None,
+                ro_runtime_cacheable: false,
             },
             audit_ctx,
         ))
@@ -3805,6 +3807,7 @@ impl PdpService {
                 errors,
                 taint_version: final_taint_version,
                 delegation_task_id: deleg_outcome.and_then(|o| o.task_id),
+                ro_runtime_cacheable: false,
             },
             audit_ctx,
         )))

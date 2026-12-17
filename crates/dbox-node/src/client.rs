@@ -1510,6 +1510,7 @@ pub(crate) mod tests {
             errors: Vec::new(),
             taint_version: None,
             delegation_task_id: None,
+            ro_runtime_cacheable: false,
         })
         .unwrap();
         let bad_decision = r#"{"decision":"maybe","ts_ns":100,"request_id":"req-1","generation":1,"policy_hash":"abc"}"#.to_string();
@@ -1969,6 +1970,7 @@ pub(crate) mod tests {
             errors: Vec::new(),
             taint_version: None,
             delegation_task_id: None,
+            ro_runtime_cacheable: false,
         })
         .unwrap();
         let rec_body = serde_json::to_string(&RecordResponse {

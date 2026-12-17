@@ -1431,6 +1431,7 @@ mod tests {
             errors: Vec::new(),
             taint_version: None,
             delegation_task_id: None,
+            ro_runtime_cacheable: false,
         })
         .unwrap()
     }
@@ -3040,6 +3041,7 @@ mod tests {
                         errors: Vec::new(),
                         taint_version: None,
                         delegation_task_id: None,
+                        ro_runtime_cacheable: false,
                     })
                     .unwrap()
                 } else if request_line.starts_with("POST /v1/decide ") {

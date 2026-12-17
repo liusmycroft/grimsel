@@ -411,6 +411,10 @@ pub struct DecideResponse {
     /// Delegation task identifier applied to the decision, when evaluated under a delegation context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_task_id: Option<String>,
+    /// Whether this decision is a clean, untainted, non-temporal read-only OS runtime library
+    /// access eligible for client-side deduplication under the same `(generation, policy_hash)`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ro_runtime_cacheable: bool,
 }
 
 /// Request body for `POST /v1/record`.
@@ -1459,9 +1463,11 @@ mod tests {
         .unwrap();
         assert_eq!(legacy_resp.taint_version, None);
         assert_eq!(legacy_resp.delegation_task_id, None);
+        assert!(!legacy_resp.ro_runtime_cacheable);
         let resp_json = serde_json::to_string(&legacy_resp).unwrap();
         assert!(!resp_json.contains("taint_version"));
         assert!(!resp_json.contains("delegation_task_id"));
+        assert!(!resp_json.contains("ro_runtime_cacheable"));
 
         // Envelope roundtrip preserves FileObjectMeta with JSON key "gen".
         let req = DecideRequest::with_envelope(

@@ -58,6 +58,7 @@ mod tests {
             errors: errors.into_iter().map(str::to_string).collect(),
             taint_version: None,
             delegation_task_id: None,
+            ro_runtime_cacheable: false,
         }
     }
 
