@@ -67,7 +67,14 @@ const RECORD_VERSION: u8 = 1;
 const COMPACT_THRESHOLD: u64 = 64;
 const DEFAULT_EVENTS_LIMIT: usize = 100;
 const MAX_EVENTS_LIMIT: usize = 1000;
-const DEFAULT_MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+/// Default per-group retained serialized byte admission limit (`--max-retained-bytes`).
+pub const DEFAULT_MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+/// Default per-group retained event admission limit (`--max-retained-events`).
+pub const DEFAULT_MAX_RETAINED_EVENTS: usize = 100_000;
+/// Percentage of a per-group retention limit at which a capacity warning is emitted once.
+pub(crate) const CAPACITY_WARN_PCT: u128 = 80;
+/// Percentage below which a fired capacity warning re-arms for the next crossing.
+pub(crate) const CAPACITY_REARM_PCT: u128 = 70;
 
 /// Bounds for in-memory event retention and durable log compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +93,7 @@ impl Default for RetentionConfig {
     fn default() -> Self {
         Self {
             retention_ns: 3_600 * NANOS_PER_SEC,
-            max_retained_events: 100_000,
+            max_retained_events: DEFAULT_MAX_RETAINED_EVENTS,
             max_retained_bytes: DEFAULT_MAX_RETAINED_BYTES,
             prune_batch: 256,
         }
@@ -646,6 +653,36 @@ pub(crate) enum GroupReject {
     Storage(String),
 }
 
+/// Per-group retention dimension tracked by the capacity watermark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapacityDimension {
+    /// Retained live event count against `max_retained_events`.
+    Events,
+    /// Retained serialized bytes against `max_retained_bytes`.
+    Bytes,
+}
+
+impl CapacityDimension {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Events => "events",
+            Self::Bytes => "bytes",
+        }
+    }
+}
+
+/// One newly crossed 80% per-group retention watermark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CapacityWarning {
+    pub(crate) dimension: CapacityDimension,
+    pub(crate) current: usize,
+    pub(crate) limit: usize,
+}
+
+fn at_or_above_pct(current: usize, limit: usize, pct: u128) -> bool {
+    (current as u128).saturating_mul(100) >= (limit as u128).saturating_mul(pct)
+}
+
 /// History shared by one shard and its temporal engine.
 #[derive(Default)]
 pub(crate) struct GroupHistory {
@@ -657,9 +694,81 @@ pub(crate) struct GroupHistory {
     record_dedupe: HashMap<RecordKey, VecDeque<(i64, u64)>>,
     /// Cause of a failed observation, consumed after submit.
     pub(crate) last_reject: Option<GroupReject>,
+    /// Set once the event-count watermark fired; cleared below [`CAPACITY_REARM_PCT`].
+    events_watermark_fired: bool,
+    /// Set once the byte watermark fired; cleared below [`CAPACITY_REARM_PCT`].
+    bytes_watermark_fired: bool,
+    /// Total capacity warnings emitted for this group.
+    pub(crate) capacity_warnings_emitted: u64,
 }
 
 impl GroupHistory {
+    /// Re-arms watermarks that fell below 70% and returns every watermark newly crossing 80%.
+    pub(crate) fn update_capacity_watermarks(
+        &mut self,
+        config: &RetentionConfig,
+    ) -> Vec<CapacityWarning> {
+        let mut warnings = Vec::new();
+        let dims = [
+            (
+                CapacityDimension::Events,
+                self.retained.len(),
+                config.max_retained_events,
+            ),
+            (
+                CapacityDimension::Bytes,
+                self.retained_bytes,
+                config.max_retained_bytes,
+            ),
+        ];
+        for (dimension, current, limit) in dims {
+            let fired = match dimension {
+                CapacityDimension::Events => &mut self.events_watermark_fired,
+                CapacityDimension::Bytes => &mut self.bytes_watermark_fired,
+            };
+            if limit == 0 {
+                continue;
+            }
+            if *fired {
+                if !at_or_above_pct(current, limit, CAPACITY_REARM_PCT) {
+                    *fired = false;
+                }
+            } else if at_or_above_pct(current, limit, CAPACITY_WARN_PCT) {
+                *fired = true;
+                warnings.push(CapacityWarning {
+                    dimension,
+                    current,
+                    limit,
+                });
+            }
+        }
+        self.capacity_warnings_emitted = self
+            .capacity_warnings_emitted
+            .saturating_add(warnings.len() as u64);
+        warnings
+    }
+
+    /// Updates watermarks after an admitted append and logs newly crossed 80% thresholds.
+    fn observe_capacity(&mut self, config: &RetentionConfig, event: &Event) {
+        let warnings = self.update_capacity_watermarks(config);
+        if warnings.is_empty() {
+            return;
+        }
+        let group_id = extract_entity_id(event, "resource").unwrap_or_default();
+        for warning in warnings {
+            eprintln!(
+                "{}",
+                capacity_warning_log_line(
+                    &group_id,
+                    warning,
+                    self.retained.len(),
+                    self.retained_bytes,
+                    config
+                )
+            );
+        }
+    }
+
     /// Approximate serialized bytes of live events currently retained in this group.
     pub(crate) fn retained_bytes(&self) -> usize {
         self.retained_bytes
@@ -938,15 +1047,42 @@ pub(crate) fn commit_deferred_event(
     let offset = log
         .append_bytes_with_meta(deferred.ts_ns, deferred.bytes, meta_entries)
         .map_err(GroupReject::Storage)?;
+    let event = deferred.event;
     history.push_back(RetainedEntry {
         offset,
         ts_ns: deferred.ts_ns,
         approx_bytes: deferred.approx_bytes,
-        event: deferred.event,
+        event: event.clone(),
     });
+    history.observe_capacity(&config, &event);
     drop(history);
     let _ = log.prune_expired(deferred.cutoff, deferred.ts_ns, config.prune_batch, false);
     Ok(offset)
+}
+
+/// Renders one structured JSON stderr line for a per-group 80% retention capacity warning.
+pub(crate) fn capacity_warning_log_line(
+    group_id: &str,
+    warning: CapacityWarning,
+    retained_events: usize,
+    retained_bytes: usize,
+    config: &RetentionConfig,
+) -> String {
+    serde_json::json!({
+        "level": "warn",
+        "event": "dbox.retention.capacity_warning",
+        "group_id": group_id,
+        "dimension": warning.dimension.as_str(),
+        "current": warning.current,
+        "limit": warning.limit,
+        "threshold_pct": CAPACITY_WARN_PCT as u64,
+        "rearm_pct": CAPACITY_REARM_PCT as u64,
+        "retained_events": retained_events,
+        "max_retained_events": config.max_retained_events,
+        "retained_bytes": retained_bytes,
+        "max_retained_bytes": config.max_retained_bytes,
+    })
+    .to_string()
 }
 
 fn serialize_event_record(event: &Event, ts_ns: i64) -> Result<Vec<u8>, String> {
@@ -1021,6 +1157,7 @@ impl TemporalEngine for GroupTemporalEngine {
             approx_bytes,
             event: Arc::new(event.clone()),
         });
+        history.observe_capacity(&self.config, event);
         drop(history);
         lock(&self.inner).observe(event);
         // The append is durable. A failed compaction can be retried on the next call.
@@ -4271,5 +4408,182 @@ when temporal {
             )
             .expect("append after reopen");
         assert_eq!(after_reopen.audit_id, (TOTAL + 1) as u64);
+    }
+
+    #[test]
+    fn capacity_watermark_fires_once_at_80_percent_and_rearms_below_70_percent() {
+        let config = RetentionConfig {
+            max_retained_events: 10,
+            max_retained_bytes: usize::MAX,
+            ..RetentionConfig::default()
+        };
+        let mut history = GroupHistory::default();
+        let push = |history: &mut GroupHistory, offset: u64| {
+            history.push_back(RetainedEntry {
+                offset,
+                ts_ns: offset as i64,
+                approx_bytes: 1,
+                event: Arc::new(make_shell_exec_event("a", "g", &format!("r{offset}"), 1)),
+            });
+            history.update_capacity_watermarks(&config)
+        };
+        for offset in 0..7 {
+            assert!(push(&mut history, offset).is_empty());
+        }
+        let warnings = push(&mut history, 7);
+        assert_eq!(
+            warnings,
+            vec![CapacityWarning {
+                dimension: CapacityDimension::Events,
+                current: 8,
+                limit: 10,
+            }]
+        );
+        assert!(push(&mut history, 8).is_empty());
+        assert!(push(&mut history, 9).is_empty());
+        assert_eq!(history.capacity_warnings_emitted, 1);
+
+        // Dropping to 70% keeps the watermark armed-off; dropping below 70% re-arms it.
+        history.prune_expired(3);
+        assert_eq!(history.retained.len(), 7);
+        assert!(history.update_capacity_watermarks(&config).is_empty());
+        history.prune_expired(4);
+        assert_eq!(history.retained.len(), 6);
+        assert!(history.update_capacity_watermarks(&config).is_empty());
+        assert!(push(&mut history, 10).is_empty());
+        let rearmed = push(&mut history, 11);
+        assert_eq!(rearmed.len(), 1);
+        assert_eq!(rearmed[0].current, 8);
+        assert_eq!(history.capacity_warnings_emitted, 2);
+    }
+
+    #[test]
+    fn capacity_watermark_tracks_bytes_independently() {
+        let config = RetentionConfig {
+            max_retained_events: usize::MAX,
+            max_retained_bytes: 1_000,
+            ..RetentionConfig::default()
+        };
+        let mut history = GroupHistory::default();
+        let mut push = |bytes: usize, offset: u64| {
+            history.push_back(RetainedEntry {
+                offset,
+                ts_ns: offset as i64,
+                approx_bytes: bytes,
+                event: Arc::new(make_shell_exec_event("a", "g", &format!("r{offset}"), 1)),
+            });
+            history.update_capacity_watermarks(&config)
+        };
+        assert!(push(799, 0).is_empty());
+        assert_eq!(
+            push(1, 1),
+            vec![CapacityWarning {
+                dimension: CapacityDimension::Bytes,
+                current: 800,
+                limit: 1_000,
+            }]
+        );
+        assert!(push(100, 2).is_empty());
+    }
+
+    #[test]
+    fn capacity_warning_log_line_is_structured_json() {
+        let config = RetentionConfig {
+            max_retained_events: 10,
+            max_retained_bytes: 4_096,
+            ..RetentionConfig::default()
+        };
+        let line = capacity_warning_log_line(
+            "group-a",
+            CapacityWarning {
+                dimension: CapacityDimension::Events,
+                current: 8,
+                limit: 10,
+            },
+            8,
+            1_024,
+            &config,
+        );
+        let json: serde_json::Value = serde_json::from_str(&line).expect("json log line");
+        assert_eq!(json["level"], "warn");
+        assert_eq!(json["event"], "dbox.retention.capacity_warning");
+        assert_eq!(json["group_id"], "group-a");
+        assert_eq!(json["dimension"], "events");
+        assert_eq!(json["current"], 8);
+        assert_eq!(json["limit"], 10);
+        assert_eq!(json["threshold_pct"], 80);
+        assert_eq!(json["retained_bytes"], 1_024);
+        assert_eq!(json["max_retained_events"], 10);
+        assert_eq!(json["max_retained_bytes"], 4_096);
+    }
+
+    #[test]
+    fn engine_warns_at_80_percent_and_rejects_at_100_percent_by_events_and_bytes() {
+        let log = Arc::new(DurableLog::ephemeral().unwrap());
+        let mut events_engine = engine(
+            log,
+            RetentionConfig {
+                max_retained_events: 5,
+                ..RetentionConfig::default()
+            },
+        );
+        for ts in 1..=3 {
+            events_engine
+                .try_observe(&make_shell_exec_event("a", "g", &format!("e{ts}"), ts))
+                .unwrap();
+        }
+        assert_eq!(lock(&events_engine.history).capacity_warnings_emitted, 0);
+        events_engine
+            .try_observe(&make_shell_exec_event("a", "g", "e4", 4))
+            .unwrap();
+        assert_eq!(lock(&events_engine.history).capacity_warnings_emitted, 1);
+        events_engine
+            .try_observe(&make_shell_exec_event("a", "g", "e5", 5))
+            .unwrap();
+        assert!(matches!(
+            events_engine.try_observe(&make_shell_exec_event("a", "g", "e6", 6)),
+            Err(Rejection::Unavailable { .. })
+        ));
+        let mut history = lock(&events_engine.history);
+        assert!(matches!(
+            history.last_reject.take(),
+            Some(GroupReject::CapacityExceeded)
+        ));
+        assert_eq!(history.retained.len(), 5);
+        assert_eq!(history.capacity_warnings_emitted, 1);
+        drop(history);
+
+        let sample = make_shell_exec_event("a", "g", "b0", 1);
+        let one = serialize_event_record(&sample, 1).unwrap().len();
+        let log = Arc::new(DurableLog::ephemeral().unwrap());
+        let mut bytes_engine = engine(
+            log,
+            RetentionConfig {
+                max_retained_bytes: one * 5,
+                ..RetentionConfig::default()
+            },
+        );
+        for ts in 1..=3 {
+            bytes_engine
+                .try_observe(&make_shell_exec_event("a", "g", &format!("b{ts}"), ts))
+                .unwrap();
+        }
+        assert_eq!(lock(&bytes_engine.history).capacity_warnings_emitted, 0);
+        bytes_engine
+            .try_observe(&make_shell_exec_event("a", "g", "b4", 4))
+            .unwrap();
+        assert_eq!(lock(&bytes_engine.history).capacity_warnings_emitted, 1);
+        bytes_engine
+            .try_observe(&make_shell_exec_event("a", "g", "b5", 5))
+            .unwrap();
+        assert!(
+            bytes_engine
+                .try_observe(&make_shell_exec_event("a", "g", "b6", 6))
+                .is_err()
+        );
+        assert!(matches!(
+            lock(&bytes_engine.history).last_reject.take(),
+            Some(GroupReject::CapacityExceeded)
+        ));
     }
 }

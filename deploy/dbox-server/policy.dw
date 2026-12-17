@@ -21,6 +21,41 @@ when {
     context.input.path like "/workspace/*"
 };
 
+@id("allow_system_runtime_read")
+@description("Allow read-only access to Linux system runtime dependencies (shared libraries, loader cache and configuration, timezone, CA certificates, selected procfs and device nodes, and the sandbox-private /tmp) so native interpreters and dynamically linked tools can start. Credential stores stay denied by deny_sensitive_system_read.")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path like "/lib/*" ||
+    context.input.path like "/lib64/*" ||
+    context.input.path like "/usr/lib/*" ||
+    context.input.path like "/usr/lib64/*" ||
+    context.input.path like "/usr/share/*" ||
+    context.input.path == "/etc/ld.so.cache" ||
+    context.input.path == "/etc/ld.so.conf" ||
+    context.input.path like "/etc/ld.so.conf.d/*" ||
+    context.input.path == "/etc/localtime" ||
+    context.input.path like "/etc/ssl/certs/*" ||
+    context.input.path like "/proc/self/*" ||
+    context.input.path == "/proc/stat" ||
+    context.input.path like "/proc/sys/vm/*" ||
+    context.input.path == "/dev/null" ||
+    context.input.path == "/dev/random" ||
+    context.input.path == "/dev/urandom" ||
+    context.input.path == "/tmp" ||
+    context.input.path like "/tmp/*"
+};
+
+@id("deny_sensitive_system_read")
+@description("Never allow reading host credential stores, privilege configuration, or SSH keys, regardless of any permit rule.")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path like "/etc/shadow*" ||
+    context.input.path like "/etc/gshadow*" ||
+    context.input.path like "/etc/sudoers*" ||
+    context.input.path == "/etc/ssh" ||
+    context.input.path like "/etc/ssh/*"
+};
+
 @id("fs_write")
 @description("Allow file writes; taint propagation and sink flow control are enforced via context.dbox.")
 permit (principal, action == Box::Action::"fs:write", resource);

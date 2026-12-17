@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dbox_proto::{
-    ACTION_AGENT_HANDOFF, ACTION_AGENT_MESSAGE, ACTION_FS_DELETE, ACTION_FS_MOVE,
+    ACTION_AGENT_HANDOFF, ACTION_AGENT_MESSAGE, ACTION_FS_DELETE, ACTION_FS_MOVE, ACTION_FS_READ,
     ACTION_HTTP_REQUEST, ACTION_TAINT_DECLASSIFY, ACTION_TAINT_ENDORSE, AdvanceEpochRequest,
     AdvanceEpochResponse, AgentSummary, AgentsQuery, AgentsResponse, ApiError, AuditDecisionsQuery,
     AuditDecisionsResponse, AuditDelegationInfo, AuditTaintInfo, CloseTaskResponse,
@@ -90,6 +90,143 @@ impl Default for ControlPlaneConfig {
             audit_stream_capacity: AUDIT_BROADCAST_CAPACITY,
         }
     }
+}
+
+/// Default immutable read-only OS runtime path prefixes eligible for server-issued
+/// [`DecideResponse::ro_runtime_cacheable`]. Entries ending in `/` match strictly below the
+/// directory; other entries match one exact file.
+pub const DEFAULT_RO_RUNTIME_PREFIXES: [&str; 6] = [
+    "/lib/",
+    "/lib64/",
+    "/usr/lib/",
+    "/usr/lib64/",
+    "/usr/share/",
+    "/etc/ld.so.cache",
+];
+
+/// Sensitive roots that a read-only runtime prefix must never equal or contain.
+const RO_RUNTIME_FORBIDDEN_ROOTS: [&str; 14] = [
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/etc/ssh",
+    "/workspace",
+    "/tmp",
+    "/home",
+    "/root",
+    "/proc",
+    "/dev",
+    "/run",
+    "/var",
+    "/sys",
+];
+
+/// Server-side eligibility settings for [`DecideResponse::ro_runtime_cacheable`].
+///
+/// [`Default`] yields [`DEFAULT_RO_RUNTIME_PREFIXES`]; an empty prefix list disables issuance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoRuntimeCacheConfig {
+    /// Immutable read-only OS runtime path prefixes (`/dir/`) or exact files.
+    pub prefixes: Vec<String>,
+}
+
+impl Default for RoRuntimeCacheConfig {
+    fn default() -> Self {
+        Self {
+            prefixes: DEFAULT_RO_RUNTIME_PREFIXES
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl RoRuntimeCacheConfig {
+    /// Configuration that never issues `ro_runtime_cacheable = true`.
+    pub fn disabled() -> Self {
+        Self {
+            prefixes: Vec::new(),
+        }
+    }
+
+    /// Rejects relative, non-canonical, traversal-bearing, or overly broad prefixes that could
+    /// cover `/`, `/etc/`, workspace, home, temporary, credential, or pseudo-filesystem roots.
+    pub fn validate(&self) -> Result<(), String> {
+        for prefix in &self.prefixes {
+            let invalid = |reason: &str| format!("invalid ro-runtime prefix `{prefix}`: {reason}");
+            if !prefix.starts_with('/') {
+                return Err(invalid("must be an absolute path"));
+            }
+            if prefix
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '*')
+            {
+                return Err(invalid(
+                    "must not contain control, whitespace, or glob characters",
+                ));
+            }
+            let trimmed = prefix.trim_end_matches('/');
+            if trimmed.is_empty() {
+                return Err(invalid("must not cover the filesystem root"));
+            }
+            if !is_canonical_absolute_path(trimmed) {
+                return Err(invalid(
+                    "must be canonical without `.`/`..` segments or repeated `/`",
+                ));
+            }
+            if prefix.ends_with("//") {
+                return Err(invalid("must end with at most one `/`"));
+            }
+            if matches!(
+                trimmed,
+                "/etc" | "/usr" | "/opt" | "/srv" | "/mnt" | "/media"
+            ) {
+                return Err(invalid("is too broad for immutable runtime caching"));
+            }
+            let dir_prefix = prefix.ends_with('/');
+            for root in RO_RUNTIME_FORBIDDEN_ROOTS {
+                let covers_root = trimmed == root
+                    || (dir_prefix
+                        && root.starts_with(trimmed)
+                        && root.as_bytes().get(trimmed.len()) == Some(&b'/'))
+                    || (trimmed.starts_with(root)
+                        && trimmed.as_bytes().get(root.len()) == Some(&b'/'));
+                if covers_root {
+                    return Err(invalid(&format!("overlaps sensitive path `{root}`")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when canonical absolute `path` lies strictly below a `/dir/` prefix or
+    /// equals an exact-file entry.
+    pub fn covers(&self, path: &str) -> bool {
+        if !is_canonical_absolute_path(path) {
+            return false;
+        }
+        self.prefixes.iter().any(|prefix| {
+            if prefix.ends_with('/') {
+                path.len() > prefix.len() && path.starts_with(prefix.as_str())
+            } else {
+                path == prefix
+            }
+        })
+    }
+}
+
+/// Returns `true` for `/`-rooted paths without empty, `.` or `..` segments, NUL, or a
+/// trailing `/`.
+fn is_canonical_absolute_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    !rest.is_empty()
+        && !path.contains('\0')
+        && rest
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
 impl ControlPlaneConfig {
@@ -483,6 +620,8 @@ struct ActivePolicy {
     compiled: CompiledPolicy,
     generation: u64,
     policy_hash: String,
+    /// Whether any temporal leaf may apply to, or observe, `fs:read` (fail-closed).
+    ro_runtime_temporal_sensitive: bool,
     created_at_ns: i64,
     author: Option<String>,
     comment: Option<String>,
@@ -505,6 +644,10 @@ impl ActivePolicy {
         restored_from: Option<u64>,
     ) -> Self {
         Self {
+            ro_runtime_temporal_sensitive: policy_temporal_affects_fs_read(
+                &compiled.lowered,
+                &source,
+            ),
             source,
             policy_hash: compiled.lowered.version_hash().to_owned(),
             compiled,
@@ -1042,6 +1185,7 @@ pub struct PdpService {
     retention: RetentionConfig,
     egress_budget: Option<EgressBudgetConfig>,
     options: RuntimeOptions,
+    ro_runtime: RoRuntimeCacheConfig,
     heartbeat_ttl_ns: i64,
     last_ts_ns: AtomicI64,
     replayed_events_total: AtomicU64,
@@ -1100,13 +1244,33 @@ impl PdpService {
         Self::open_with_control_plane(config, options, security, ControlPlaneConfig::default())
     }
 
-    /// Opens a persistent or ephemeral PDP with full runtime, security, and control-plane settings.
+    /// Opens a persistent or ephemeral PDP with full runtime, security, and control-plane settings
+    /// and the default [`RoRuntimeCacheConfig`].
     pub fn open_with_control_plane(
         config: PdpConfig,
         options: RuntimeOptions,
         security: SecurityConfig,
         control_plane: ControlPlaneConfig,
     ) -> Result<Self, PdpError> {
+        Self::open_with_ro_runtime_cache(
+            config,
+            options,
+            security,
+            control_plane,
+            RoRuntimeCacheConfig::default(),
+        )
+    }
+
+    /// Opens a persistent or ephemeral PDP with full runtime, security, control-plane, and
+    /// read-only runtime cache eligibility settings.
+    pub fn open_with_ro_runtime_cache(
+        config: PdpConfig,
+        options: RuntimeOptions,
+        security: SecurityConfig,
+        control_plane: ControlPlaneConfig,
+        ro_runtime: RoRuntimeCacheConfig,
+    ) -> Result<Self, PdpError> {
+        ro_runtime.validate().map_err(PdpError::Policy)?;
         if config.override_policy && config.initial_policy.is_none() {
             return Err(PdpError::Policy(
                 "override_policy requires initial_policy to be provided".to_string(),
@@ -1408,6 +1572,7 @@ impl PdpService {
             retention: config.retention,
             egress_budget: config.egress_budget,
             options,
+            ro_runtime,
             heartbeat_ttl_ns: control_plane.heartbeat_ttl_ns(),
             last_ts_ns: AtomicI64::new(last_ts_ns),
             replayed_events_total: AtomicU64::new(0),
@@ -1594,6 +1759,26 @@ impl PdpService {
             shard.egress_budget.completed_bytes,
             shard.egress_budget.reserved_bytes,
         ))
+    }
+
+    /// Test-only count of 80% retention capacity warnings emitted for `group_id`.
+    #[cfg(test)]
+    pub(crate) fn debug_group_capacity_warnings(&self, group_id: &str) -> Option<u64> {
+        let shard_arc = read(&self.shards).get(group_id).cloned()?;
+        let shard = lock(&shard_arc);
+        let history = lock(&shard.history);
+        Some(history.capacity_warnings_emitted)
+    }
+
+    /// Test-only stable rule ids of the active policy.
+    #[cfg(test)]
+    pub(crate) fn debug_policy_rule_ids(&self) -> Vec<String> {
+        read(&self.policy_swap)
+            .compiled
+            .rules
+            .iter()
+            .map(|rule| rule.id.clone())
+            .collect()
     }
 
     fn read_policy_tracked(&self) -> RwLockReadGuard<'_, ActivePolicy> {
@@ -2557,6 +2742,7 @@ impl PdpService {
             ));
         }
         validate_a2a_sender(&event, &action, &agent_id)?;
+        let ro_candidate = ro_runtime_request_candidate(&self.ro_runtime, &action, &event);
         let event = canonicalize_fs_event_paths(&action, event, envelope)?;
 
         let budget = self.egress_budget.filter(|_| action == ACTION_HTTP_REQUEST);
@@ -2588,6 +2774,7 @@ impl PdpService {
             budget,
             bytes,
             allow_message_declass_override,
+            ro_candidate,
         );
         if let Err(ref err) = result
             && err.error.code == error_code::AUTHORIZER_POISONED
@@ -2643,6 +2830,7 @@ impl PdpService {
         budget: Option<EgressBudgetConfig>,
         bytes: Option<u64>,
         allow_message_declass_override: bool,
+        ro_candidate: bool,
     ) -> Result<(DecideResponse, AuditDecisionContext), ApiError> {
         let policy = self.read_policy_tracked();
         if let Some(reason) = &policy.poisoned {
@@ -2673,6 +2861,7 @@ impl PdpService {
                 bytes,
                 admin_quarantined,
                 admin_quarantine_reason.as_ref().and_then(|r| r.as_deref()),
+                ro_candidate,
             );
         }
 
@@ -2696,6 +2885,7 @@ impl PdpService {
                 allow_message_declass_override,
                 admin_quarantined,
                 admin_quarantine_reason.as_ref().and_then(|r| r.as_deref()),
+                ro_candidate,
             )?
         {
             self.security_fastpath_decisions
@@ -3217,6 +3407,17 @@ impl PdpService {
             admin_quarantined,
         );
 
+        let ro_runtime_cacheable = self.ro_runtime_cacheable(
+            ro_candidate,
+            &policy,
+            decision,
+            &errors,
+            &action,
+            Some(&event),
+            envelope,
+            deleg_outcome.as_ref(),
+        );
+
         drop(sec_eval);
         drop(policy);
         self.security_mutating_decisions
@@ -3233,7 +3434,7 @@ impl PdpService {
                 errors,
                 taint_version: final_taint_version,
                 delegation_task_id: deleg_outcome.and_then(|o| o.task_id),
-                ro_runtime_cacheable: false,
+                ro_runtime_cacheable,
             },
             audit_ctx,
         ))
@@ -3376,6 +3577,7 @@ impl PdpService {
         bytes: Option<u64>,
         admin_quarantined: bool,
         admin_quarantine_reason: Option<&str>,
+        ro_candidate: bool,
     ) -> Result<(DecideResponse, AuditDecisionContext), ApiError> {
         let shard_arc = self.shard(group, policy)?;
         let generation = policy.generation;
@@ -3514,6 +3716,16 @@ impl PdpService {
             }
         };
         let audit_ctx = build_audit_context(admin_quarantined, None, None, admin_quarantined);
+        let ro_runtime_cacheable = self.ro_runtime_cacheable(
+            ro_candidate,
+            policy,
+            decision,
+            &errors,
+            ACTION_FS_READ,
+            None,
+            None,
+            None,
+        );
         Ok((
             DecideResponse {
                 decision,
@@ -3525,7 +3737,7 @@ impl PdpService {
                 errors,
                 taint_version: None,
                 delegation_task_id: None,
-                ro_runtime_cacheable: false,
+                ro_runtime_cacheable,
             },
             audit_ctx,
         ))
@@ -3543,6 +3755,7 @@ impl PdpService {
         allow_message_declass_override: bool,
         admin_quarantined: bool,
         admin_quarantine_reason: Option<&str>,
+        ro_candidate: bool,
     ) -> Result<Option<(DecideResponse, AuditDecisionContext)>, ApiError> {
         let agent_id = key.0.as_str();
         let sec_read = read(&self.security_eval_lock);
@@ -3794,6 +4007,16 @@ impl PdpService {
             deleg_outcome.as_ref(),
             admin_quarantined,
         );
+        let ro_runtime_cacheable = self.ro_runtime_cacheable(
+            ro_candidate,
+            policy,
+            decision,
+            &errors,
+            action,
+            Some(event),
+            envelope,
+            deleg_outcome.as_ref(),
+        );
         drop(sec_read);
 
         Ok(Some((
@@ -3807,10 +4030,58 @@ impl PdpService {
                 errors,
                 taint_version: final_taint_version,
                 delegation_task_id: deleg_outcome.and_then(|o| o.task_id),
-                ro_runtime_cacheable: false,
+                ro_runtime_cacheable,
             },
             audit_ctx,
         )))
+    }
+
+    /// Returns the active read-only runtime cache eligibility settings.
+    pub fn ro_runtime_cache_config(&self) -> &RoRuntimeCacheConfig {
+        &self.ro_runtime
+    }
+
+    /// Final fail-closed gate for [`DecideResponse::ro_runtime_cacheable`]: requires the raw
+    /// request precondition (`ro_candidate`), a clean `Allow` without errors under an unpoisoned
+    /// policy free of temporal leaves touching `fs:read`, no delegation token or delegation
+    /// context, and, when IFC is enabled, a provably label-free target. Must be evaluated while
+    /// the caller still holds the security evaluation lock.
+    #[allow(clippy::too_many_arguments)]
+    fn ro_runtime_cacheable(
+        &self,
+        ro_candidate: bool,
+        policy: &ActivePolicy,
+        decision: DecisionKind,
+        errors: &[String],
+        action: &str,
+        event: Option<&Event>,
+        envelope: Option<&RequestEnvelope>,
+        deleg_outcome: Option<&DelegationEvalOutcome>,
+    ) -> bool {
+        if !ro_candidate
+            || action != ACTION_FS_READ
+            || decision != DecisionKind::Allow
+            || !errors.is_empty()
+            || policy.poisoned.is_some()
+            || policy.ro_runtime_temporal_sensitive
+            || envelope.and_then(|e| e.delegation.as_deref()).is_some()
+        {
+            return false;
+        }
+        if deleg_outcome.is_some_and(|o| {
+            o.delegation_ctx.is_some()
+                || o.task_id.is_some()
+                || !o.task_ids.is_empty()
+                || o.deny_reason.is_some()
+                || !o.in_scope
+        }) {
+            return false;
+        }
+        match (&self.taint, event) {
+            (None, _) => true,
+            (Some(tm), Some(event)) => tm.fs_read_is_label_free(action, event, envelope),
+            (Some(_), None) => false,
+        }
     }
 
     /// Records an outcome without a token-bound identity.
@@ -5533,6 +5804,145 @@ fn map_parse_error(err: DogwoodError) -> ApiError {
     )
 }
 
+/// Fail-closed check whether `lowered` (compiled from `source`) carries any temporal leaf that
+/// may apply to `fs:read` (its rule scope resolves to `fs:read`, including unconstrained and
+/// group scopes) or that observes `fs:read` events in its condition (predicates, aggregates,
+/// or opaque calls). When the compiled set exposes no temporal leaves but the comment- and
+/// string-stripped source still carries temporal keywords, the policy is also treated as
+/// sensitive.
+fn policy_temporal_affects_fs_read(lowered: &LoweredPolicySet, source: &str) -> bool {
+    let mut saw_temporal = false;
+    for field in lowered
+        .temporal_fields()
+        .chain(lowered.nonrelativized_temporal_fields())
+    {
+        saw_temporal = true;
+        if matches!(field.action, dogwood_language::ActionScope::Unconstrained)
+            || field
+                .target_actions
+                .iter()
+                .any(|action| action.id == ACTION_FS_READ)
+        {
+            return true;
+        }
+        let condition = format!("{:?}", field.condition.condition);
+        if condition.contains(&format!("{ACTION_FS_READ:?}")) || condition.contains("Call(") {
+            return true;
+        }
+    }
+    !saw_temporal && source_mentions_temporal_keyword(source)
+}
+
+/// Scans Dogwood `source` outside comments and string literals for temporal keywords.
+fn source_mentions_temporal_keyword(source: &str) -> bool {
+    const KEYWORDS: [&str; 6] = ["temporal", "formerly", "within", "previous", "since", "tp"];
+    let bytes = source.as_bytes();
+    let mut code = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                code.push(' ');
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) {
+                    i += 1;
+                }
+                i += 2;
+                code.push(' ');
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+                code.push(' ');
+            }
+            b => {
+                code.push(if b.is_ascii() { b as char } else { ' ' });
+                i += 1;
+            }
+        }
+    }
+    code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| KEYWORDS.contains(&tok))
+}
+
+/// Extracts a string or entity-id `input.<key>` value from the logged or context bag.
+fn event_input_str_or_entity<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
+    match event
+        .field("input", key)
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            event
+                .request_context_path(&["input".to_string(), key.to_string()])
+                .filter(|v| !v.is_null())
+        }) {
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::Entity { id, .. }) => Some(id.as_str()),
+        _ => None,
+    }
+}
+
+/// Raw-request precondition for `ro_runtime_cacheable`, evaluated before lexical path
+/// canonicalization: `fs:read` with a `read_content`/`enumerate` operation whose every raw
+/// `input.path` occurrence (logged and context) is already canonical, absolute, free of `.`/`..`
+/// segments, and covered by `config`, with no other filesystem path field present.
+fn ro_runtime_request_candidate(
+    config: &RoRuntimeCacheConfig,
+    action: &str,
+    event: &Event,
+) -> bool {
+    if action != ACTION_FS_READ || config.prefixes.is_empty() {
+        return false;
+    }
+    if !matches!(
+        event_input_str_or_entity(event, "operation"),
+        Some("read_content" | "enumerate")
+    ) {
+        return false;
+    }
+    for field in ["dst_path", "target_path", "src_path", "destination"] {
+        if event.field("input", field).is_some_and(|v| !v.is_null())
+            || event
+                .request_context_path(&["input".to_string(), field.to_string()])
+                .is_some_and(|v| !v.is_null())
+        {
+            return false;
+        }
+    }
+    let ctx_key = ["input".to_string(), "path".to_string()];
+    let raw_paths = [
+        event.field("input", "path"),
+        event.request_context_path(&ctx_key),
+    ];
+    let mut seen = false;
+    for raw in raw_paths.into_iter().flatten() {
+        if raw.is_null() {
+            continue;
+        }
+        let Value::String(path) = raw else {
+            return false;
+        };
+        if path.split('/').any(|seg| seg == "..")
+            || normalize_fs_path(path).as_deref() != Some(path.as_str())
+            || !config.covers(path)
+        {
+            return false;
+        }
+        seen = true;
+    }
+    seen
+}
+
 fn max_temporal_window_secs(lowered: &LoweredPolicySet) -> Result<i64, ApiError> {
     lowered
         .nonrelativized_temporal_fields()
@@ -5612,6 +6022,10 @@ fn now_ns() -> i64 {
 fn retention_secs(retention_ns: i64) -> u64 {
     u64::try_from(retention_ns.max(0) / NANOS_PER_SEC).unwrap_or(0)
 }
+
+#[cfg(test)]
+#[path = "ro_runtime_tests.rs"]
+mod ro_runtime_tests;
 
 #[cfg(test)]
 mod tests {

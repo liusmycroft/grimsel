@@ -2324,6 +2324,60 @@ impl TaintManager {
         ))
     }
 
+    /// Returns `true` only when an `fs:read` of `event`'s path is provably label-free: the
+    /// read's IFC delta is empty, no tracked object, path index entry, declassification digest,
+    /// or labeled mount covers the path or `envelope.file_meta`, and no configured static source
+    /// rule matches the request or globs the path. Any parse failure returns `false`.
+    pub(crate) fn fs_read_is_label_free(
+        &self,
+        action: &str,
+        event: &Event,
+        envelope: Option<&RequestEnvelope>,
+    ) -> bool {
+        if action != ACTION_FS_READ || validate_fs_event_paths(action, event, envelope).is_err() {
+            return false;
+        }
+        let Some(path) = input_str(event, "path").and_then(normalize_path) else {
+            return false;
+        };
+        if !self.config.matching_sources(action, event).is_empty() {
+            return false;
+        }
+        for src in &self.config.sources {
+            let Ok(scope) = src.parsed_scope() else {
+                return false;
+            };
+            if (scope.action == ACTION_FS_READ || scope.action == "*")
+                && scope
+                    .selectors
+                    .get("path")
+                    .is_some_and(|pattern| glob_match(pattern, &path))
+            {
+                return false;
+            }
+        }
+        let locked = self.read_locked();
+        let state = &locked.state;
+        let has_entry =
+            |key: &ObjectKey| state.contains_object(key) || state.contains_declassified_hash(key);
+        if envelope
+            .and_then(|e| e.file_meta)
+            .map(ObjectKey::from)
+            .is_some_and(|key| has_entry(&key))
+            || state.contains_path_index(&path)
+            || has_entry(&ObjectKey::Path(path.clone()))
+            || state
+                .core
+                .mount_objects
+                .keys()
+                .any(|prefix| path_under_mount(&path, prefix))
+        {
+            return false;
+        }
+        self.compute_fs_read_delta(state, action, event, envelope)
+            .is_empty()
+    }
+
     /// Read-only pre-check for  read-lock fast path on `/v1/record`: returns `Ok(true)`
     /// when `stage_apply_on_record` would be a zero-mutation no-op.
     pub(crate) fn record_is_noop<T: TaskIdsArg>(

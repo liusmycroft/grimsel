@@ -8,8 +8,9 @@ use std::time::Duration;
 use clap::Parser;
 use dbox_server::{
     AuthConfig, ControlPlaneConfig, DEFAULT_AUDIT_RETENTION_DAYS, DEFAULT_HEARTBEAT_TTL_SECS,
-    DEFAULT_POLICY_HISTORY_LIMIT, DelegationConfig, EgressBudgetConfig, HttpOptions, IfcConfig,
-    PdpConfig, PdpService, RetentionConfig, RuntimeOptions, ScopedToken, SecurityBenchOptions,
+    DEFAULT_MAX_RETAINED_BYTES, DEFAULT_MAX_RETAINED_EVENTS, DEFAULT_POLICY_HISTORY_LIMIT,
+    DelegationConfig, EgressBudgetConfig, HttpOptions, IfcConfig, PdpConfig, PdpService,
+    RetentionConfig, RoRuntimeCacheConfig, RuntimeOptions, ScopedToken, SecurityBenchOptions,
     SecurityConfig, build_router_with_options, parse_ifc_config_toml,
 };
 
@@ -23,6 +24,9 @@ const ENV_CORS_ALLOW_ORIGINS: &str = "DBOX_CORS_ALLOW_ORIGINS";
 const ENV_AUDIT_RETENTION_DAYS: &str = "DBOX_AUDIT_RETENTION_DAYS";
 const ENV_HEARTBEAT_TTL_SECS: &str = "DBOX_HEARTBEAT_TTL_SECS";
 const ENV_POLICY_HISTORY_LIMIT: &str = "DBOX_POLICY_HISTORY_LIMIT";
+const ENV_MAX_RETAINED_EVENTS: &str = "DBOX_MAX_RETAINED_EVENTS";
+const ENV_MAX_RETAINED_BYTES: &str = "DBOX_MAX_RETAINED_BYTES";
+const ENV_RO_RUNTIME_PREFIXES: &str = "DBOX_RO_RUNTIME_PREFIXES";
 const DEFAULT_DELEGATION_KID: &str = "k1";
 
 #[derive(Debug, Parser)]
@@ -51,6 +55,22 @@ struct Cli {
     /// Event retention window in seconds for retrospective policy updates
     #[arg(long, default_value_t = 3600)]
     retention_secs: u64,
+
+    /// Per-group retained event admission limit; new events fail closed when reached (falls back to DBOX_MAX_RETAINED_EVENTS; default 100000)
+    #[arg(long = "max-retained-events")]
+    max_retained_events: Option<usize>,
+
+    /// Per-group retained serialized byte admission limit; new events fail closed when reached (falls back to DBOX_MAX_RETAINED_BYTES; default 67108864)
+    #[arg(long = "max-retained-bytes")]
+    max_retained_bytes: Option<usize>,
+
+    /// Immutable read-only OS runtime path prefix (`/dir/`) or exact file eligible for ro_runtime_cacheable decisions (repeatable; replaces the defaults; falls back to comma-separated DBOX_RO_RUNTIME_PREFIXES)
+    #[arg(long = "ro-runtime-prefix", value_name = "PATH")]
+    ro_runtime_prefixes: Vec<String>,
+
+    /// Never issue ro_runtime_cacheable decisions
+    #[arg(long = "disable-ro-runtime-cache", default_value_t = false)]
+    disable_ro_runtime_cache: bool,
 
     /// Retention window in days for independent decision audit storage (falls back to DBOX_AUDIT_RETENTION_DAYS)
     #[arg(long = "audit-retention-days")]
@@ -199,19 +219,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     http_options.validate()?;
 
-    let retention_ns = retention_secs_to_ns(cli.retention_secs);
+    let retention = resolve_retention_config(
+        cli.retention_secs,
+        cli.max_retained_events,
+        cli.max_retained_bytes,
+        &env_lookup,
+    )?;
+    let ro_runtime = resolve_ro_runtime_config(
+        cli.ro_runtime_prefixes,
+        cli.disable_ro_runtime_cache,
+        &env_lookup,
+    )?;
     let config = PdpConfig {
         db_path: if cli.ephemeral { None } else { Some(cli.db) },
         initial_policy,
         override_policy: cli.override_policy,
-        retention: RetentionConfig {
-            retention_ns,
-            ..RetentionConfig::default()
-        },
+        retention,
         egress_budget,
     };
 
-    let service = Arc::new(PdpService::open_with_control_plane(
+    let service = Arc::new(PdpService::open_with_ro_runtime_cache(
         config,
         RuntimeOptions {
             bench_options,
@@ -219,6 +246,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
         security,
         control_plane,
+        ro_runtime.clone(),
     )?);
     let (_, health) = service.health();
     let has_admin_auth = auth.admin_token.is_some();
@@ -231,8 +259,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     eprintln!(
-        "dbox-server listening on http://{addr} (generation={}, retained_events={}, retention_secs={})",
-        health.generation, health.retained_events, health.retention_secs
+        "dbox-server listening on http://{addr} (generation={}, retained_events={}, retention_secs={}, max_retained_events={}, max_retained_bytes={}, ro_runtime_prefixes={})",
+        health.generation,
+        health.retained_events,
+        health.retention_secs,
+        retention.max_retained_events,
+        retention.max_retained_bytes,
+        ro_runtime.prefixes.join(",")
     );
 
     axum::serve(listener, router)
@@ -497,9 +530,25 @@ fn resolve_positive_usize(
     env_key: &str,
     default: usize,
 ) -> Result<usize, String> {
+    resolve_positive_usize_with(cli_value, flag, env_key, default, &env_lookup)
+}
+
+/// Process-environment lookup used by production flag resolution.
+fn env_lookup(key: &str) -> Result<String, std::env::VarError> {
+    std::env::var(key)
+}
+
+/// Resolves a positive `usize` from the CLI flag, then `env_key` via `lookup`, then `default`.
+fn resolve_positive_usize_with(
+    cli_value: Option<usize>,
+    flag: &str,
+    env_key: &str,
+    default: usize,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<usize, String> {
     let (source, val) = match cli_value {
         Some(v) => (flag, v),
-        None => match std::env::var(env_key) {
+        None => match lookup(env_key) {
             Ok(raw) if raw.trim().is_empty() => return Ok(default),
             Ok(raw) => {
                 let parsed = raw
@@ -518,6 +567,72 @@ fn resolve_positive_usize(
         return Err(format!("{source} must be greater than 0"));
     }
     Ok(val)
+}
+
+/// Builds [`RetentionConfig`] from `--retention-secs` and the per-group admission limits
+/// (`--max-retained-events` / `DBOX_MAX_RETAINED_EVENTS`, `--max-retained-bytes` /
+/// `DBOX_MAX_RETAINED_BYTES`), rejecting zero limits.
+fn resolve_retention_config(
+    retention_secs: u64,
+    max_retained_events: Option<usize>,
+    max_retained_bytes: Option<usize>,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<RetentionConfig, String> {
+    Ok(RetentionConfig {
+        retention_ns: retention_secs_to_ns(retention_secs),
+        max_retained_events: resolve_positive_usize_with(
+            max_retained_events,
+            "--max-retained-events",
+            ENV_MAX_RETAINED_EVENTS,
+            DEFAULT_MAX_RETAINED_EVENTS,
+            lookup,
+        )?,
+        max_retained_bytes: resolve_positive_usize_with(
+            max_retained_bytes,
+            "--max-retained-bytes",
+            ENV_MAX_RETAINED_BYTES,
+            DEFAULT_MAX_RETAINED_BYTES,
+            lookup,
+        )?,
+        ..RetentionConfig::default()
+    })
+}
+
+/// Builds [`RoRuntimeCacheConfig`] from repeatable `--ro-runtime-prefix` values (replacing the
+/// defaults), else comma-separated `DBOX_RO_RUNTIME_PREFIXES`, else the defaults;
+/// `--disable-ro-runtime-cache` yields an empty list. Every prefix is validated.
+fn resolve_ro_runtime_config(
+    cli_prefixes: Vec<String>,
+    disable: bool,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<RoRuntimeCacheConfig, String> {
+    if disable {
+        return Ok(RoRuntimeCacheConfig::disabled());
+    }
+    let (source, prefixes) = if cli_prefixes.is_empty() {
+        match lookup(ENV_RO_RUNTIME_PREFIXES) {
+            Ok(raw) if raw.trim().is_empty() => return Ok(RoRuntimeCacheConfig::default()),
+            Ok(raw) => (
+                ENV_RO_RUNTIME_PREFIXES,
+                raw.split(',')
+                    .map(|p| p.trim().to_string())
+                    .collect::<Vec<_>>(),
+            ),
+            Err(std::env::VarError::NotPresent) => return Ok(RoRuntimeCacheConfig::default()),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(format!(
+                    "invalid {ENV_RO_RUNTIME_PREFIXES}: value is not valid UTF-8"
+                ));
+            }
+        }
+    } else {
+        ("--ro-runtime-prefix", cli_prefixes)
+    };
+    let config = RoRuntimeCacheConfig { prefixes };
+    config
+        .validate()
+        .map_err(|err| format!("{source}: {err}"))?;
+    Ok(config)
 }
 
 fn resolve_cors_origins(cli_values: Vec<String>, env_key: &str) -> Result<Vec<String>, String> {
@@ -1263,5 +1378,169 @@ mod tests {
         );
 
         assert!(parse_bench_ablation(Some("unknown-mode")).is_err());
+    }
+
+    fn fake_env(
+        vars: &'static [(&'static str, &'static str)],
+    ) -> impl Fn(&str) -> Result<String, std::env::VarError> {
+        move |key| {
+            vars.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_string())
+                .ok_or(std::env::VarError::NotPresent)
+        }
+    }
+
+    #[test]
+    fn retention_config_resolves_cli_env_defaults_and_rejects_zero() {
+        let none = fake_env(&[]);
+        let defaults = resolve_retention_config(3600, None, None, &none).expect("defaults");
+        assert_eq!(defaults.max_retained_events, 100_000);
+        assert_eq!(defaults.max_retained_bytes, 64 * 1024 * 1024);
+        assert_eq!(defaults.retention_ns, retention_secs_to_ns(3600));
+        assert_eq!(defaults.prune_batch, RetentionConfig::default().prune_batch);
+
+        let env = fake_env(&[
+            (ENV_MAX_RETAINED_EVENTS, " 250000 "),
+            (ENV_MAX_RETAINED_BYTES, "268435456"),
+        ]);
+        let from_env = resolve_retention_config(120, None, None, &env).expect("env values");
+        assert_eq!(from_env.max_retained_events, 250_000);
+        assert_eq!(from_env.max_retained_bytes, 268_435_456);
+        assert_eq!(from_env.retention_ns, retention_secs_to_ns(120));
+
+        let cli = resolve_retention_config(120, Some(7), Some(4096), &env).expect("cli wins");
+        assert_eq!(cli.max_retained_events, 7);
+        assert_eq!(cli.max_retained_bytes, 4096);
+
+        let blank = fake_env(&[
+            (ENV_MAX_RETAINED_EVENTS, "  "),
+            (ENV_MAX_RETAINED_BYTES, ""),
+        ]);
+        assert_eq!(
+            resolve_retention_config(3600, None, None, &blank).unwrap(),
+            defaults
+        );
+
+        let err = resolve_retention_config(3600, Some(0), None, &none).unwrap_err();
+        assert!(
+            err.contains("--max-retained-events must be greater than 0"),
+            "{err}"
+        );
+        let err = resolve_retention_config(3600, None, Some(0), &none).unwrap_err();
+        assert!(
+            err.contains("--max-retained-bytes must be greater than 0"),
+            "{err}"
+        );
+        let zero_env = fake_env(&[(ENV_MAX_RETAINED_EVENTS, "0")]);
+        let err = resolve_retention_config(3600, None, None, &zero_env).unwrap_err();
+        assert!(
+            err.contains("DBOX_MAX_RETAINED_EVENTS must be greater than 0"),
+            "{err}"
+        );
+        let zero_bytes_env = fake_env(&[(ENV_MAX_RETAINED_BYTES, "0")]);
+        let err = resolve_retention_config(3600, None, None, &zero_bytes_env).unwrap_err();
+        assert!(
+            err.contains("DBOX_MAX_RETAINED_BYTES must be greater than 0"),
+            "{err}"
+        );
+        let bad_env = fake_env(&[(ENV_MAX_RETAINED_BYTES, "64MiB")]);
+        let err = resolve_retention_config(3600, None, None, &bad_env).unwrap_err();
+        assert!(err.contains("is not an integer"), "{err}");
+        let negative_env = fake_env(&[(ENV_MAX_RETAINED_EVENTS, "-1")]);
+        assert!(resolve_retention_config(3600, None, None, &negative_env).is_err());
+    }
+
+    #[test]
+    fn cli_parses_retention_limits_and_ro_runtime_flags() {
+        let default_cli = Cli::try_parse_from(["dbox-server"]).expect("parse default");
+        assert_eq!(default_cli.max_retained_events, None);
+        assert_eq!(default_cli.max_retained_bytes, None);
+        assert!(default_cli.ro_runtime_prefixes.is_empty());
+        assert!(!default_cli.disable_ro_runtime_cache);
+
+        let cli = Cli::try_parse_from([
+            "dbox-server",
+            "--retention-secs",
+            "600",
+            "--max-retained-events",
+            "500000",
+            "--max-retained-bytes",
+            "536870912",
+            "--ro-runtime-prefix",
+            "/usr/lib/",
+            "--ro-runtime-prefix",
+            "/etc/ld.so.cache",
+        ])
+        .expect("parse retention flags");
+        assert_eq!(cli.max_retained_events, Some(500_000));
+        assert_eq!(cli.max_retained_bytes, Some(536_870_912));
+        let none = fake_env(&[]);
+        let retention = resolve_retention_config(
+            cli.retention_secs,
+            cli.max_retained_events,
+            cli.max_retained_bytes,
+            &none,
+        )
+        .expect("resolve parsed flags");
+        assert_eq!(retention.max_retained_events, 500_000);
+        assert_eq!(retention.max_retained_bytes, 536_870_912);
+        assert_eq!(retention.retention_ns, retention_secs_to_ns(600));
+        let ro = resolve_ro_runtime_config(cli.ro_runtime_prefixes, false, &none).unwrap();
+        assert_eq!(ro.prefixes, vec!["/usr/lib/", "/etc/ld.so.cache"]);
+
+        assert!(Cli::try_parse_from(["dbox-server", "--max-retained-events", "-5"]).is_err());
+        assert!(Cli::try_parse_from(["dbox-server", "--max-retained-bytes", "abc"]).is_err());
+        let zero = Cli::try_parse_from(["dbox-server", "--max-retained-events", "0"]).unwrap();
+        assert!(resolve_retention_config(3600, zero.max_retained_events, None, &none).is_err());
+    }
+
+    #[test]
+    fn ro_runtime_config_resolves_cli_env_disable_and_validates() {
+        let none = fake_env(&[]);
+        assert_eq!(
+            resolve_ro_runtime_config(Vec::new(), false, &none).unwrap(),
+            RoRuntimeCacheConfig::default()
+        );
+        assert!(
+            resolve_ro_runtime_config(vec!["/usr/lib/".to_string()], true, &none)
+                .unwrap()
+                .prefixes
+                .is_empty()
+        );
+        let env = fake_env(&[(ENV_RO_RUNTIME_PREFIXES, "/usr/lib/, /opt/py/lib/")]);
+        assert_eq!(
+            resolve_ro_runtime_config(Vec::new(), false, &env)
+                .unwrap()
+                .prefixes,
+            vec!["/usr/lib/", "/opt/py/lib/"]
+        );
+        assert_eq!(
+            resolve_ro_runtime_config(vec!["/lib/".to_string()], false, &env)
+                .unwrap()
+                .prefixes,
+            vec!["/lib/"]
+        );
+        let blank = fake_env(&[(ENV_RO_RUNTIME_PREFIXES, " ")]);
+        assert_eq!(
+            resolve_ro_runtime_config(Vec::new(), false, &blank).unwrap(),
+            RoRuntimeCacheConfig::default()
+        );
+        for bad in [
+            "/",
+            "/etc/",
+            "/workspace/",
+            "/tmp/",
+            "relative/",
+            "/usr/lib/../",
+        ] {
+            let err = resolve_ro_runtime_config(vec![bad.to_string()], false, &none).unwrap_err();
+            assert!(err.starts_with("--ro-runtime-prefix:"), "{err}");
+        }
+        let bad_env = fake_env(&[(ENV_RO_RUNTIME_PREFIXES, "/usr/lib/,/home/")]);
+        let err = resolve_ro_runtime_config(Vec::new(), false, &bad_env).unwrap_err();
+        assert!(err.starts_with("DBOX_RO_RUNTIME_PREFIXES:"), "{err}");
+        let empty_entry = fake_env(&[(ENV_RO_RUNTIME_PREFIXES, "/usr/lib/,,")]);
+        assert!(resolve_ro_runtime_config(Vec::new(), false, &empty_entry).is_err());
     }
 }

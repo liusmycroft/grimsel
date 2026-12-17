@@ -14,16 +14,16 @@ mod taint;
 
 pub use dbox_proto::IfcConfig;
 pub use deleg::DelegationConfig;
-pub use engine::RetentionConfig;
+pub use engine::{DEFAULT_MAX_RETAINED_BYTES, DEFAULT_MAX_RETAINED_EVENTS, RetentionConfig};
 pub use http::{
     AuthConfig, HttpOptions, ScopedToken, build_router, build_router_with_auth,
     build_router_with_options,
 };
 pub use pdp::{
     ControlPlaneConfig, DEFAULT_AUDIT_RETENTION_DAYS, DEFAULT_HEARTBEAT_TTL_SECS,
-    DEFAULT_POLICY_HISTORY_LIMIT, EgressBudgetConfig, ObjectSnapshot, ObligationSnapshot,
-    PdpConfig, PdpError, PdpMetrics, PdpService, RuntimeOptions, SecurityBenchOptions,
-    SecurityConfig, SecuritySnapshot, parse_ifc_config_toml,
+    DEFAULT_POLICY_HISTORY_LIMIT, DEFAULT_RO_RUNTIME_PREFIXES, EgressBudgetConfig, ObjectSnapshot,
+    ObligationSnapshot, PdpConfig, PdpError, PdpMetrics, PdpService, RoRuntimeCacheConfig,
+    RuntimeOptions, SecurityBenchOptions, SecurityConfig, SecuritySnapshot, parse_ifc_config_toml,
 };
 pub use schema::{augmented_action_schema, export_schemas, pinned_event_schema};
 
