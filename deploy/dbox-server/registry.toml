@@ -39,6 +39,11 @@ roles = ["coder"]
 require_delegation = false
 
 [[agents]]
+id = "oh-sb-*"
+roles = ["coder"]
+require_delegation = false
+
+[[agents]]
 id = "paseo-grimsel-*"
 roles = ["coder"]
 require_delegation = false
