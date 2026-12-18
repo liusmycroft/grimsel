@@ -16,6 +16,8 @@ export {
   loadExtensionConfig,
   matchesConversationId,
   parseStoredConfigRaw,
+  parseStoredConfigRawStrict,
+  readExtensionConfig,
   resolveExtensionConfig,
   sanitizeConversationKey,
   saveExtensionConfig,
@@ -31,7 +33,9 @@ export type {
   CanvasExtensionStorage,
   CanvasPageMountContext,
   CanvasStoredConfig,
+  ReadStoredConfigResult,
   ResolvedExtensionConfig,
+  SaveExtensionConfigResult,
 } from './extensionConfig';
 
 const STYLESHEET_ATTR = 'data-grimsel-canvas-css';

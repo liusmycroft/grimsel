@@ -15,7 +15,12 @@ import {
   sanitizeGrimselSegment,
 } from "../shared/identity";
 import type { LaunchStateTracker } from "./launchState";
-import { buildGrimselBoxDir, buildLaunchWrapArgs } from "./launchWrap";
+import {
+  buildGrimselBoxDir,
+  buildLaunchWrapArgs,
+  buildManagedWorkspaceEnv,
+  resolveManagedProjectRoot,
+} from "./launchWrap";
 import { inspectWrapperPath, type WrapperPathCheck } from "./pairing";
 import { redactSecrets, type SecretStore } from "./secretStore";
 import type { SettingsService } from "./settings";
@@ -39,6 +44,8 @@ export interface HooksDependencies {
   tokenStore: TokenStore;
   launchStateTracker?: LaunchStateTracker;
   createClient?: (options: GrimselClientOptions) => GrimselClient;
+  /** Optional home directory override for deterministic project-root mapping in tests. */
+  homeDir?: string;
   logger?: {
     info?: (message: string) => void;
     warn?: (message: string) => void;
@@ -84,7 +91,7 @@ function assertValidLaunchPrereqs(params: {
 
   if (!params.adminToken || params.adminToken.trim().length === 0) {
     throw new Error(
-      "Grimsel fail-closed: admin token is not configured on the Paseo daemon host. Run 'grimsel paseo' to auto-pair or configure it via Grimsel plugin settings / DBOX_ADMIN_TOKEN.",
+      "Grimsel fail-closed: Admin Key is not configured on the Paseo daemon host. Run 'grimsel paseo' to auto-pair or configure it via Grimsel plugin settings / GRIMSEL_ADMIN_KEY.",
     );
   }
 
@@ -271,14 +278,19 @@ export function registerHooks(
           [prereqs.adminToken],
         );
         throw new Error(
-          `Grimsel fail-closed: failed to mint ScopedToken for agent ${request.agentId}: ${safeMsg}`,
+          `Grimsel fail-closed: failed to mint Agent Key for agent ${request.agentId}: ${safeMsg}`,
         );
       }
+
+      const projectRoot = resolveManagedProjectRoot(request.cwd, {
+        homeDir: deps.homeDir,
+      });
+      const workspaceEnv = buildManagedWorkspaceEnv(projectRoot);
 
       const wrap = buildLaunchWrapArgs({
         wrapperPath: prereqs.wrapperPath,
         provider: request.provider,
-        cwd: request.cwd,
+        cwd: projectRoot.hostCwd,
         agentId: request.agentId,
         workspaceId: request.workspaceId,
         kind: "agent",
@@ -287,10 +299,13 @@ export function registerHooks(
       const injectedEnv: Record<string, string> = {
         GRIMSEL_URL: prereqs.boxGrimselUrl,
         GRIMSEL_AGENT_ID: grimselAgentId,
+        GRIMSEL_WORKSPACE_ID: groupId,
         GRIMSEL_GROUP_ID: groupId,
         GRIMSEL_CONVERSATION_ID: conversationId,
+        GRIMSEL_AGENT_KEY: scopedToken,
         GRIMSEL_SCOPED_TOKEN: scopedToken,
         GRIMSEL_BOX_DIR: boxDir,
+        ...workspaceEnv,
       };
       if (
         resolvedConfig.runtimeManifestPath &&
@@ -406,14 +421,19 @@ export function registerHooks(
         [prereqs.adminToken],
       );
       throw new Error(
-        `Grimsel fail-closed: failed to mint ScopedToken for terminal ${terminalKey}: ${safeMsg}`,
+        `Grimsel fail-closed: failed to mint Agent Key for terminal ${terminalKey}: ${safeMsg}`,
       );
     }
+
+    const projectRoot = resolveManagedProjectRoot(request.cwd, {
+      homeDir: deps.homeDir,
+    });
+    const workspaceEnv = buildManagedWorkspaceEnv(projectRoot);
 
     const wrap = buildLaunchWrapArgs({
       wrapperPath: prereqs.wrapperPath,
       provider: "terminal",
-      cwd: request.cwd,
+      cwd: projectRoot.hostCwd,
       agentId: terminalKey,
       workspaceId: request.workspaceId,
       kind: "terminal",
@@ -425,10 +445,13 @@ export function registerHooks(
         ...request.env,
         GRIMSEL_URL: prereqs.boxGrimselUrl,
         GRIMSEL_AGENT_ID: grimselAgentId,
+        GRIMSEL_WORKSPACE_ID: groupId,
         GRIMSEL_GROUP_ID: groupId,
         GRIMSEL_CONVERSATION_ID: conversationId,
+        GRIMSEL_AGENT_KEY: scopedToken,
         GRIMSEL_SCOPED_TOKEN: scopedToken,
         GRIMSEL_BOX_DIR: boxDir,
+        ...workspaceEnv,
         ...(resolvedConfig.runtimeManifestPath && !request.env.GRIMSEL_BOX_RUNTIME_MANIFEST
           ? { GRIMSEL_BOX_RUNTIME_MANIFEST: resolvedConfig.runtimeManifestPath }
           : {}),
@@ -499,14 +522,19 @@ export function registerHooks(
         [prereqs.adminToken],
       );
       throw new Error(
-        `Grimsel fail-closed: failed to mint ScopedToken for command ${commandKey}: ${safeMsg}`,
+        `Grimsel fail-closed: failed to mint Agent Key for command ${commandKey}: ${safeMsg}`,
       );
     }
+
+    const projectRoot = resolveManagedProjectRoot(request.cwd, {
+      homeDir: deps.homeDir,
+    });
+    const workspaceEnv = buildManagedWorkspaceEnv(projectRoot);
 
     const wrap = buildLaunchWrapArgs({
       wrapperPath: prereqs.wrapperPath,
       provider: "command",
-      cwd: request.cwd,
+      cwd: projectRoot.hostCwd,
       agentId: commandKey,
       workspaceId: request.workspaceId,
       kind: "command",
@@ -518,10 +546,13 @@ export function registerHooks(
         ...request.env,
         GRIMSEL_URL: prereqs.boxGrimselUrl,
         GRIMSEL_AGENT_ID: grimselAgentId,
+        GRIMSEL_WORKSPACE_ID: groupId,
         GRIMSEL_GROUP_ID: groupId,
         GRIMSEL_CONVERSATION_ID: conversationId,
+        GRIMSEL_AGENT_KEY: scopedToken,
         GRIMSEL_SCOPED_TOKEN: scopedToken,
         GRIMSEL_BOX_DIR: boxDir,
+        ...workspaceEnv,
         ...(resolvedConfig.runtimeManifestPath && !request.env.GRIMSEL_BOX_RUNTIME_MANIFEST
           ? { GRIMSEL_BOX_RUNTIME_MANIFEST: resolvedConfig.runtimeManifestPath }
           : {}),

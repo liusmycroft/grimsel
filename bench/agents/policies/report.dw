@@ -1,4 +1,4 @@
-// Wave A 多 Agent 任务策略：report_submit（policy_type = budget）。
+// 多 Agent 任务策略：report_submit（policy_type = budget）。
 // 组内共享 60s 滚动窗口 400 字节出口预算（软规则，按 http:request::request 的
 // input.body_bytes 求和；ingest 先观察后裁决，当前请求体计入累计值）。
 // 硬上限由 dbox-server --egress-budget-bytes 400 --egress-budget-window-secs 60

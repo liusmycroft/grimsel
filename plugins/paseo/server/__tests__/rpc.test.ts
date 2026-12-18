@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type DecisionAuditRecord,
   grimselAuditStreamSub,
+  grimselCloseTaskRpc,
   grimselGetAgentOverviewRpc,
   grimselGetConfigStatusRpc,
   grimselGetPoliciesRpc,
@@ -19,6 +20,7 @@ import {
   grimselQueryAuditRpc,
   grimselResetAgentRiskRpc,
   grimselSetAdminTokenRpc,
+  grimselUnquarantineAgentRpc,
 } from "../../shared/contracts";
 import { DEFAULT_GRIMSEL_SETTINGS, type GrimselPluginSettings } from "../../shared/settings";
 import { registerRpcHandlers } from "../rpc";
@@ -239,8 +241,19 @@ describe("registerRpcHandlers", () => {
           JSON.stringify({
             agent_id: "paseo-claude-ag_1",
             quarantined: true,
-            risk: 10,
+            risk: 100,
             reason: "operator action",
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "DELETE" && url.endsWith("/quarantine")) {
+        return new Response(
+          JSON.stringify({
+            agent_id: "paseo-claude-ag_1",
+            quarantined: false,
+            risk: 0,
+            reason: null,
           }),
           { status: 200 },
         );
@@ -249,18 +262,30 @@ describe("registerRpcHandlers", () => {
         return new Response(
           JSON.stringify({
             agent_id: "paseo-claude-ag_1",
-            reset: true,
+            previous_risk: 5,
+            risk: 0,
+            quarantined: true,
           }),
           { status: 200 },
         );
       }
-      if (method === "POST" && url.endsWith("/v1/taint/approval")) {
+      if (method === "POST" && url.endsWith("/v1/task/task-ttl-1/close")) {
+        return new Response(
+          JSON.stringify({
+            task_id: "task-ttl-1",
+            closed: true,
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "POST" && url.endsWith("/v1/approvals")) {
         const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         expect(body.object_id).toBe("obj-1");
         expect(body.content_sha256).toBe("deadbeef");
         expect(body.ttl_secs).toBe(300);
         return new Response(
           JSON.stringify({
+            release_approval: "apr_signed_tok",
             approval_token: "apr_signed_tok",
             nonce: "abc",
             expires_at_ns: 999999,
@@ -384,13 +409,36 @@ describe("registerRpcHandlers", () => {
       { agentId: "paseo-claude-ag_1", reason: "operator action" },
       {},
     );
-    expect(qRes).toMatchObject({ quarantined: true });
+    expect(grimselQuarantineAgentRpc.output.parse(qRes)).toMatchObject({ quarantined: true });
 
     const rRes = await rpcHandlers.get(grimselResetAgentRiskRpc.name)!(
       { agentId: "paseo-claude-ag_1" },
       {},
     );
-    expect(rRes).toMatchObject({ reset: true });
+    expect(grimselResetAgentRiskRpc.output.parse(rRes)).toEqual({
+      agent_id: "paseo-claude-ag_1",
+      previous_risk: 5,
+      risk: 0,
+      quarantined: true,
+    });
+
+    const unqRes = await rpcHandlers.get(grimselUnquarantineAgentRpc.name)!(
+      { agentId: "paseo-claude-ag_1" },
+      {},
+    );
+    expect(grimselUnquarantineAgentRpc.output.parse(unqRes)).toMatchObject({
+      agent_id: "paseo-claude-ag_1",
+      quarantined: false,
+    });
+
+    const closeRes = await rpcHandlers.get(grimselCloseTaskRpc.name)!(
+      { taskId: "task-ttl-1" },
+      {},
+    );
+    expect(grimselCloseTaskRpc.output.parse(closeRes)).toEqual({
+      task_id: "task-ttl-1",
+      closed: true,
+    });
 
     const aRes = await rpcHandlers.get(grimselIssueApprovalRpc.name)!(
       {
@@ -401,7 +449,10 @@ describe("registerRpcHandlers", () => {
       },
       {},
     );
-    expect(aRes).toMatchObject({ approval_token: "apr_signed_tok" });
+    expect(aRes).toMatchObject({
+      release_approval: "apr_signed_tok",
+      approval_token: "apr_signed_tok",
+    });
 
     // 4. Subscription filters by `action` and returns explicit cleanup function aborting upstream SSE
     const subAbort = new AbortController();

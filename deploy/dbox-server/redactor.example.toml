@@ -1,0 +1,101 @@
+# Example configuration for the Grimsel read-only auto-review daemon (dbox-redactor).
+#
+# dbox-redactor consumes the public file completion stream from dbox-server using
+# a scoped Agent Key, inspects read-only file snapshots through linear-time regex
+# rules and optional isolated external scripts, and submits version-bound
+# declassification requests only when every configured filter passes.
+#
+# Containerized (Docker Compose `--profile redactor`) vs Host-local runs:
+# - Docker Compose: mounts a writable volume at `/var/lib/grimsel`, mounts your host
+#   outbox directory read-only at `/mnt/outbox-ro`, and overrides `[server].url` via
+#   `GRIMSEL_SERVER_URL=http://dbox-server:8080`.
+# - Host-local (`grimsel redactor start`): create the config and outbox directories,
+#   copy this template to `~/.grimsel/config/redactor.toml`, and replace `[server]` and
+#   `[watch]` with the host-local stanza below:
+#
+#     mkdir -p ~/.grimsel/config "$HOME/proj/outbox"
+#     cp deploy/dbox-server/redactor.example.toml ~/.grimsel/config/redactor.toml
+#     export GRIMSEL_REDACTOR_KEY=$(grimsel key create --agent-id redactor \
+#       --workspace prod-service --role env-redactor --json | jq -r .key)
+#
+#   Host-local stanza (edit `~/.grimsel/config/redactor.toml`, replacing `<YOUR_HOME>`
+#   with your absolute home directory):
+#
+#     [server]
+#     url = "http://127.0.0.1:8080"
+#     agent_id = "redactor"
+#     workspace = "prod-service"
+#     agent_key_env = "GRIMSEL_REDACTOR_KEY"
+#     cursor_file = "./redactor-cursor.json"
+#     poll_interval_secs = 10
+#     reconnect_backoff_ms = 1000
+#
+#     [watch]
+#     path_mappings = [
+#       { sandbox_prefix = "~/proj/outbox", host_dir = "<YOUR_HOME>/proj/outbox" },
+#     ]
+#     include_globs = ["~/proj/outbox/**"]
+#     exclude_globs = ["~/proj/outbox/**/*.tmp"]
+#     max_file_bytes = 2097152
+#     reject_binary = true
+
+[server]
+url = "http://127.0.0.1:8080"
+agent_id = "redactor"
+workspace = "prod-service"
+# Environment variable containing the scoped Agent Key (never stored in this file).
+agent_key_env = "GRIMSEL_REDACTOR_KEY"
+# Container default; for host-local runs change to a user-writable path such as "./redactor-cursor.json".
+cursor_file = "/var/lib/grimsel/redactor-cursor.json"
+poll_interval_secs = 10
+reconnect_backoff_ms = 1000
+
+[watch]
+# Map sandbox paths reported in completion events to local read-only host mounts.
+# Both absolute prefixes ("/workspace/outbox") and home-folded prefixes ("~/proj/outbox")
+# are supported. Include/exclude globs below cover both Compose and host-local outbox paths;
+# completions whose prefix has no entry in `path_mappings` are ignored without mutating state.
+path_mappings = [
+  { sandbox_prefix = "/workspace/outbox", host_dir = "/mnt/outbox-ro" },
+]
+include_globs = ["/workspace/outbox/**", "~/proj/outbox/**"]
+exclude_globs = ["/workspace/outbox/**/*.tmp", "~/proj/outbox/**/*.tmp"]
+# Must stay <= dbox-node's 4 MiB completion hashing cap (4,194,304 bytes).
+max_file_bytes = 2097152
+reject_binary = true
+
+[review]
+# Confidentiality classes eligible for automatic declassification.
+# Objects carrying any confidentiality class outside this exact set are rejected
+# and routed to manual release approval.
+allowed_conf_classes = ["secret:env"]
+# Fail closed when an object carries integrity defect labels unless explicitly enabled.
+allow_untrusted_integ = false
+
+[filters]
+# Built-in linear-time secret detection presets.
+builtin_presets = ["secrets-default"]
+
+# Custom linear-time regex rules.
+# - mode = "deny": reject when the pattern matches.
+# - mode = "allow": require the pattern to match (all allow rules must match).
+[[filters.regex]]
+id = "deny_internal_token"
+mode = "deny"
+pattern = '(?i)(internal_api_secret|corp_token)\s*[:=]\s*\S+'
+message = "detected internal credential assignment"
+
+# Optional isolated external script filter (uncomment to enable).
+# The daemon clears the child environment before execution, never passes the
+# Agent Key or secret-like variables, pipes snapshot bytes to stdin when
+# pass_stdin = true, enforces timeout_secs and max_output_bytes, and fails closed
+# on any non-zero exit code, timeout, or invalid JSON output.
+#
+# [[filters.script]]
+# id = "custom_dlp_check"
+# command = ["python3", "/etc/grimsel/filters/check_handoff.py"]
+# timeout_secs = 15
+# max_output_bytes = 65536
+# pass_stdin = true
+# json_output = true
+# env_passthrough = []

@@ -16,14 +16,19 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import {
+  grimselCloseTaskRpc,
   grimselGetAgentOverviewRpc,
   grimselQuarantineAgentRpc,
   grimselResetAgentRiskRpc,
+  grimselUnquarantineAgentRpc,
 } from "../shared/contracts";
 import { isManagedGrimselProvider } from "../shared/identity";
 import {
   type ComposerPillOverviewSnapshot,
   type ComposerPillPresentation,
+  getHealthErrorMessage,
+  isHealthStorageError,
+  isHealthUnhealthy,
   resolveComposerPillPresentation,
 } from "../shared/pillState";
 import {
@@ -85,12 +90,22 @@ function GrimselStatusPopover({
       : DEFAULT_DBOX_URL;
   const getAgentOverview = useRpc(grimselGetAgentOverviewRpc);
   const quarantineAgent = useRpc(grimselQuarantineAgentRpc);
+  const unquarantineAgent = useRpc(grimselUnquarantineAgentRpc);
   const resetAgentRisk = useRpc(grimselResetAgentRiskRpc);
+  const closeTask = useRpc(grimselCloseTaskRpc);
 
-  const [confirmMode, setConfirmMode] = useState<null | {
-    action: "quarantine" | "reset";
-    agentId: string;
-  }>(null);
+  const [confirmMode, setConfirmMode] = useState<
+    | null
+    | {
+        action: "quarantine" | "unquarantine" | "reset";
+        agentId: string;
+      }
+    | {
+        action: "close_task";
+        agentId: string;
+        taskId: string;
+      }
+  >(null);
 
   const overviewQuery = useQuery({
     queryKey: grimselQueryKeys.agentOverview(
@@ -133,15 +148,39 @@ function GrimselStatusPopover({
     },
   });
 
+  const unquarantineMutation = useMutation({
+    mutationFn: (grimselAgentId: string) => unquarantineAgent({ agentId: grimselAgentId }),
+    onSuccess: async () => {
+      setConfirmMode(null);
+      await invalidateGrimselQueries();
+      toast.show("已解除该 Agent 的手动隔离", { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(getErrorMessage(err, "解除手动隔离失败"));
+    },
+  });
+
   const resetMutation = useMutation({
     mutationFn: (grimselAgentId: string) => resetAgentRisk({ agentId: grimselAgentId }),
     onSuccess: async () => {
       setConfirmMode(null);
       await invalidateGrimselQueries();
-      toast.show("已解封并重置该 Agent 风险状态", { variant: "success" });
+      toast.show("已重置该 Agent 的委托风险分", { variant: "success" });
     },
     onError: (err) => {
-      toast.error(getErrorMessage(err, "解封操作失败"));
+      toast.error(getErrorMessage(err, "重置委托风险分失败"));
+    },
+  });
+
+  const closeTaskMutation = useMutation({
+    mutationFn: (taskId: string) => closeTask({ taskId }),
+    onSuccess: async (_res, taskId) => {
+      setConfirmMode(null);
+      await invalidateGrimselQueries();
+      toast.show(`已关闭超期任务 ${taskId}`, { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(getErrorMessage(err, "关闭超期任务失败"));
     },
   });
 
@@ -196,8 +235,21 @@ function GrimselStatusPopover({
     }
   };
 
-  const isBusy = quarantineMutation.isPending || resetMutation.isPending;
+  const isBusy =
+    quarantineMutation.isPending ||
+    unquarantineMutation.isPending ||
+    resetMutation.isPending ||
+    closeTaskMutation.isPending;
   const isQuarantined = grimselAgent?.quarantined === true;
+  const hasRestrictionsField = Array.isArray(grimselAgent?.restrictions);
+  const restrictions = grimselAgent?.restrictions ?? [];
+  const hasAdminRestriction = hasRestrictionsField
+    ? restrictions.some((r) => r.source === "admin")
+    : isQuarantined;
+  const taskTtlRestrictions = restrictions.filter((r) => r.source === "task_ttl");
+  const hasDelegationRisk = hasRestrictionsField
+    ? restrictions.some((r) => r.source === "delegation_risk")
+    : (grimselAgent?.risk ?? 0) > 0;
   const protectionState = overview?.protectionState ?? "starting";
   const pad = layout.compact ? 12 : 14;
 
@@ -334,12 +386,26 @@ function GrimselStatusPopover({
           />
         ) : null}
 
-        {health?.storage_error ? (
+        {isHealthStorageError(health) ? (
           <AlertBanner
             theme={theme}
             tone="danger"
-            title="控制面存储异常"
-            message={health.storage_error}
+            title="控制面存储异常 (storage_error)"
+            message={
+              getHealthErrorMessage(health) ??
+              "dbox-server 报告 storage_error，持久化存储不可用。"
+            }
+            icon="AlertTriangle"
+          />
+        ) : health && !health.poisoned && isHealthUnhealthy(health) ? (
+          <AlertBanner
+            theme={theme}
+            tone="danger"
+            title={`控制面状态异常 (${health.status})`}
+            message={
+              getHealthErrorMessage(health) ??
+              `dbox-server 健康状态为 ${health.status}，请立即检查控制面日志。`
+            }
             icon="AlertTriangle"
           />
         ) : null}
@@ -387,6 +453,25 @@ function GrimselStatusPopover({
               label={`Deny ${grimselAgent?.deny_count ?? 0}`}
             />
           </View>
+
+          {restrictions.length > 0 ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+              {restrictions.map((r, idx) => (
+                <StatusBadge
+                  key={`${r.source}-${r.scope ?? idx}`}
+                  theme={theme}
+                  tone={r.source === "admin" ? "danger" : "warning"}
+                  label={
+                    r.source === "admin"
+                      ? "管理员隔离"
+                      : r.source === "task_ttl"
+                        ? `任务超期${r.scope ? `:${r.scope}` : ""}`
+                        : "委托风险"
+                  }
+                />
+              ))}
+            </View>
+          ) : null}
 
           {overview?.protectionReason ? (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.sm }}>
@@ -473,7 +558,9 @@ function GrimselStatusPopover({
             borderColor={
               confirmMode.action === "quarantine"
                 ? theme.colors.statusDanger
-                : theme.colors.statusSuccess
+                : confirmMode.action === "close_task"
+                  ? theme.colors.statusWarning
+                  : theme.colors.statusSuccess
             }
           >
             <Text
@@ -484,8 +571,12 @@ function GrimselStatusPopover({
               }}
             >
               {confirmMode.action === "quarantine"
-                ? `确认立即隔离 ${confirmMode.agentId}？`
-                : `确认解封 ${confirmMode.agentId} 并重置风险分？`}
+                ? `确认手动隔离 ${confirmMode.agentId}？`
+                : confirmMode.action === "unquarantine"
+                  ? `确认解除 ${confirmMode.agentId} 的手动隔离？`
+                  : confirmMode.action === "close_task"
+                    ? `确认关闭超期任务 ${confirmMode.taskId}？`
+                    : `确认重置 ${confirmMode.agentId} 的委托风险分？`}
             </Text>
             <Text
               style={{
@@ -495,7 +586,11 @@ function GrimselStatusPopover({
             >
               {confirmMode.action === "quarantine"
                 ? "隔离后该沙箱 Agent 后续受控工具调用将被 Grimsel 立即拦截。"
-                : "解封后将解除隔离标志并将累计风险分归零。"}
+                : confirmMode.action === "unquarantine"
+                  ? "将调用 DELETE /v1/agent/{id}/quarantine 解除人工隔离（不影响任务超期或委托风险限制）。"
+                  : confirmMode.action === "close_task"
+                    ? `将调用 POST /v1/task/${confirmMode.taskId}/close 关闭该超期任务并释放对应的 task_ttl 限制。`
+                    : "将调用 POST /v1/agent/{id}/risk/reset 归零委托风险分（不会解除手动隔离）。"}
             </Text>
             <View style={{ flexDirection: "row", gap: 8 }}>
               <View style={{ flex: 1 }}>
@@ -503,18 +598,32 @@ function GrimselStatusPopover({
                   theme={theme}
                   compact
                   solid
-                  tone={confirmMode.action === "quarantine" ? "danger" : "success"}
+                  tone={
+                    confirmMode.action === "quarantine"
+                      ? "danger"
+                      : confirmMode.action === "close_task"
+                        ? "warning"
+                        : "success"
+                  }
                   label={
                     isBusy
                       ? "提交中..."
                       : confirmMode.action === "quarantine"
                         ? "确认隔离"
-                        : "确认解封"
+                        : confirmMode.action === "unquarantine"
+                          ? "确认解除手动隔离"
+                          : confirmMode.action === "close_task"
+                            ? "确认关闭任务"
+                            : "确认重置风险分"
                   }
                   disabled={isBusy}
                   onPress={() => {
                     if (confirmMode.action === "quarantine") {
                       quarantineMutation.mutate(confirmMode.agentId);
+                    } else if (confirmMode.action === "unquarantine") {
+                      unquarantineMutation.mutate(confirmMode.agentId);
+                    } else if (confirmMode.action === "close_task") {
+                      closeTaskMutation.mutate(confirmMode.taskId);
                     } else {
                       resetMutation.mutate(confirmMode.agentId);
                     }
@@ -544,18 +653,55 @@ function GrimselStatusPopover({
           />
           <ActionButton
             theme={theme}
-            tone={isQuarantined ? "success" : "danger"}
-            icon={isQuarantined ? "Unlock" : "Lock"}
-            label={isQuarantined ? "一键解封 / 重置风险" : "一键隔离 Agent"}
+            tone={hasAdminRestriction ? "success" : "danger"}
+            icon={hasAdminRestriction ? "Unlock" : "Lock"}
+            label={hasAdminRestriction ? "解除手动隔离" : "一键手动隔离 Agent"}
             disabled={!targetGrimselAgentId || !overview?.reachable || isBusy}
             onPress={() => {
               if (!targetGrimselAgentId) return;
               setConfirmMode({
-                action: isQuarantined ? "reset" : "quarantine",
+                action: hasAdminRestriction ? "unquarantine" : "quarantine",
                 agentId: targetGrimselAgentId,
               });
             }}
           />
+          {hasDelegationRisk ? (
+            <ActionButton
+              theme={theme}
+              tone="warning"
+              icon="RefreshCw"
+              label="重置委托风险分"
+              disabled={!targetGrimselAgentId || !overview?.reachable || isBusy}
+              onPress={() => {
+                if (!targetGrimselAgentId) return;
+                setConfirmMode({
+                  action: "reset",
+                  agentId: targetGrimselAgentId,
+                });
+              }}
+            />
+          ) : null}
+          {taskTtlRestrictions.map((ttl, idx) => {
+            const taskId = ttl.scope?.trim() || "";
+            return (
+              <ActionButton
+                key={`close-task-${taskId || idx}`}
+                theme={theme}
+                tone="warning"
+                icon="Clock"
+                label={taskId ? `关闭超期任务 (${taskId})` : "关闭超期任务"}
+                disabled={!targetGrimselAgentId || !taskId || !overview?.reachable || isBusy}
+                onPress={() => {
+                  if (!targetGrimselAgentId || !taskId) return;
+                  setConfirmMode({
+                    action: "close_task",
+                    agentId: targetGrimselAgentId,
+                    taskId,
+                  });
+                }}
+              />
+            );
+          })}
           <ActionButton
             theme={theme}
             tone="muted"

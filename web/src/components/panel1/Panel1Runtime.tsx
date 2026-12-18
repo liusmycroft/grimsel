@@ -1,12 +1,13 @@
-import { Activity, FileCode2, Server } from 'lucide-react';
+import { Activity, FileCode2, Layers, Server } from 'lucide-react';
 import type { GrimselApiClient } from '../../lib/apiClient';
 import type { GetPoliciesResponse, SourceSpan } from '../../types/api';
 import type { JumpSpanTarget } from '../common/CodeEditor';
+import { AccessGovernanceView } from './AccessGovernanceView';
 import { AgentsView } from './AgentsView';
 import { AuditStreamView } from './AuditStreamView';
 import { PolicyWorkbench, type BoundStaticAnalysis } from './PolicyWorkbench';
 
-export type Panel1Tab = 'agents' | 'policy' | 'audit';
+export type Panel1Tab = 'agents' | 'policy' | 'governance' | 'audit';
 
 export function Panel1Runtime({
   client,
@@ -50,7 +51,8 @@ export function Panel1Runtime({
   const tabs: Array<{ id: Panel1Tab; label: string; icon: typeof Server }> = [
     { id: 'agents', label: '受控 Agent 资产', icon: Server },
     { id: 'policy', label: '策略编排与热下发', icon: FileCode2 },
-    { id: 'audit', label: '风控拦截流与溯源', icon: Activity },
+    { id: 'governance', label: '统一注册表 (Registry)', icon: Layers },
+    { id: 'audit', label: '风控拦截流与审批', icon: Activity },
   ];
 
   return (
@@ -79,7 +81,7 @@ export function Panel1Runtime({
         </nav>
         {hostConversationId && (
           <div className="rounded border border-blue-200 bg-blue-50 px-2.5 py-1 font-mono text-[11px] text-blue-800">
-            OpenHands 会话焦点: {hostConversationId}
+            宿主会话焦点: {hostConversationId}
           </div>
         )}
       </div>
@@ -107,6 +109,10 @@ export function Panel1Runtime({
           onJumpToSpan={onJumpToSpan}
           onOpenPanel2WithDraft={onOpenPanel2WithDraft}
         />
+      )}
+
+      {activeTab === 'governance' && (
+        <AccessGovernanceView client={client} onBundleUpdated={onPolicyUpdated} />
       )}
 
       {activeTab === 'audit' && (

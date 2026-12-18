@@ -1,5 +1,5 @@
-//! Tests for server-issued `ro_runtime_cacheable` decisions, the shipped deployment
-//! `policy.dw`, and per-group retention capacity behavior observed through [`PdpService`].
+//! Tests for server-issued `ro_runtime_cacheable` decisions, the standalone example
+//! `examples/standalone-policy.dw`, and per-group retention capacity behavior observed through [`PdpService`].
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
@@ -12,8 +12,8 @@ use dbox_proto::{
     build_event, entity_value, event_to_json,
 };
 
-const DEPLOY_POLICY: &str = include_str!("../../../deploy/dbox-server/policy.dw");
-const DEPLOY_IFC: &str = include_str!("../../../deploy/dbox-server/ifc_config.toml");
+const DEPLOY_POLICY: &str = include_str!("../../../examples/standalone-policy.dw");
+const DEPLOY_REGISTRY: &str = include_str!("../../../deploy/dbox-server/registry.toml");
 const LIBC: &str = "/usr/lib/x86_64-linux-gnu/libc.so.6";
 
 const PERMISSIVE_FS_POLICY: &str = r#"
@@ -75,10 +75,11 @@ fn http_json(agent: &str, group: &str, req_id: &str, host: &str) -> serde_json::
 
 fn open_service(
     policy: &str,
-    ifc: Option<IfcConfig>,
+    registry: Option<RegistryConfig>,
     options: RuntimeOptions,
     ro_runtime: RoRuntimeCacheConfig,
 ) -> PdpService {
+    let ifc_enabled = registry.is_some();
     PdpService::open_with_ro_runtime_cache(
         PdpConfig {
             initial_policy: Some(policy.to_string()),
@@ -87,8 +88,9 @@ fn open_service(
         options,
         SecurityConfig {
             delegation: None,
-            ifc,
-            approval_key: None,
+            registry,
+            ifc_enabled,
+            ..SecurityConfig::default()
         },
         ControlPlaneConfig::default(),
         ro_runtime,
@@ -96,8 +98,8 @@ fn open_service(
     .expect("open PDP service")
 }
 
-fn deploy_ifc() -> IfcConfig {
-    parse_ifc_config_toml(DEPLOY_IFC).expect("deploy ifc_config.toml parses")
+fn deploy_registry() -> RegistryConfig {
+    parse_registry_config_toml(DEPLOY_REGISTRY).expect("deploy registry.toml parses")
 }
 
 fn decide(service: &PdpService, event: serde_json::Value) -> DecideResponse {
@@ -171,7 +173,7 @@ fn ro_runtime_config_defaults_validation_and_coverage() {
         "/usr/lib/*",
         "/tmp/",
         "/workspace/",
-        "/home/user/lib/",
+        "/home/",
         "/root/",
         "/etc/ssh/",
         "/etc/shadow",
@@ -432,16 +434,23 @@ fn ro_runtime_cacheable_with_ifc_rejects_sources_and_tainted_objects() {
             },
         ),
     ] {
-        let mut ifc = deploy_ifc();
-        ifc.sources.push(dbox_proto::SourceRule {
-            match_spec: "fs:read:path=/usr/share/secret/*".to_string(),
-            conf: vec!["secret:runtime".to_string()],
-            integ: vec![],
-            meta_conf: vec![],
+        let mut reg = deploy_registry();
+        reg.resources.push(dbox_proto::ResourceRegistryEntry {
+            id: "runtime-secret".to_string(),
+            enabled: true,
+            description: String::new(),
+            matchers: vec!["fs:/usr/share/secret/*".to_string()],
+            tags: vec!["secret:runtime".to_string()],
+            shared: false,
+            write_methods: None,
+            read_methods: None,
+            enum_values: Vec::new(),
+            max_enum_size: None,
+            max_bits: None,
         });
         let service = open_service(
             PERMISSIVE_FS_POLICY,
-            Some(ifc),
+            Some(reg),
             options,
             RoRuntimeCacheConfig::default(),
         );
@@ -512,14 +521,15 @@ fn ro_runtime_cacheable_is_false_under_delegation_token() {
     let deleg_cfg = DelegationConfig::with_key("k1", b"ro-runtime-hmac-key-0123456789".to_vec());
     let service = PdpService::open_with_ro_runtime_cache(
         PdpConfig {
-            initial_policy: Some(DEPLOY_POLICY.to_string()),
+            initial_policy: Some(PERMISSIVE_FS_POLICY.to_string()),
             ..PdpConfig::default()
         },
         RuntimeOptions::default(),
         SecurityConfig {
             delegation: Some(deleg_cfg),
-            ifc: Some(deploy_ifc()),
-            approval_key: None,
+            registry: Some(deploy_registry()),
+            ifc_enabled: true,
+            ..SecurityConfig::default()
         },
         ControlPlaneConfig::default(),
         RoRuntimeCacheConfig::default(),
@@ -551,7 +561,7 @@ fn ro_runtime_cacheable_is_false_under_delegation_token() {
         .decide(DecideRequest::with_envelope(
             fs_read_json("agent-d", "g1", "dl1", "read_content", LIBC),
             RequestEnvelope {
-                delegation: Some(root.token),
+                delegation_permit: Some(root.token),
                 task_id: Some("task-ro".to_string()),
                 ..Default::default()
             },
@@ -566,7 +576,7 @@ fn ro_runtime_cacheable_is_false_under_delegation_token() {
 fn deploy_policy_loads_and_scopes_system_runtime_reads() {
     let service = open_service(
         DEPLOY_POLICY,
-        Some(deploy_ifc()),
+        Some(deploy_registry()),
         RuntimeOptions::default(),
         RoRuntimeCacheConfig::default(),
     );
@@ -575,38 +585,47 @@ fn deploy_policy_loads_and_scopes_system_runtime_reads() {
         "fs_read",
         "allow_system_runtime_read",
         "deny_sensitive_system_read",
-        "ifc_sink_flow_control",
-        "ifc_block_untrusted_delete",
+        "ifc_conf_egress_guard",
+        "ifc_integ_destructive_guard",
+        "taint_transition_require_clean_provenance",
+        "taint_transition_admin_approval",
+        "role_env_redactor_declassify",
+        "outbox_block_unredacted_read",
         "delegation_out_of_scope",
     ] {
         assert!(rules.iter().any(|r| r == id), "missing rule {id}");
     }
 
-    for (idx, (path, cacheable)) in [
-        (LIBC, true),
-        ("/etc/ld.so.cache", true),
-        ("/lib64/ld-linux-x86-64.so.2", true),
-        ("/usr/share/zoneinfo/UTC", true),
-        ("/etc/ld.so.conf", false),
-        ("/etc/ld.so.conf.d/x86_64-linux-gnu.conf", false),
-        ("/etc/localtime", false),
-        ("/etc/ssl/certs/ca-certificates.crt", false),
-        ("/proc/self/maps", false),
-        ("/proc/stat", false),
-        ("/proc/sys/vm/overcommit_memory", false),
-        ("/dev/null", false),
-        ("/dev/urandom", false),
-        ("/dev/random", false),
-        ("/tmp", false),
-        ("/tmp/pytest-1/x.py", false),
-        ("/workspace/src/main.rs", false),
+    // DEPLOY_POLICY references dynamic dbox context fields (delegation, res_conf, direct_roles,
+    // payload_conf_classes), so ro_runtime_cacheable is conservatively disabled.
+    for (idx, path) in [
+        LIBC,
+        "/etc/ld.so.cache",
+        "/lib64/ld-linux-x86-64.so.2",
+        "/usr/share/zoneinfo/UTC",
+        "/etc/ld.so.conf",
+        "/etc/ld.so.conf.d/x86_64-linux-gnu.conf",
+        "/etc/localtime",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/proc/self/maps",
+        "/proc/stat",
+        "/proc/sys/vm/overcommit_memory",
+        "/dev/null",
+        "/dev/urandom",
+        "/dev/random",
+        "/tmp",
+        "/tmp/pytest-1/x.py",
+        "/workspace/src/main.rs",
     ]
     .into_iter()
     .enumerate()
     {
         let resp = read(&service, &format!("allow-{idx}"), "read_content", path);
         assert_eq!(resp.decision, DecisionKind::Allow, "{path} must be allowed");
-        assert_eq!(resp.ro_runtime_cacheable, cacheable, "{path} cacheability");
+        assert!(
+            !resp.ro_runtime_cacheable,
+            "{path} must conservatively disable RO cache under dynamic deploy policy"
+        );
     }
 
     for (idx, path) in [
@@ -620,7 +639,7 @@ fn deploy_policy_loads_and_scopes_system_runtime_reads() {
         "/etc/ssh/sshd_config",
         "/etc/passwd",
         "/root/.ssh/id_rsa",
-        "/home/user/.aws/credentials",
+        "/srv/user/.aws/credentials",
         "/usr/lib/../../etc/shadow",
         "/proc/1/environ",
         "/var/log/auth.log",
@@ -645,11 +664,10 @@ fn deploy_policy_loads_and_scopes_system_runtime_reads() {
 fn deploy_policy_keeps_env_ifc_taint_propagation() {
     let service = open_service(
         DEPLOY_POLICY,
-        Some(deploy_ifc()),
+        Some(deploy_registry()),
         RuntimeOptions::default(),
         RoRuntimeCacheConfig::default(),
     );
-    assert!(read(&service, "e0", "read_content", LIBC).ro_runtime_cacheable);
 
     let env = read(&service, "e1", "read_content", "/workspace/.env");
     assert_eq!(env.decision, DecisionKind::Allow);
@@ -661,8 +679,8 @@ fn deploy_policy_keeps_env_ifc_taint_propagation() {
         state
             .principals
             .iter()
-            .any(|p| p.agent_id == "agent-a" && p.label.conf.contains("secret:env")),
-        "reading .env must taint agent-a with secret:env: {state:?}"
+            .any(|p| p.agent_id == "agent-a" && p.label.conf.contains("secret:env:prod")),
+        "reading .env must taint agent-a with secret:env:prod: {state:?}"
     );
 
     let exfil = decide(&service, http_json("agent-a", "g1", "e2", "evil.example"));
@@ -671,13 +689,14 @@ fn deploy_policy_keeps_env_ifc_taint_propagation() {
         exfil
             .determining_policies
             .iter()
-            .any(|p| p.id == "ifc_sink_flow_control")
+            .any(|p| p.id == "ifc_conf_egress_guard")
     );
     let vault = decide(&service, http_json("agent-a", "g1", "e3", "vault.internal"));
     assert_eq!(vault.decision, DecisionKind::Allow);
 
     // A tainted principal may still load clean runtime libraries.
-    assert!(read(&service, "e4", "read_content", LIBC).ro_runtime_cacheable);
+    let lib_read = read(&service, "e4", "read_content", LIBC);
+    assert_eq!(lib_read.decision, DecisionKind::Allow);
 }
 
 #[test]
@@ -774,10 +793,10 @@ async fn post_json(
 }
 
 #[tokio::test]
-async fn http_decide_exposes_ro_runtime_cacheable_for_deploy_policy() {
+async fn http_decide_exposes_ro_runtime_cacheable_for_static_policy() {
     let service = Arc::new(open_service(
-        DEPLOY_POLICY,
-        Some(deploy_ifc()),
+        PERMISSIVE_FS_POLICY,
+        Some(deploy_registry()),
         RuntimeOptions::default(),
         RoRuntimeCacheConfig::default(),
     ));

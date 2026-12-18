@@ -47,7 +47,7 @@ npm run build
 
 - 当 OpenHands 与 Grimsel 共用统一网关代理时，可将 `grimselUrl` 设为 `"/"`（或设置 `"dboxBaseUrl": "/api/dbox"`）。
 - 本机或独立配对部署时，可将 `grimselUrl` 设为 `"http://127.0.0.1:8000"` 或对应的 Grimsel 网关地址。
-- 扩展不接受通过 URL 查询参数传递管理员令牌，也不将敏感凭证写入 `config.json`。
+- 扩展不接受通过 URL 查询参数传递 Admin Key，也不将敏感凭证写入 `config.json`。
 
 ## 本地开发与测试
 

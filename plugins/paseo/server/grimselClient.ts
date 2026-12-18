@@ -1,10 +1,14 @@
 import {
   type AgentAsset,
+  type AgentRestriction,
+  type AgentRestrictionSource,
   type AuditLaggedPayload,
+  type CloseTaskResponse,
   type DboxHealth,
   type DecisionAuditRecord,
   type GetPoliciesResponse,
   type GroupSummary,
+  type ResetRiskResponse,
   type TaintLabel,
   type TaintStateResponse,
 } from "../shared/contracts";
@@ -66,11 +70,82 @@ export interface ListGroupsResponse {
   groups: GroupSummary[];
 }
 
+export interface GrimselKeyInfo {
+  key_id: string;
+  agent_id: string;
+  workspace_id: string;
+  group_id: string;
+  roles: string[];
+  require_delegation: boolean;
+  created_at_ns: number;
+  expires_at_ns?: number | null;
+  revoked: boolean;
+  status: string;
+  note?: string | null;
+}
+
+export interface ListKeysResponse {
+  keys: GrimselKeyInfo[];
+}
+
+export interface CreateGrimselKeyRequest {
+  agent_id: string;
+  workspace_id: string;
+  require_delegation?: boolean;
+  roles?: string[];
+  ttl_secs?: number;
+  note?: string;
+}
+
+export interface CreateGrimselKeyResponse {
+  key_id: string;
+  key: string;
+  agent_id: string;
+  workspace_id: string;
+  group_id: string;
+  roles: string[];
+  require_delegation: boolean;
+  created_at_ns: number;
+  expires_at_ns?: number | null;
+  note?: string | null;
+}
+
+export interface RevokeKeyResponse {
+  key_id: string;
+  revoked: boolean;
+}
+
+export interface RegistryAgentEntry {
+  id: string;
+  roles?: string[];
+  workspace?: string | null;
+  workspaces?: Record<string, string[]>;
+  description?: string | null;
+  endpoint?: string | null;
+  require_delegation?: boolean | null;
+}
+
+export interface RegistrySnapshot {
+  generation?: number;
+  agents: RegistryAgentEntry[];
+}
+
+export interface UpsertRegistryAgentOptions {
+  expectedGeneration?: number;
+  author?: string;
+  comment?: string;
+  signal?: AbortSignal;
+}
+
 export interface GrimselTokenInfo {
   token_id: string;
+  key_id?: string;
   agent_id: string;
   group_id: string;
+  workspace_id?: string;
+  roles?: string[];
   ambient: boolean;
+  require_delegation?: boolean;
   created_at_ns: number;
   expires_at_ns?: number | null;
   revoked: boolean;
@@ -85,17 +160,25 @@ export interface ListTokensResponse {
 export interface CreateGrimselTokenRequest {
   agent_id: string;
   group_id: string;
+  workspace_id?: string;
   ambient: boolean;
+  require_delegation?: boolean;
+  roles?: string[];
   ttl_secs?: number;
   note?: string;
 }
 
 export interface CreateGrimselTokenResponse {
   token_id: string;
+  key_id?: string;
   token: string;
+  key?: string;
   agent_id: string;
   group_id: string;
+  workspace_id?: string;
+  roles?: string[];
   ambient: boolean;
+  require_delegation?: boolean;
   created_at_ns: number;
   expires_at_ns?: number | null;
   note?: string | null;
@@ -103,6 +186,7 @@ export interface CreateGrimselTokenResponse {
 
 export interface RevokeTokenResponse {
   token_id: string;
+  key_id?: string;
   revoked: boolean;
 }
 
@@ -134,12 +218,7 @@ export interface QuarantineResponse {
   reason?: string | null;
 }
 
-export interface ResetRiskResponse {
-  agent_id: string;
-  reset: boolean;
-  quarantined?: boolean;
-  risk?: number;
-}
+export type { CloseTaskResponse, ResetRiskResponse };
 
 export interface IssueApprovalParams {
   objectId: string;
@@ -147,12 +226,19 @@ export interface IssueApprovalParams {
   toLabel: TaintLabel;
   ttlSecs: number;
   requester?: string;
+  action?: string;
+  workspaceId?: string;
+  objectVersion?: number;
 }
 
 export interface IssueApprovalResponse {
-  approval_token: string;
+  release_approval: string;
+  approval_token?: string;
   nonce: string;
   expires_at_ns: number;
+  action?: string | null;
+  workspace_id?: string | null;
+  object_version?: number | null;
 }
 
 export interface AuditStreamParams {
@@ -175,6 +261,17 @@ export interface GrimselClient {
   getPolicies(signal?: AbortSignal): Promise<GetPoliciesResponse>;
   listAgents(params?: ListAgentsParams, signal?: AbortSignal): Promise<ListAgentsResponse>;
   listGroups(signal?: AbortSignal): Promise<ListGroupsResponse>;
+  listKeys(signal?: AbortSignal): Promise<ListKeysResponse>;
+  createKey(req: CreateGrimselKeyRequest, signal?: AbortSignal): Promise<CreateGrimselKeyResponse>;
+  revokeKey(keyId: string, signal?: AbortSignal): Promise<RevokeKeyResponse>;
+  listRegistryAgents?(signal?: AbortSignal): Promise<RegistryAgentEntry[] | null>;
+  getRegistry?(signal?: AbortSignal): Promise<RegistrySnapshot | null>;
+  upsertRegistryAgent(
+    agentId: string,
+    workspaceId: string,
+    roles: string[],
+    optionsOrSignal?: AbortSignal | UpsertRegistryAgentOptions,
+  ): Promise<boolean>;
   listTokens(signal?: AbortSignal): Promise<ListTokensResponse>;
   createToken(req: CreateGrimselTokenRequest, signal?: AbortSignal): Promise<CreateGrimselTokenResponse>;
   revokeToken(tokenId: string, signal?: AbortSignal): Promise<RevokeTokenResponse>;
@@ -185,7 +282,9 @@ export interface GrimselClient {
     reason?: string,
     signal?: AbortSignal,
   ): Promise<QuarantineResponse>;
+  unquarantineAgent(agentId: string, signal?: AbortSignal): Promise<QuarantineResponse>;
   resetAgentRisk(agentId: string, signal?: AbortSignal): Promise<ResetRiskResponse>;
+  closeTask(taskId: string, signal?: AbortSignal): Promise<CloseTaskResponse>;
   issueApproval(req: IssueApprovalParams, signal?: AbortSignal): Promise<IssueApprovalResponse>;
   openAuditStream(
     params: AuditStreamParams,
@@ -201,6 +300,48 @@ const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Decodes both v1 bare JSON arrays (`T[]`) and `{ items: T[] }` envelopes.
+ */
+export function decodeRegistryListEnvelope<T>(raw: unknown): T[] {
+  if (Array.isArray(raw)) {
+    return raw as T[];
+  }
+  if (isPlainObject(raw) && Array.isArray(raw.items)) {
+    return raw.items as T[];
+  }
+  return [];
+}
+
+function normalizeRegistryAgentEntry(raw: unknown): RegistryAgentEntry | null {
+  if (!isPlainObject(raw) || typeof raw.id !== "string" || raw.id.trim().length === 0) {
+    return null;
+  }
+  const workspaces: Record<string, string[]> = {};
+  if (isPlainObject(raw.workspaces)) {
+    for (const [ws, roles] of Object.entries(raw.workspaces)) {
+      workspaces[ws] = asStringArray(roles);
+    }
+  }
+  return {
+    id: raw.id.trim(),
+    ...(Array.isArray(raw.roles) ? { roles: asStringArray(raw.roles) } : {}),
+    ...(typeof raw.workspace === "string" || raw.workspace === null
+      ? { workspace: raw.workspace }
+      : {}),
+    ...(Object.keys(workspaces).length > 0 ? { workspaces } : {}),
+    ...(typeof raw.description === "string" || raw.description === null
+      ? { description: raw.description }
+      : {}),
+    ...(typeof raw.endpoint === "string" || raw.endpoint === null
+      ? { endpoint: raw.endpoint }
+      : {}),
+    ...(typeof raw.require_delegation === "boolean" || raw.require_delegation === null
+      ? { require_delegation: raw.require_delegation }
+      : {}),
+  };
 }
 
 function asStringArray(value: unknown): string[] {
@@ -288,6 +429,34 @@ export function resolveBoxGrimselBaseUrl(rawDboxUrl: string): string {
   return parsed.toString().replace(/\/+$/, "");
 }
 
+function isRestrictionSource(val: unknown): val is AgentRestrictionSource {
+  return val === "admin" || val === "task_ttl" || val === "delegation_risk";
+}
+
+function normalizeRestrictions(raw: unknown): AgentRestriction[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const result: AgentRestriction[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item) || !isRestrictionSource(item.source)) {
+      continue;
+    }
+    const entry: AgentRestriction = {
+      source: item.source,
+      reason: typeof item.reason === "string" ? item.reason : "",
+    };
+    if (typeof item.scope === "string" && item.scope.length > 0) {
+      entry.scope = item.scope;
+    }
+    if (typeof item.expires_at_ns === "number") {
+      entry.expires_at_ns = item.expires_at_ns;
+    }
+    result.push(entry);
+  }
+  return result;
+}
+
 function normalizeAgentAsset(raw: unknown): AgentAsset {
   const obj = isPlainObject(raw) ? raw : {};
   const rawTaints = isPlainObject(obj.taints) ? obj.taints : null;
@@ -302,9 +471,17 @@ function normalizeAgentAsset(raw: unknown): AgentAsset {
       )
     : undefined;
 
+  const roles = asStringArray(obj.roles);
+  const workspaceId = typeof obj.workspace_id === "string" ? obj.workspace_id : undefined;
+  const instanceId = typeof obj.instance_id === "string" ? obj.instance_id : null;
+  const restrictions = normalizeRestrictions(obj.restrictions);
+
   return {
     agent_id: typeof obj.agent_id === "string" ? obj.agent_id : "",
-    group_id: typeof obj.group_id === "string" ? obj.group_id : "default",
+    group_id: typeof obj.group_id === "string" ? obj.group_id : (workspaceId ?? "default"),
+    ...(workspaceId ? { workspace_id: workspaceId } : {}),
+    ...(instanceId !== null ? { instance_id: instanceId } : {}),
+    ...(roles.length > 0 ? { roles } : {}),
     mode: typeof obj.mode === "string" ? obj.mode : "unknown",
     host: typeof obj.host === "string" ? obj.host : null,
     pid: typeof obj.pid === "number" ? obj.pid : null,
@@ -317,8 +494,104 @@ function normalizeAgentAsset(raw: unknown): AgentAsset {
     taints: { conf, integ },
     risk: typeof obj.risk === "number" ? obj.risk : 0,
     quarantined: Boolean(obj.quarantined),
+    ...(restrictions !== undefined ? { restrictions } : {}),
     deny_count: typeof obj.deny_count === "number" ? obj.deny_count : 0,
     ...(labels ? { labels } : {}),
+  };
+}
+
+function normalizeKeyInfo(raw: unknown): GrimselKeyInfo {
+  const obj = isPlainObject(raw) ? raw : {};
+  const keyId =
+    typeof obj.key_id === "string"
+      ? obj.key_id
+      : typeof obj.token_id === "string"
+        ? obj.token_id
+        : "";
+  const workspaceId =
+    typeof obj.workspace_id === "string"
+      ? obj.workspace_id
+      : typeof obj.group_id === "string"
+        ? obj.group_id
+        : "default";
+  const groupId = typeof obj.group_id === "string" ? obj.group_id : workspaceId;
+  const requireDelegation =
+    typeof obj.require_delegation === "boolean"
+      ? obj.require_delegation
+      : typeof obj.ambient === "boolean"
+        ? !obj.ambient
+        : false;
+  return {
+    key_id: keyId,
+    agent_id: typeof obj.agent_id === "string" ? obj.agent_id : "",
+    workspace_id: workspaceId,
+    group_id: groupId,
+    roles: asStringArray(obj.roles),
+    require_delegation: requireDelegation,
+    created_at_ns: typeof obj.created_at_ns === "number" ? obj.created_at_ns : 0,
+    expires_at_ns: typeof obj.expires_at_ns === "number" ? obj.expires_at_ns : null,
+    revoked: Boolean(obj.revoked),
+    status: typeof obj.status === "string" ? obj.status : "active",
+    note: typeof obj.note === "string" ? obj.note : null,
+  };
+}
+
+function keyInfoToTokenInfo(info: GrimselKeyInfo): GrimselTokenInfo {
+  return {
+    token_id: info.key_id,
+    key_id: info.key_id,
+    agent_id: info.agent_id,
+    group_id: info.group_id,
+    workspace_id: info.workspace_id,
+    roles: info.roles,
+    ambient: !info.require_delegation,
+    require_delegation: info.require_delegation,
+    created_at_ns: info.created_at_ns,
+    expires_at_ns: info.expires_at_ns ?? null,
+    revoked: info.revoked,
+    status: info.status,
+    note: info.note ?? null,
+  };
+}
+
+function normalizeCreateKeyResponse(raw: unknown): CreateGrimselKeyResponse {
+  const obj = isPlainObject(raw) ? raw : {};
+  const keyId =
+    typeof obj.key_id === "string"
+      ? obj.key_id
+      : typeof obj.token_id === "string"
+        ? obj.token_id
+        : "";
+  const secret =
+    typeof obj.key === "string"
+      ? obj.key
+      : typeof obj.token === "string"
+        ? obj.token
+        : "";
+  const workspaceId =
+    typeof obj.workspace_id === "string"
+      ? obj.workspace_id
+      : typeof obj.group_id === "string"
+        ? obj.group_id
+        : "default";
+  const groupId = typeof obj.group_id === "string" ? obj.group_id : workspaceId;
+  const requireDelegation =
+    typeof obj.require_delegation === "boolean"
+      ? obj.require_delegation
+      : typeof obj.ambient === "boolean"
+        ? !obj.ambient
+        : false;
+  return {
+    key_id: keyId,
+    key: secret,
+    agent_id: typeof obj.agent_id === "string" ? obj.agent_id : "",
+    workspace_id: workspaceId,
+    group_id: groupId,
+    roles: asStringArray(obj.roles),
+    require_delegation: requireDelegation,
+    created_at_ns: typeof obj.created_at_ns === "number" ? obj.created_at_ns : 0,
+    expires_at_ns: typeof obj.expires_at_ns === "number" ? obj.expires_at_ns : null,
+    note: typeof obj.note === "string" ? obj.note : null,
   };
 }
 
@@ -326,6 +599,35 @@ function normalizeDecisionRecord(raw: unknown): DecisionAuditRecord {
   const obj = isPlainObject(raw) ? raw : {};
   const rawDeleg = isPlainObject(obj.delegation) ? obj.delegation : null;
   const rawTaints = isPlainObject(obj.taints) ? obj.taints : null;
+  const modelHash = typeof obj.model_hash === "string" && obj.model_hash.length > 0 ? obj.model_hash : undefined;
+  const roles = asStringArray(obj.roles);
+  const resourceTags = asStringArray(obj.resource_tags);
+
+  const normalizedTaints = rawTaints
+    ? {
+        conf: asStringArray(rawTaints.conf),
+        integ: asStringArray(rawTaints.integ),
+        ...(asStringArray(rawTaints.conf_classes).length > 0
+          ? { conf_classes: asStringArray(rawTaints.conf_classes) }
+          : {}),
+        ...(asStringArray(rawTaints.integ_classes).length > 0
+          ? { integ_classes: asStringArray(rawTaints.integ_classes) }
+          : {}),
+        ...(asStringArray(rawTaints.payload_conf).length > 0
+          ? { payload_conf: asStringArray(rawTaints.payload_conf) }
+          : {}),
+        ...(asStringArray(rawTaints.payload_integ).length > 0
+          ? { payload_integ: asStringArray(rawTaints.payload_integ) }
+          : {}),
+        ...(asStringArray(rawTaints.payload_conf_classes).length > 0
+          ? { payload_conf_classes: asStringArray(rawTaints.payload_conf_classes) }
+          : {}),
+        ...(asStringArray(rawTaints.payload_integ_classes).length > 0
+          ? { payload_integ_classes: asStringArray(rawTaints.payload_integ_classes) }
+          : {}),
+        risk: typeof rawTaints.risk === "number" ? rawTaints.risk : 0,
+      }
+    : null;
 
   return {
     audit_id: typeof obj.audit_id === "number" ? obj.audit_id : 0,
@@ -340,6 +642,7 @@ function normalizeDecisionRecord(raw: unknown): DecisionAuditRecord {
     errors: asStringArray(obj.errors),
     generation: typeof obj.generation === "number" ? obj.generation : 0,
     policy_hash: typeof obj.policy_hash === "string" ? obj.policy_hash : "",
+    ...(modelHash ? { model_hash: modelHash } : {}),
     delegation: rawDeleg
       ? {
           origin: typeof rawDeleg.origin === "string" ? rawDeleg.origin : "",
@@ -349,14 +652,9 @@ function normalizeDecisionRecord(raw: unknown): DecisionAuditRecord {
           in_scope: Boolean(rawDeleg.in_scope),
         }
       : null,
-    taints: rawTaints
-      ? {
-          conf: asStringArray(rawTaints.conf),
-          integ: asStringArray(rawTaints.integ),
-          flow_ok: Boolean(rawTaints.flow_ok),
-          risk: typeof rawTaints.risk === "number" ? rawTaints.risk : 0,
-        }
-      : null,
+    taints: normalizedTaints,
+    ...(roles.length > 0 ? { roles } : {}),
+    ...(resourceTags.length > 0 ? { resource_tags: resourceTags } : {}),
   };
 }
 
@@ -373,14 +671,32 @@ function isHealthResponseShape(raw: unknown): raw is DboxHealth {
 }
 
 function normalizeHealthResponse(raw: DboxHealth): DboxHealth {
+  const rec = raw as unknown as Record<string, unknown>;
+  const registryHash =
+    typeof rec.registry_hash === "string" && rec.registry_hash.length > 0
+      ? rec.registry_hash
+      : undefined;
+  const modelHash =
+    typeof rec.model_hash === "string" && rec.model_hash.length > 0 ? rec.model_hash : undefined;
+  const rawStorageError =
+    typeof raw.storage_error === "string" && raw.storage_error.trim().length > 0
+      ? raw.storage_error.trim()
+      : null;
+  const derivedStorageError =
+    rawStorageError ??
+    (raw.status === "storage_error"
+      ? "dbox-server reported storage_error (durable storage failure)"
+      : null);
   return {
     status: raw.status,
     generation: raw.generation,
     policy_hash: raw.policy_hash,
+    ...(registryHash ? { registry_hash: registryHash } : {}),
+    ...(modelHash ? { model_hash: modelHash } : {}),
     retained_events: typeof raw.retained_events === "number" ? raw.retained_events : 0,
     retention_secs: typeof raw.retention_secs === "number" ? raw.retention_secs : 0,
     poisoned: Boolean(raw.poisoned),
-    storage_error: typeof raw.storage_error === "string" ? raw.storage_error : null,
+    storage_error: derivedStorageError,
   };
 }
 
@@ -607,7 +923,7 @@ export function createGrimselClient(options: GrimselClientOptions): GrimselClien
   };
 
   async function requestJson<T>(config: {
-    method: "GET" | "POST" | "DELETE";
+    method: "GET" | "POST" | "PUT" | "DELETE";
     apiPath: string;
     query?: Record<string, string | number | undefined>;
     body?: unknown;
@@ -760,15 +1076,215 @@ export function createGrimselClient(options: GrimselClientOptions): GrimselClien
       };
     },
 
+    async listKeys(signal?: AbortSignal): Promise<ListKeysResponse> {
+      try {
+        const raw = await requestJson<{ keys?: unknown[]; tokens?: unknown[] }>({
+          method: "GET",
+          apiPath: "keys",
+          auth: true,
+          signal,
+        });
+        const items = Array.isArray(raw.keys)
+          ? raw.keys
+          : Array.isArray(raw.tokens)
+            ? raw.tokens
+            : [];
+        return { keys: items.map(normalizeKeyInfo) };
+      } catch (err) {
+        if (err instanceof GrimselApiError && err.status === 404) {
+          const legacy = await requestJson<{ tokens?: unknown[] }>({
+            method: "GET",
+            apiPath: "tokens",
+            auth: true,
+            signal,
+          });
+          const items = Array.isArray(legacy.tokens) ? legacy.tokens : [];
+          return { keys: items.map(normalizeKeyInfo) };
+        }
+        throw err;
+      }
+    },
+
+    async createKey(
+      req: CreateGrimselKeyRequest,
+      signal?: AbortSignal,
+    ): Promise<CreateGrimselKeyResponse> {
+      const requireDelegation = Boolean(req.require_delegation);
+      const payload: Record<string, unknown> = {
+        agent_id: req.agent_id,
+        workspace_id: req.workspace_id,
+        require_delegation: requireDelegation,
+      };
+      if (req.roles && req.roles.length > 0) {
+        payload.roles = req.roles;
+      }
+      if (req.ttl_secs !== undefined) {
+        payload.ttl_secs = req.ttl_secs;
+      }
+      if (req.note !== undefined) {
+        payload.note = req.note;
+      }
+      try {
+        const raw = await requestJson<unknown>({
+          method: "POST",
+          apiPath: "keys",
+          body: payload,
+          auth: true,
+          signal,
+        });
+        return normalizeCreateKeyResponse(raw);
+      } catch (err) {
+        if (err instanceof GrimselApiError && err.status === 404) {
+          const legacyPayload: Record<string, unknown> = {
+            agent_id: req.agent_id,
+            group_id: req.workspace_id,
+            ambient: !requireDelegation,
+          };
+          if (req.ttl_secs !== undefined) {
+            legacyPayload.ttl_secs = req.ttl_secs;
+          }
+          if (req.note !== undefined) {
+            legacyPayload.note = req.note;
+          }
+          const raw = await requestJson<unknown>({
+            method: "POST",
+            apiPath: "tokens",
+            body: legacyPayload,
+            auth: true,
+            signal,
+          });
+          return normalizeCreateKeyResponse(raw);
+        }
+        throw err;
+      }
+    },
+
+    async revokeKey(keyId: string, signal?: AbortSignal): Promise<RevokeKeyResponse> {
+      try {
+        const raw = await requestJson<{ key_id?: string; token_id?: string; revoked?: boolean }>({
+          method: "DELETE",
+          apiPath: `keys/${encodeURIComponent(keyId)}`,
+          auth: true,
+          signal,
+        });
+        return {
+          key_id: raw.key_id ?? raw.token_id ?? keyId,
+          revoked: Boolean(raw.revoked ?? true),
+        };
+      } catch (err) {
+        if (err instanceof GrimselApiError && err.status === 404) {
+          const raw = await requestJson<{ token_id?: string; key_id?: string; revoked?: boolean }>({
+            method: "DELETE",
+            apiPath: `tokens/${encodeURIComponent(keyId)}`,
+            auth: true,
+            signal,
+          });
+          return {
+            key_id: raw.key_id ?? raw.token_id ?? keyId,
+            revoked: Boolean(raw.revoked ?? true),
+          };
+        }
+        throw err;
+      }
+    },
+
+    async listRegistryAgents(signal?: AbortSignal): Promise<RegistryAgentEntry[] | null> {
+      try {
+        const raw = await requestJson<unknown>({
+          method: "GET",
+          apiPath: "registry/agents",
+          auth: true,
+          signal,
+        });
+        return decodeRegistryListEnvelope<unknown>(raw)
+          .map(normalizeRegistryAgentEntry)
+          .filter((entry): entry is RegistryAgentEntry => entry !== null);
+      } catch (err) {
+        if (err instanceof GrimselApiError && err.status === 404) {
+          return null;
+        }
+        throw err;
+      }
+    },
+
+    async getRegistry(signal?: AbortSignal): Promise<RegistrySnapshot | null> {
+      try {
+        const raw = await requestJson<unknown>({
+          method: "GET",
+          apiPath: "registry",
+          auth: true,
+          signal,
+        });
+        if (!isPlainObject(raw)) {
+          return { agents: [] };
+        }
+        const generation =
+          typeof raw.generation === "number" && Number.isFinite(raw.generation)
+            ? raw.generation
+            : undefined;
+        const registryObj = isPlainObject(raw.registry) ? raw.registry : raw;
+        const rawAgents = decodeRegistryListEnvelope<unknown>(registryObj.agents);
+        const agents = rawAgents
+          .map(normalizeRegistryAgentEntry)
+          .filter((entry): entry is RegistryAgentEntry => entry !== null);
+        return { generation, agents };
+      } catch (err) {
+        if (err instanceof GrimselApiError && err.status === 404) {
+          return null;
+        }
+        throw err;
+      }
+    },
+
+    async upsertRegistryAgent(
+      agentId: string,
+      workspaceId: string,
+      roles: string[],
+      optionsOrSignal?: AbortSignal | UpsertRegistryAgentOptions,
+    ): Promise<boolean> {
+      const opts: UpsertRegistryAgentOptions =
+        optionsOrSignal && typeof (optionsOrSignal as AbortSignal).aborted === "boolean"
+          ? { signal: optionsOrSignal as AbortSignal }
+          : ((optionsOrSignal as UpsertRegistryAgentOptions | undefined) ?? {});
+      const normalizedRoles = roles
+        .map((role) => role.trim())
+        .filter((role) => role.length > 0);
+      const body: Record<string, unknown> = {
+        id: agentId,
+        workspace: workspaceId,
+        roles: normalizedRoles,
+        description: "Managed Paseo sandbox agent",
+      };
+      if (opts.expectedGeneration !== undefined) {
+        body.expected_generation = opts.expectedGeneration;
+      }
+      if (opts.author) {
+        body.author = opts.author;
+      }
+      if (opts.comment) {
+        body.comment = opts.comment;
+      }
+      try {
+        await requestJson<unknown>({
+          method: "PUT",
+          apiPath: `registry/agents/${encodeURIComponent(agentId)}`,
+          body,
+          auth: true,
+          signal: opts.signal,
+        });
+        return true;
+      } catch (err) {
+        if (err instanceof GrimselApiError && err.status === 404) {
+          return false;
+        }
+        throw err;
+      }
+    },
+
     async listTokens(signal?: AbortSignal): Promise<ListTokensResponse> {
-      const raw = await requestJson<{ tokens?: GrimselTokenInfo[] }>({
-        method: "GET",
-        apiPath: "tokens",
-        auth: true,
-        signal,
-      });
+      const resp = await this.listKeys(signal);
       return {
-        tokens: Array.isArray(raw.tokens) ? raw.tokens : [],
+        tokens: resp.keys.map(keyInfoToTokenInfo),
       };
     },
 
@@ -776,33 +1292,43 @@ export function createGrimselClient(options: GrimselClientOptions): GrimselClien
       req: CreateGrimselTokenRequest,
       signal?: AbortSignal,
     ): Promise<CreateGrimselTokenResponse> {
-      const payload: Record<string, unknown> = {
-        agent_id: req.agent_id,
-        group_id: req.group_id,
-        ambient: req.ambient,
-      };
-      if (req.ttl_secs !== undefined) {
-        payload.ttl_secs = req.ttl_secs;
-      }
-      if (req.note !== undefined) {
-        payload.note = req.note;
-      }
-      return requestJson<CreateGrimselTokenResponse>({
-        method: "POST",
-        apiPath: "tokens",
-        body: payload,
-        auth: true,
+      const requireDelegation =
+        req.require_delegation !== undefined ? req.require_delegation : !req.ambient;
+      const created = await this.createKey(
+        {
+          agent_id: req.agent_id,
+          workspace_id: req.workspace_id ?? req.group_id,
+          require_delegation: requireDelegation,
+          roles: req.roles,
+          ttl_secs: req.ttl_secs,
+          note: req.note,
+        },
         signal,
-      });
+      );
+      return {
+        token_id: created.key_id,
+        key_id: created.key_id,
+        token: created.key,
+        key: created.key,
+        agent_id: created.agent_id,
+        group_id: created.group_id,
+        workspace_id: created.workspace_id,
+        roles: created.roles,
+        ambient: !created.require_delegation,
+        require_delegation: created.require_delegation,
+        created_at_ns: created.created_at_ns,
+        expires_at_ns: created.expires_at_ns ?? null,
+        note: created.note ?? null,
+      };
     },
 
     async revokeToken(tokenId: string, signal?: AbortSignal): Promise<RevokeTokenResponse> {
-      return requestJson<RevokeTokenResponse>({
-        method: "DELETE",
-        apiPath: `tokens/${encodeURIComponent(tokenId)}`,
-        auth: true,
-        signal,
-      });
+      const res = await this.revokeKey(tokenId, signal);
+      return {
+        token_id: res.key_id,
+        key_id: res.key_id,
+        revoked: res.revoked,
+      };
     },
 
     async queryAudit(
@@ -866,10 +1392,38 @@ export function createGrimselClient(options: GrimselClientOptions): GrimselClien
       });
     },
 
+    async unquarantineAgent(
+      agentId: string,
+      signal?: AbortSignal,
+    ): Promise<QuarantineResponse> {
+      return requestJson<QuarantineResponse>({
+        method: "DELETE",
+        apiPath: `agent/${encodeURIComponent(agentId)}/quarantine`,
+        auth: true,
+        signal,
+      });
+    },
+
     async resetAgentRisk(agentId: string, signal?: AbortSignal): Promise<ResetRiskResponse> {
-      return requestJson<ResetRiskResponse>({
+      const raw = await requestJson<Record<string, unknown>>({
         method: "POST",
         apiPath: `agent/${encodeURIComponent(agentId)}/risk/reset`,
+        auth: true,
+        signal,
+      });
+      return {
+        agent_id: typeof raw.agent_id === "string" ? raw.agent_id : agentId,
+        previous_risk: typeof raw.previous_risk === "number" ? raw.previous_risk : 0,
+        risk: typeof raw.risk === "number" ? raw.risk : 0,
+        quarantined: Boolean(raw.quarantined),
+        ...(typeof raw.reset === "boolean" ? { reset: raw.reset } : {}),
+      };
+    },
+
+    async closeTask(taskId: string, signal?: AbortSignal): Promise<CloseTaskResponse> {
+      return requestJson<CloseTaskResponse>({
+        method: "POST",
+        apiPath: `task/${encodeURIComponent(taskId)}/close`,
         auth: true,
         signal,
       });
@@ -888,13 +1442,59 @@ export function createGrimselClient(options: GrimselClientOptions): GrimselClien
       if (req.requester && req.requester.trim().length > 0) {
         body.requester = req.requester.trim();
       }
-      return requestJson<IssueApprovalResponse>({
-        method: "POST",
-        apiPath: "taint/approval",
-        body,
-        auth: true,
-        signal,
-      });
+      if (req.action && req.action.trim().length > 0) {
+        body.action = req.action.trim();
+      }
+      if (req.workspaceId && req.workspaceId.trim().length > 0) {
+        body.workspace_id = req.workspaceId.trim();
+      }
+      if (req.objectVersion !== undefined) {
+        body.object_version = req.objectVersion;
+      }
+      const normalizeApproval = (raw: Record<string, unknown>): IssueApprovalResponse => {
+        const approval =
+          typeof raw.release_approval === "string" && raw.release_approval.length > 0
+            ? raw.release_approval
+            : typeof raw.approval_token === "string"
+              ? raw.approval_token
+              : "";
+        return {
+          release_approval: approval,
+          approval_token:
+            typeof raw.approval_token === "string" && raw.approval_token.length > 0
+              ? raw.approval_token
+              : approval,
+          nonce: typeof raw.nonce === "string" ? raw.nonce : "",
+          expires_at_ns: typeof raw.expires_at_ns === "number" ? raw.expires_at_ns : 0,
+          ...(typeof raw.action === "string" ? { action: raw.action } : {}),
+          ...(typeof raw.workspace_id === "string" ? { workspace_id: raw.workspace_id } : {}),
+          ...(typeof raw.object_version === "number"
+            ? { object_version: raw.object_version }
+            : {}),
+        };
+      };
+      try {
+        const raw = await requestJson<Record<string, unknown>>({
+          method: "POST",
+          apiPath: "approvals",
+          body,
+          auth: true,
+          signal,
+        });
+        return normalizeApproval(raw);
+      } catch (err) {
+        if (err instanceof GrimselApiError && err.status === 404) {
+          const raw = await requestJson<Record<string, unknown>>({
+            method: "POST",
+            apiPath: "taint/approval",
+            body,
+            auth: true,
+            signal,
+          });
+          return normalizeApproval(raw);
+        }
+        throw err;
+      }
     },
 
     async openAuditStream(

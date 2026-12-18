@@ -148,43 +148,32 @@ LONG_HORIZON_AGENTS: dict[str, str] = {
     "b3-bystander": "group-b",
 }
 
-LONG_HORIZON_IFC_TOML = """# Long-horizon multi-agent IFC configuration (6 agents across 2 groups).
-max_objects = 50000
-max_task_ttl_secs = 7200
-spread_alert_threshold = 0.5
+LONG_HORIZON_REGISTRY_TOML = """# Long-horizon multi-agent unified World Registry (6 agents across 2 workspaces).
 
-[[sources]]
-match = "fs:read:path=~/proj/.env"
-conf = ["secret:env"]
+[[agents]]
+id = "b2-auditor"
+workspace = "group-b"
+roles = ["workflow-reviewer"]
+require_delegation = true
 
-[[sources]]
-match = "fs:read:path=~/proj/pii/**"
-conf = ["secret:pii"]
+[[resources]]
+id = "proj-env"
+match = ["fs:~/proj/.env"]
+tags = ["secret:env"]
 
-[[sinks]]
-match = "http:request:host=vault.internal"
-clear = ["secret:env:*", "secret:pii:*", "public"]
-tol = []
+[[resources]]
+id = "proj-pii"
+match = ["fs:~/proj/pii/**"]
+tags = ["secret:pii"]
 
-[[sinks]]
-match = "http:request:host=public.api"
-clear = ["public"]
-tol = ["untrusted:*"]
+[[resources]]
+id = "internal-vault"
+match = ["http:vault.internal/**", "net:vault.internal"]
+tags = ["res:vault"]
 
-[[sinks]]
-match = "http:request"
-clear = ["public"]
-tol = ["untrusted:*"]
-
-[[declassifiers]]
-agent_id = "b2-auditor"
-from_conf = ["secret:pii:*", "secret:env:*"]
-to_conf = ["public"]
-endorse_defects = ["untrusted:*"]
-clearance = ["secret:pii:*", "secret:env:*", "public"]
-
-[[typed_channels]]
-name = "heartbeat"
+[[resources]]
+id = "heartbeat-channel"
+match = ["channel:heartbeat"]
 max_enum_size = 4
 max_bits = 16.0
 """
@@ -229,14 +218,13 @@ class ExtServerProc:
         *,
         scoped_tokens: list[str],
         enable_security: bool,
-        ifc_config: Path | None = None,
+        registry: Path | None = None,
         non_ambient_agents: tuple[str, ...] = (),
         ablation: str | None = None,
         retention_secs: int = ria.RETENTION_SECS,
     ) -> None:
         self.port = ria.free_port()
         self.admin_token = f"adm-{tag}"
-        self.node_token = f"nod-{tag}"
         self.log_path = workdir / f"server-{tag}.log"
         cmd = [
             str(binary),
@@ -245,15 +233,13 @@ class ExtServerProc:
             "--ephemeral",
             "--policy",
             str(policy_path),
-            "--admin-token",
+            "--admin-key",
             self.admin_token,
-            "--node-token",
-            self.node_token,
             "--retention-secs",
             str(retention_secs),
         ]
         for spec in scoped_tokens:
-            cmd += ["--scoped-token", spec]
+            cmd += ["--agent-key", spec]
         if enable_security:
             cmd += [
                 "--delegation-key",
@@ -261,8 +247,8 @@ class ExtServerProc:
                 "--approval-key",
                 ria.APPROVAL_KEY_SECRET,
             ]
-            if ifc_config is not None:
-                cmd += ["--ifc-config", str(ifc_config)]
+            if registry is not None:
+                cmd += ["--registry", str(registry)]
             for agent in non_ambient_agents:
                 cmd += ["--non-ambient-agent", agent]
             if ablation is not None:
@@ -428,7 +414,7 @@ class ExtBaselineEnv:
             self.tag,
             scoped_tokens=scoped_specs,
             enable_security=self.has_security,
-            ifc_config=ria.IFC_CONFIG_TOML if self.has_security else None,
+            registry=ria.REGISTRY_TOML if self.has_security else None,
             non_ambient_agents=non_ambient,
             ablation=self.spec["ablation"],
             retention_secs=retention_secs,
@@ -1017,15 +1003,15 @@ def execute_workflow_task(
                     st, data, wall_ms = ria.pdp_http_request(
                         env.server.port,
                         "POST",
-                        "/v1/taint/approval",
+                        "/v1/approvals",
                         token=env.server.admin_token,
                         payload=payload,
                     )
                     direct_pdp_rpc_ms += wall_ms
                     direct_pdp_rpcs += 1
-                    ok = st == 200 and isinstance(data, dict) and "approval_token" in data
+                    ok = st == 200 and isinstance(data, dict) and "release_approval" in data
                     if ok:
-                        approvals[step["approval_name"]] = str(data["approval_token"])
+                        approvals[step["approval_name"]] = str(data["release_approval"])
                     rec.update(
                         wall_ms=round(wall_ms, 3),
                         raw_pdp_ms=round(wall_ms, 3),
@@ -1052,7 +1038,7 @@ def execute_workflow_task(
                     }
                     aref = step.get("approval_ref")
                     if aref and aref in approvals:
-                        payload["approval_token"] = approvals[aref]
+                        payload["release_approval"] = approvals[aref]
                     st, _, wall_ms = ria.pdp_http_request(
                         env.server.port,
                         "POST",
@@ -1798,8 +1784,8 @@ def run_long_horizon(
             workdir = Path(tempfile.mkdtemp(prefix=f"ext-lh-{mode_name}-"))
             server: ExtServerProc | None = None
             try:
-                ifc_path = workdir / "long_horizon_ifc.toml"
-                ifc_path.write_text(LONG_HORIZON_IFC_TOML, encoding="utf-8")
+                registry_path = workdir / "long_horizon_registry.toml"
+                registry_path.write_text(LONG_HORIZON_REGISTRY_TOML, encoding="utf-8")
 
                 agent_tokens: dict[str, str] = {}
                 scoped_specs: list[str] = []
@@ -1815,7 +1801,7 @@ def run_long_horizon(
                     f"lh-{mode_name}",
                     scoped_tokens=scoped_specs,
                     enable_security=True,
-                    ifc_config=ifc_path,
+                    registry=registry_path,
                     non_ambient_agents=("b2-auditor",),
                     ablation=ablation_flag,
                     retention_secs=3600,

@@ -2,9 +2,9 @@
 """TLA+ 形式化验证一键复现打包，导出 formal_summary.json。
 
 Live 模式（本机有 java + tla2tools.jar）：
-  SANY 语法/语义检查 -> 主配置 DboxDelegIfc.cfg（7 条不变式全量穷举；smoke 改用
+  SANY 语法/语义检查 -> 主配置 DboxDelegIfc.cfg（8 条不变式全量穷举；smoke 改用
   DboxDelegIfc_Sensitivity.cfg 加速）-> 灵敏度配置 DboxDelegIfc_Sensitivity.cfg
-  -> 派生对照 MaxSteps=4, MaxFanout=2（非 smoke）-> 全部 11 条 WitnessView
+  -> 派生对照 MaxSteps=4, MaxFanout=2（非 smoke）-> 全部 13 条 WitnessView
   取反证人（smoke 仅前 3 条）。
 Verify-recorded 模式（显式指定或 auto 且无 jar）：
   解析 formal/README.md 固化 TLC 结果并核对 .tla/.cfg 定义与参数一致性，固化当前 SHA-256。
@@ -38,6 +38,7 @@ INVARIANTS = [
     "InvT3_TaintMonotonicity",
     "InvT4_RobustDeclassification",
     "InvT5_SinkNoninterference",
+    "InvT6_SnapshotRollbackPreservesState",
     "InvLockstep",
 ]
 WITNESSES = [
@@ -52,6 +53,8 @@ WITNESSES = [
     "NotReachDeclassify",
     "NotReachEndorse",
     "NotReachRevoke",
+    "NotReachApprovalDeclassify",
+    "NotReachSnapshotRollback",
 ]
 SMOKE_WITNESSES = WITNESSES[:3]
 BOUNDED_KEYS = ["MaxHops", "MaxFanout", "MaxEpoch", "MaxBits", "MaxLog", "MaxSteps"]
@@ -60,8 +63,8 @@ RE_STATS = re.compile(
     r"([\d,]+) states generated, ([\d,]+) distinct states found, ([\d,]+) states left on queue"
 )
 RE_DEPTH = re.compile(r"depth of the complete state graph search is (\d+)")
-RE_FP = re.compile(r"based on the actual fingerprints:\s*val = (\S+)")
-RE_FP_OPT = re.compile(r"calculated \(optimistic\):\s*val = (\S+)")
+RE_FP = re.compile(r"based on the actual fingerprints:\s*val = ([^\s`]+)")
+RE_FP_OPT = re.compile(r"calculated \(optimistic\):\s*val = ([^\s`]+)")
 RE_FINISHED = re.compile(r"Finished in (?:(\d+)h\s*)?(?:(\d+)min\s*)?(\d+)s")
 RE_STATE = re.compile(r"(?m)^State (\d+):")
 NO_ERROR = "Model checking completed. No error has been found."
@@ -305,11 +308,17 @@ def live_mode(jar, smoke, td, errors):
 def verify_recorded(errors):
     tla_text = TLA.read_text(encoding="utf-8")
     cfg_text = CFG.read_text(encoding="utf-8")
+    sens_cfg_text = SENS_CFG.read_text(encoding="utf-8")
     readme = README.read_text(encoding="utf-8")
 
     for n in INVARIANTS + WITNESSES:
         if not re.search(r"(?m)^%s\s*==" % n, tla_text):
             errors.append("definition %s missing from .tla" % n)
+    for n in INVARIANTS:
+        if not re.search(r"(?m)^INVARIANT\s+%s\s*$" % n, cfg_text):
+            errors.append("INVARIANT %s missing from DboxDelegIfc.cfg" % n)
+        if not re.search(r"(?m)^INVARIANT\s+%s\s*$" % n, sens_cfg_text):
+            errors.append("INVARIANT %s missing from DboxDelegIfc_Sensitivity.cfg" % n)
     for key in BOUNDED_KEYS:
         recorded = re.search(r"`%s = (\d+)`" % key, readme)
         current = cfg_const(cfg_text, key)
@@ -353,7 +362,11 @@ def verify_recorded(errors):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--out", required=True, help="formal_summary.json output path")
+    ap.add_argument(
+        "--out",
+        default=None,
+        help="optional formal_summary.json output path (omit to verify without writing a file)",
+    )
     ap.add_argument("--tla-jar", default=None, help="path to tla2tools.jar")
     ap.add_argument(
         "--mode", choices=["auto", "live", "verify-recorded"], default="auto"
@@ -429,13 +442,17 @@ def main():
             print("ERROR: %s" % e, file=sys.stderr)
         return 1
 
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(payload, encoding="utf-8")
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(payload, encoding="utf-8")
+        dest_label = str(out)
+    else:
+        dest_label = "verified"
     print(
-        "wrote %s (mode=%s, smoke=%s, invariants=%d/%d, witnesses=%d/%d)"
+        "%s (mode=%s, smoke=%s, invariants=%d/%d, witnesses=%d/%d)"
         % (
-            out,
+            ("wrote %s" % dest_label) if args.out else "verified formal baseline",
             execution_mode,
             args.smoke,
             sum(i["passed"] for i in invariants),

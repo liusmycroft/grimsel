@@ -212,6 +212,8 @@ struct DelegCoreState {
     risk_scores: BTreeMap<String, RiskEntry>,
     #[serde(default)]
     quarantined_agents: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    task_ttl_quarantined_agents: BTreeSet<String>,
 }
 
 impl Default for DelegCoreState {
@@ -223,6 +225,7 @@ impl Default for DelegCoreState {
             revoked_nonces: BTreeSet::new(),
             risk_scores: BTreeMap::new(),
             quarantined_agents: BTreeSet::new(),
+            task_ttl_quarantined_agents: BTreeSet::new(),
         }
     }
 }
@@ -246,6 +249,8 @@ struct DelegCoreOrLegacyWire {
     risk_scores: BTreeMap<String, RiskEntry>,
     #[serde(default)]
     quarantined_agents: BTreeSet<String>,
+    #[serde(default)]
+    task_ttl_quarantined_agents: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -686,6 +691,7 @@ impl DelegationManager {
                             revoked_nonces: wire.revoked_nonces,
                             risk_scores: wire.risk_scores,
                             quarantined_agents: wire.quarantined_agents,
+                            task_ttl_quarantined_agents: wire.task_ttl_quarantined_agents,
                         };
                         let tracker = DelegMetaTracker {
                             core_persisted: false,
@@ -774,6 +780,7 @@ impl DelegationManager {
                             revoked_nonces: wire.revoked_nonces,
                             risk_scores: wire.risk_scores,
                             quarantined_agents: wire.quarantined_agents,
+                            task_ttl_quarantined_agents: wire.task_ttl_quarantined_agents,
                         };
                         (
                             DelegState {
@@ -1111,6 +1118,7 @@ impl DelegationManager {
         self.persisted_bytes.store(total_bytes, Ordering::Relaxed);
 
         Ok(IssueDelegationResponse {
+            delegation_permit: encoded.clone(),
             token: encoded,
             task_id: req.task_id,
             nonce,
@@ -1133,50 +1141,83 @@ impl DelegationManager {
         task_id: &str,
         now_ns: i64,
     ) -> Result<Option<(CloseTaskResponse, StagedDelegCommit)>, ApiError> {
-        let locked = read_lock(&self.locked);
-        let Some(existing_task) = locked.state.get_task(task_id) else {
+        let (had_task, staged) = self.stage_close_task_with_ttl_cleanup(task_id, &[], now_ns)?;
+        if !had_task {
             return Ok(None);
-        };
-        let nonce = existing_task.nonce.clone();
+        }
+        Ok(staged.map(|commit| {
+            (
+                CloseTaskResponse {
+                    task_id: task_id.to_string(),
+                    closed: true,
+                },
+                commit,
+            )
+        }))
+    }
+
+    /// Stages closing `task_id` (if present in delegation state) AND removing any agents in
+    /// `clear_ttl_quarantined` from `task_ttl_quarantined_agents` in one atomic staged commit.
+    /// Returns `(had_delegation_task, Option<StagedDelegCommit>)`.
+    pub(crate) fn stage_close_task_with_ttl_cleanup(
+        &self,
+        task_id: &str,
+        clear_ttl_quarantined: &[String],
+        now_ns: i64,
+    ) -> Result<(bool, Option<StagedDelegCommit>), ApiError> {
+        let locked = read_lock(&self.locked);
+        let existing_nonce = locked.state.get_task(task_id).map(|t| t.nonce.clone());
+        let has_ttl_to_clear = clear_ttl_quarantined
+            .iter()
+            .any(|a| locked.state.core.task_ttl_quarantined_agents.contains(a));
+        if existing_nonce.is_none() && !has_ttl_to_clear {
+            return Ok((false, None));
+        }
         let tracker = locked.tracker.clone();
         let mut staged = StagedDelegMut::from_state(&locked.state);
         drop(locked);
 
-        staged.core_mut().revoked_nonces.insert(nonce);
-        let nonempty = staged.state.compute_nonempty_buckets();
-        for idx in 0..DELEG_BUCKET_COUNT {
-            if (nonempty & (1u64 << idx)) == 0 {
-                continue;
-            }
-            let has_matching_ob = staged.state.buckets[idx]
-                .obligations
-                .values()
-                .any(|records| records.iter().any(|r| r.task_id == task_id && !r.closed));
-            if has_matching_ob {
-                for records in staged.bucket_mut(idx).obligations.values_mut() {
-                    for record in records.iter_mut() {
-                        if record.task_id == task_id {
-                            record.closed = true;
+        let had_task = if let Some(nonce) = existing_nonce {
+            staged.core_mut().revoked_nonces.insert(nonce);
+            let nonempty = staged.state.compute_nonempty_buckets();
+            for idx in 0..DELEG_BUCKET_COUNT {
+                if (nonempty & (1u64 << idx)) == 0 {
+                    continue;
+                }
+                let has_matching_ob = staged.state.buckets[idx]
+                    .obligations
+                    .values()
+                    .any(|records| records.iter().any(|r| r.task_id == task_id && !r.closed));
+                if has_matching_ob {
+                    for records in staged.bucket_mut(idx).obligations.values_mut() {
+                        for record in records.iter_mut() {
+                            if record.task_id == task_id {
+                                record.closed = true;
+                            }
                         }
                     }
                 }
             }
-        }
-        let task_bucket = deleg_bucket_idx(task_id);
-        if let Some(task) = staged.bucket_mut(task_bucket).tasks.get_mut(task_id) {
-            task.open = false;
-            task.closed_ns = Some(now_ns);
+            let task_bucket = deleg_bucket_idx(task_id);
+            if let Some(task) = staged.bucket_mut(task_bucket).tasks.get_mut(task_id) {
+                task.open = false;
+                task.closed_ns = Some(now_ns);
+            }
+            true
+        } else {
+            false
+        };
+
+        if has_ttl_to_clear {
+            let core = staged.core_mut();
+            for agent in clear_ttl_quarantined {
+                core.task_ttl_quarantined_agents.remove(agent);
+            }
         }
         staged.prune_expired_temp_state(now_ns, self.retention_ns, self.config.risk_window_ns);
 
         let commit = self.finalize_staged(staged, &tracker)?;
-        Ok(Some((
-            CloseTaskResponse {
-                task_id: task_id.to_string(),
-                closed: true,
-            },
-            commit,
-        )))
+        Ok((had_task, Some(commit)))
     }
 
     /// Closes `task_id` if present, revoking its root nonce, closing all associated obligations,
@@ -1444,7 +1485,12 @@ impl DelegationManager {
         let locked = read_lock(&self.locked);
         let has_risk = locked.state.core.risk_scores.contains_key(agent_id);
         let has_quarantine = locked.state.core.quarantined_agents.contains(agent_id);
-        if !has_risk && !has_quarantine {
+        let has_ttl_quarantine = locked
+            .state
+            .core
+            .task_ttl_quarantined_agents
+            .contains(agent_id);
+        if !has_risk && !has_quarantine && !has_ttl_quarantine {
             return Ok(None);
         }
         let tracker = locked.tracker.clone();
@@ -1454,7 +1500,106 @@ impl DelegationManager {
         let core = staged.core_mut();
         core.risk_scores.remove(agent_id);
         core.quarantined_agents.remove(agent_id);
+        core.task_ttl_quarantined_agents.remove(agent_id);
         Ok(Some(self.finalize_staged(staged, &tracker)?))
+    }
+
+    /// Stages resetting ONLY `agent_id`'s accumulated delegation risk score without lifting
+    /// manual quarantine. Returns `(previous_risk, Option<StagedDelegCommit>)`.
+    pub(crate) fn stage_reset_risk_score_only(
+        &self,
+        agent_id: &str,
+        now_ns: i64,
+    ) -> Result<(u32, Option<StagedDelegCommit>), ApiError> {
+        let agent_id = agent_id.trim();
+        if agent_id.is_empty() {
+            return Err(ApiError::new(
+                error_code::INVALID_EVENT_PAYLOAD,
+                "agent_id must not be empty",
+            ));
+        }
+        let locked = read_lock(&self.locked);
+        let prev = locked
+            .state
+            .core
+            .risk_scores
+            .get(agent_id)
+            .filter(|e| !is_risk_expired(e, now_ns, self.config.risk_window_ns))
+            .map_or(0, |e| e.score);
+        if !locked.state.core.risk_scores.contains_key(agent_id) {
+            return Ok((prev, None));
+        }
+        let tracker = locked.tracker.clone();
+        let mut staged = StagedDelegMut::from_state(&locked.state);
+        drop(locked);
+        staged.core_mut().risk_scores.remove(agent_id);
+        Ok((prev, Some(self.finalize_staged(staged, &tracker)?)))
+    }
+
+    /// Stages lifting ONLY `agent_id`'s quarantine flag in delegation state without erasing
+    /// its accumulated risk score.
+    pub(crate) fn stage_unquarantine_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<StagedDelegCommit>, ApiError> {
+        let agent_id = agent_id.trim();
+        if agent_id.is_empty() {
+            return Err(ApiError::new(
+                error_code::INVALID_EVENT_PAYLOAD,
+                "agent_id must not be empty",
+            ));
+        }
+        let locked = read_lock(&self.locked);
+        if !locked.state.core.quarantined_agents.contains(agent_id) {
+            return Ok(None);
+        }
+        let tracker = locked.tracker.clone();
+        let mut staged = StagedDelegMut::from_state(&locked.state);
+        drop(locked);
+        staged.core_mut().quarantined_agents.remove(agent_id);
+        Ok(Some(self.finalize_staged(staged, &tracker)?))
+    }
+
+    /// Returns `(active_risk_score, risk_window_expires_at_ns)` when `agent_id` has an active
+    /// non-zero delegation risk score at `now_ns`.
+    pub(crate) fn risk_restriction_info(
+        &self,
+        agent_id: &str,
+        now_ns: i64,
+    ) -> Option<(u32, Option<i64>)> {
+        let locked = read_lock(&self.locked);
+        let entry = locked.state.core.risk_scores.get(agent_id)?;
+        if entry.score == 0 || is_risk_expired(entry, now_ns, self.config.risk_window_ns) {
+            return None;
+        }
+        let expires = (self.config.risk_window_ns > 0)
+            .then(|| {
+                entry
+                    .last_hit_ns
+                    .map(|hit| hit.saturating_add(self.config.risk_window_ns))
+            })
+            .flatten();
+        Some((entry.score, expires))
+    }
+
+    /// Returns `true` if `agent_id` is currently recorded under mirrored task-TTL quarantine.
+    pub(crate) fn is_task_ttl_quarantined(&self, agent_id: &str) -> bool {
+        read_lock(&self.locked)
+            .state
+            .core
+            .task_ttl_quarantined_agents
+            .contains(agent_id)
+    }
+
+    /// Returns all agents currently recorded under mirrored task-TTL quarantine.
+    pub(crate) fn task_ttl_quarantined_agents(&self) -> Vec<String> {
+        read_lock(&self.locked)
+            .state
+            .core
+            .task_ttl_quarantined_agents
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Resets `agent_id`'s accumulated `@risk` score and quarantine state and persists durably.
@@ -1475,14 +1620,30 @@ impl DelegationManager {
     /// Returns `(effective_risk, is_quarantined)` for `agent_id` at `now_ns`.
     pub(crate) fn agent_risk_and_quarantine(&self, agent_id: &str, now_ns: i64) -> (u32, bool) {
         let locked = read_lock(&self.locked);
-        let risk =
-            persisted_subject_risk(&locked.state, agent_id, now_ns, self.config.risk_window_ns);
-        let quarantined = locked.state.core.quarantined_agents.contains(agent_id);
-        (risk, quarantined)
+        let raw_risk = locked
+            .state
+            .core
+            .risk_scores
+            .get(agent_id)
+            .filter(|entry| !is_risk_expired(entry, now_ns, self.config.risk_window_ns))
+            .map_or(0, |entry| entry.score);
+        let manual_q = locked.state.core.quarantined_agents.contains(agent_id);
+        let ttl_q = locked
+            .state
+            .core
+            .task_ttl_quarantined_agents
+            .contains(agent_id);
+        let risk_q = raw_risk >= self.config.risk_threshold;
+        let risk = if manual_q || ttl_q {
+            raw_risk.max(QUARANTINED_RISK)
+        } else {
+            raw_risk
+        };
+        (risk, manual_q || ttl_q || risk_q)
     }
 
-    /// Stages marking all unquarantined agents in `agents` as quarantined (`risk = 100`) without
-    /// writing to disk or mutating in-memory state. Returns `Ok(None)` when no changes are needed.
+    /// Stages marking all unquarantined agents in `agents` as manually quarantined (`risk = 100`)
+    /// without writing to disk or mutating in-memory state. Returns `Ok(None)` when no changes are needed.
     pub(crate) fn stage_quarantine_agents(
         &self,
         agents: &[String],
@@ -1505,6 +1666,56 @@ impl DelegationManager {
             core.quarantined_agents.insert(agent.clone());
         }
         Ok(Some(self.finalize_staged(staged, &tracker)?))
+    }
+
+    /// Stages marking all agents in `agents` as task-TTL quarantined (`risk = 100`) separately
+    /// from manual admin quarantine so `DELETE /v1/agent/{id}/quarantine` never clears TTL quarantine.
+    pub(crate) fn stage_task_ttl_quarantine_agents(
+        &self,
+        agents: &[String],
+    ) -> Result<Option<StagedDelegCommit>, ApiError> {
+        if agents.is_empty() {
+            return Ok(None);
+        }
+        let locked = read_lock(&self.locked);
+        if agents
+            .iter()
+            .all(|a| locked.state.core.task_ttl_quarantined_agents.contains(a))
+        {
+            return Ok(None);
+        }
+        let tracker = locked.tracker.clone();
+        let mut staged = StagedDelegMut::from_state(&locked.state);
+        drop(locked);
+        let core = staged.core_mut();
+        for agent in agents {
+            core.task_ttl_quarantined_agents.insert(agent.clone());
+        }
+        Ok(Some(self.finalize_staged(staged, &tracker)?))
+    }
+
+    /// Synchronizes manual admin quarantine entries from `QuarantineStore` into delegation state
+    /// at startup so upstream `Cedar_nt` checks and risk queries stay consistent even after
+    /// enabling or toggling `--delegation-key`.
+    pub(crate) fn sync_quarantined_agents(
+        &self,
+        active_quarantined: &BTreeSet<String>,
+    ) -> Result<bool, ApiError> {
+        let locked = read_lock(&self.locked);
+        if locked.state.core.quarantined_agents == *active_quarantined {
+            return Ok(false);
+        }
+        let tracker = locked.tracker.clone();
+        let mut staged = StagedDelegMut::from_state(&locked.state);
+        drop(locked);
+        staged.core_mut().quarantined_agents = active_quarantined.clone();
+        let mut commit = self.finalize_staged(staged, &tracker)?;
+        let meta_entries = commit.take_meta_entries();
+        self.log
+            .set_meta_batch(meta_entries)
+            .map_err(|err| ApiError::new(error_code::STORAGE_UNAVAILABLE, err))?;
+        self.commit_staged_deleg(commit);
+        Ok(true)
     }
 
     /// Marks `agent_id` as quarantined (`risk = 100`) and persists durably.
@@ -1806,6 +2017,7 @@ impl DelegationManager {
     /// binds `(callee_agent, callee_group)` instead of the caller `(caller_agent, caller_group)`,
     /// staging any new fanout edges for atomic post-`Allow` commit without issuing a standalone
     /// disk write.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn evaluate_handoff_child_token_staged(
         &self,
@@ -1817,6 +2029,34 @@ impl DelegationManager {
         encoded_token: &str,
         agent_has_integ_defect: &dyn Fn(&str) -> bool,
         build_upstream_dbox: &dyn Fn(&str, &str, &DboxDelegationCtx, u32) -> Value,
+        now_ns: i64,
+    ) -> Result<DelegationEvalOutcome, ApiError> {
+        self.evaluate_handoff_child_token_staged_with_roles(
+            caller_agent,
+            caller_group,
+            callee_agent,
+            callee_group,
+            event,
+            encoded_token,
+            agent_has_integ_defect,
+            build_upstream_dbox,
+            &|ev, _, _| ev,
+            now_ns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_handoff_child_token_staged_with_roles(
+        &self,
+        caller_agent: &str,
+        caller_group: &str,
+        callee_agent: &str,
+        callee_group: &str,
+        event: &Event,
+        encoded_token: &str,
+        agent_has_integ_defect: &dyn Fn(&str) -> bool,
+        build_upstream_dbox: &dyn Fn(&str, &str, &DboxDelegationCtx, u32) -> Value,
+        attach_upstream_roles: &dyn Fn(Event, &str, &str) -> Event,
         now_ns: i64,
     ) -> Result<DelegationEvalOutcome, ApiError> {
         let verified =
@@ -1860,6 +2100,7 @@ impl DelegationManager {
             chain: verified.chain.clone(),
             hop_count: i64::from(verified.hop_count),
             scopes: verified.effective_scopes.clone(),
+            clearance: snapshot.clearance.clone(),
             task_id: task_id.clone(),
             in_scope: true,
         };
@@ -1873,6 +2114,7 @@ impl DelegationManager {
             false,
             agent_has_integ_defect,
             build_upstream_dbox,
+            attach_upstream_roles,
             now_ns,
         );
 
@@ -2034,6 +2276,7 @@ impl DelegationManager {
     /// stateless `Cedar_nt` upstream policy checks, and origin clearance for one request without
     /// writing fanout edges to disk (returned inside `outcome.pending_fanout` for atomic
     /// post-`Allow` commit in `set_meta_batch`, ).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn evaluate_request_staged(
         &self,
@@ -2045,6 +2288,34 @@ impl DelegationManager {
         res_conf: Option<&BTreeSet<String>>,
         agent_has_integ_defect: &dyn Fn(&str) -> bool,
         build_upstream_dbox: &dyn Fn(&str, &str, &DboxDelegationCtx, u32) -> Value,
+        now_ns: i64,
+    ) -> Result<DelegationEvalOutcome, ApiError> {
+        self.evaluate_request_staged_with_roles(
+            agent_id,
+            group_id,
+            action,
+            event,
+            delegation_token,
+            res_conf,
+            agent_has_integ_defect,
+            build_upstream_dbox,
+            &|ev, _, _| ev,
+            now_ns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_request_staged_with_roles(
+        &self,
+        agent_id: &str,
+        group_id: &str,
+        action: &str,
+        event: &Event,
+        delegation_token: Option<&str>,
+        res_conf: Option<&BTreeSet<String>>,
+        agent_has_integ_defect: &dyn Fn(&str) -> bool,
+        build_upstream_dbox: &dyn Fn(&str, &str, &DboxDelegationCtx, u32) -> Value,
+        attach_upstream_roles: &dyn Fn(Event, &str, &str) -> Event,
         now_ns: i64,
     ) -> Result<DelegationEvalOutcome, ApiError> {
         let mut pending_fanout = PendingFanout::default();
@@ -2059,6 +2330,7 @@ impl DelegationManager {
                 res_conf,
                 agent_has_integ_defect,
                 build_upstream_dbox,
+                attach_upstream_roles,
                 now_ns,
                 &mut pending_fanout,
             )?;
@@ -2092,6 +2364,7 @@ impl DelegationManager {
                         res_conf,
                         agent_has_integ_defect,
                         build_upstream_dbox,
+                        attach_upstream_roles,
                         now_ns,
                         &mut pending_fanout,
                     )?);
@@ -2157,6 +2430,7 @@ impl DelegationManager {
                 res_conf,
                 agent_has_integ_defect,
                 build_upstream_dbox,
+                attach_upstream_roles,
                 now_ns,
                 &mut pending_fanout,
             )?);
@@ -2327,19 +2601,28 @@ impl DelegationManager {
         propagated: bool,
         agent_has_integ_defect: &dyn Fn(&str) -> bool,
         build_upstream_dbox: &dyn Fn(&str, &str, &DboxDelegationCtx, u32) -> Value,
+        attach_upstream_roles: &dyn Fn(Event, &str, &str) -> Event,
         now_ns: i64,
     ) -> (bool, Option<(String, String)>) {
         if self.bench_options.disable_cedar_nt {
             return (true, None);
         }
         let mut upstream_subjects: Vec<(&str, &str)> = Vec::new();
-        if let Some(ref og) = verified.origin_group {
-            upstream_subjects.push((verified.origin.as_str(), og.as_str()));
+        let origin_group = verified
+            .origin_group
+            .as_deref()
+            .or_else(|| verified.chain_groups.first().map(String::as_str))
+            .unwrap_or(caller_group);
+        if verified.origin != caller_agent || origin_group != caller_group {
+            upstream_subjects.push((verified.origin.as_str(), origin_group));
         }
         if propagated {
             for (up_agent, up_group) in verified.chain.iter().zip(&verified.chain_groups) {
-                if up_agent != caller_agent || up_group != caller_group {
-                    upstream_subjects.push((up_agent.as_str(), up_group.as_str()));
+                let candidate = (up_agent.as_str(), up_group.as_str());
+                if (up_agent != caller_agent || up_group != caller_group)
+                    && !upstream_subjects.contains(&candidate)
+                {
+                    upstream_subjects.push(candidate);
                 }
             }
         } else if verified.chain.len() > 1 {
@@ -2349,7 +2632,10 @@ impl DelegationManager {
                 .zip(&verified.chain_groups)
                 .take(verified.chain.len() - 1)
             {
-                upstream_subjects.push((up_agent.as_str(), up_group.as_str()));
+                let candidate = (up_agent.as_str(), up_group.as_str());
+                if !upstream_subjects.contains(&candidate) {
+                    upstream_subjects.push(candidate);
+                }
             }
         }
 
@@ -2386,6 +2672,7 @@ impl DelegationManager {
                     .resource_for(RESOURCE_TYPE, up_group)
                     .request_context_field("dbox", dbox_val)
                     .build();
+                let up_ev = attach_upstream_roles(up_ev, up_agent, up_group);
                 (up_agent.to_string(), up_group.to_string(), up_ev)
             })
             .collect();
@@ -2417,6 +2704,7 @@ impl DelegationManager {
         res_conf: Option<&BTreeSet<String>>,
         agent_has_integ_defect: &dyn Fn(&str) -> bool,
         build_upstream_dbox: &dyn Fn(&str, &str, &DboxDelegationCtx, u32) -> Value,
+        attach_upstream_roles: &dyn Fn(Event, &str, &str) -> Event,
         now_ns: i64,
         pending_fanout: &mut PendingFanout,
     ) -> Result<SingleEval, ApiError> {
@@ -2452,6 +2740,7 @@ impl DelegationManager {
             chain: ctx_chain,
             hop_count: ctx_hop_count,
             scopes: verified.effective_scopes.clone(),
+            clearance: snapshot.clearance.clone(),
             task_id: task_id.clone(),
             in_scope,
         };
@@ -2465,6 +2754,7 @@ impl DelegationManager {
             propagated,
             agent_has_integ_defect,
             build_upstream_dbox,
+            attach_upstream_roles,
             now_ns,
         );
 
@@ -2724,7 +3014,9 @@ fn persisted_subject_risk(
         .get(subject)
         .filter(|entry| !is_risk_expired(entry, now_ns, risk_window_ns))
         .map_or(0, |entry| entry.score);
-    if state.core.quarantined_agents.contains(subject) {
+    if state.core.quarantined_agents.contains(subject)
+        || state.core.task_ttl_quarantined_agents.contains(subject)
+    {
         risk = risk.max(QUARANTINED_RISK);
     }
     risk
@@ -2845,6 +3137,13 @@ fn merge_obligation_evals(
         common_scopes.retain(|scope| next.contains(scope));
     }
 
+    let mut common_clearance: BTreeSet<String> =
+        evals[0].delegation_ctx.clearance.iter().cloned().collect();
+    for eval in &evals[1..] {
+        let next: BTreeSet<String> = eval.delegation_ctx.clearance.iter().cloned().collect();
+        common_clearance.retain(|tag| next.contains(tag));
+    }
+
     let hop_count = evals
         .iter()
         .map(|e| e.delegation_ctx.hop_count)
@@ -2856,6 +3155,7 @@ fn merge_obligation_evals(
         chain: merged_chain,
         hop_count,
         scopes: common_scopes.into_iter().collect(),
+        clearance: common_clearance.into_iter().collect(),
         task_id: first.task_id.clone(),
         in_scope,
     };
@@ -2950,7 +3250,7 @@ mod tests {
 
     use super::*;
     use crate::engine::{RetentionConfig, recover_from_log};
-    use crate::schema::{build_dbox_context_value, load_box_schemas};
+    use crate::schema::{DboxContextInput, build_dbox_context_value, load_box_schemas};
 
     fn default_upstream_dbox(
         _agent: &str,
@@ -2959,7 +3259,19 @@ mod tests {
         risk: u32,
     ) -> Value {
         let empty = BTreeSet::new();
-        build_dbox_context_value(Some(deleg), &empty, &empty, None, i64::from(risk), true)
+        build_dbox_context_value(&DboxContextInput {
+            delegation: Some(deleg),
+            direct_roles: &empty,
+            conf: &empty,
+            integ: &empty,
+            payload_conf: &empty,
+            payload_integ: &empty,
+            res_conf: None,
+            res_integ: None,
+            res_tags: None,
+            transition: None,
+            risk: i64::from(risk),
+        })
     }
 
     const KEY_V1: &[u8] = b"test-delegation-key-v1-0123456789ab";
@@ -4205,7 +4517,19 @@ forbid (principal == Box::Agent::"agent-a", action == Box::Action::"http:request
         let tainted_dbox = |_up_a: &str, _up_g: &str, ctx: &DboxDelegationCtx, up_risk: u32| {
             let conf: BTreeSet<String> = ["secret:env".to_string()].into_iter().collect();
             let empty = BTreeSet::new();
-            build_dbox_context_value(Some(ctx), &conf, &empty, None, i64::from(up_risk), true)
+            build_dbox_context_value(&DboxContextInput {
+                delegation: Some(ctx),
+                direct_roles: &empty,
+                conf: &conf,
+                integ: &empty,
+                payload_conf: &conf,
+                payload_integ: &empty,
+                res_conf: None,
+                res_integ: None,
+                res_tags: None,
+                transition: None,
+                risk: i64::from(up_risk),
+            })
         };
         let ho_denied = mgr
             .evaluate_handoff_child_token(
@@ -4361,7 +4685,19 @@ when {
                 conf.insert("secret:top".to_string());
             }
             let empty = BTreeSet::new();
-            build_dbox_context_value(Some(ctx), &conf, &empty, None, i64::from(up_risk), true)
+            build_dbox_context_value(&DboxContextInput {
+                delegation: Some(ctx),
+                direct_roles: &empty,
+                conf: &conf,
+                integ: &empty,
+                payload_conf: &conf,
+                payload_integ: &empty,
+                res_conf: None,
+                res_integ: None,
+                res_tags: None,
+                transition: None,
+                risk: i64::from(up_risk),
+            })
         };
         let out_dbox = mgr2
             .evaluate_request(

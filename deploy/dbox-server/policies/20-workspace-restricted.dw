@@ -1,0 +1,32 @@
+// Layer 2 (workspace): Additional restrictions scoped to the "prod-service" workspace resource.
+
+@id("workspace_prod_forbid_migration_mutations")
+@description("Block writes, moves, and deletes under /workspace/migrations/* inside the prod-service workspace.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:delete",
+        Box::Action::"fs:move"
+    ],
+    resource == Box::Resource::"prod-service"
+)
+when {
+    context.input.path == "/workspace/migrations" ||
+    context.input.path like "/workspace/migrations/*"
+};
+
+@id("workspace_prod_forbid_external_network")
+@description("Restrict network egress in the prod-service workspace to *.internal hosts only.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource == Box::Resource::"prod-service"
+)
+when {
+    !(context.input.host like "*.internal")
+};

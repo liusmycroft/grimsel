@@ -37,7 +37,7 @@
 执行 `grimsel paseo` 后通常无需手动配置；如需覆盖默认项：
 
 - **端点与启动器路径**：可在 Paseo 插件设置中配置 `dboxUrl`、`webConsoleUrl`、`wrapperPath`、`stateRoot`，或通过守护进程环境变量 `GRIMSEL_URL`、`GRIMSEL_WEB_CONSOLE_URL`、`GRIMSEL_PASEO_WRAPPER_PATH`、`GRIMSEL_BOX_BIN`、`GRIMSEL_BOX_RUNTIME_MANIFEST` 覆盖。
-- **管理员令牌**：按优先级依次读取守护进程 `0600` 密钥文件（`GRIMSEL_PASEO_SECRET_FILE`）→ `DBOX_ADMIN_TOKEN` / `GRIMSEL_ADMIN_TOKEN` → `~/.grimsel/paseo-pairing.json`。
+- **Admin Key**：按优先级依次读取守护进程 `0600` 密钥文件（`GRIMSEL_PASEO_SECRET_FILE`）→ `GRIMSEL_ADMIN_KEY`（兼容回退 `GRIMSEL_ADMIN_TOKEN` / `DBOX_ADMIN_TOKEN`）→ `~/.grimsel/paseo-pairing.json`。
 - **策略分组**：`groupMode` 默认为 `per-workspace`，同一工作区内的受管 Agent 共享风险与信息流状态，不同工作区相互隔离。
 
 ## 本地开发与测试

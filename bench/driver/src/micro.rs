@@ -474,7 +474,6 @@ pub async fn run(out: &Path, config_path: Option<&Path>, smoke: bool, _seed: u64
 
         let auth = AuthConfig {
             admin_token: Some("adm-micro-secret".to_owned()),
-            node_token: None,
             scoped_tokens,
         };
         let srv = spawn_pdp(

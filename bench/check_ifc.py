@@ -89,6 +89,7 @@ CANONICAL_INVARIANTS = [
     "InvT3_TaintMonotonicity",
     "InvT4_RobustDeclassification",
     "InvT5_SinkNoninterference",
+    "InvT6_SnapshotRollbackPreservesState",
     "InvLockstep",
 ]
 CANONICAL_WITNESSES = [
@@ -103,6 +104,8 @@ CANONICAL_WITNESSES = [
     "NotReachDeclassify",
     "NotReachEndorse",
     "NotReachRevoke",
+    "NotReachApprovalDeclassify",
+    "NotReachSnapshotRollback",
 ]
 
 # Targeted ablation case subsets for non-degeneracy checks

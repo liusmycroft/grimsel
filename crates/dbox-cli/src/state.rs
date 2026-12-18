@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CliError, Result};
-use crate::paths::{HomeLayout, ensure_dir, now_unix_secs, write_atomic};
+use crate::paths::{HomeLayout, StarterPackMetadata, ensure_dir, now_unix_secs, write_atomic};
 
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 
@@ -20,6 +20,8 @@ pub struct OwnershipState {
     #[serde(default)]
     pub paseo: Option<PaseoState>,
     #[serde(default)]
+    pub starter_pack: Option<StarterPackMetadata>,
+    #[serde(default)]
     pub last_backup_id: Option<String>,
 }
 
@@ -31,6 +33,7 @@ impl Default for OwnershipState {
             grimsel: None,
             openhands: None,
             paseo: None,
+            starter_pack: None,
             last_backup_id: None,
         }
     }
@@ -97,6 +100,12 @@ pub struct OpenHandsState {
     pub extension_installed: bool,
     #[serde(default)]
     pub local_images: bool,
+    #[serde(default)]
+    pub include_grimsel: Option<bool>,
+    #[serde(default)]
+    pub openhands_state_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub sandbox_credentials_pending: bool,
     pub installed_at: u64,
 }
 
@@ -147,6 +156,8 @@ pub struct BackupSnapshot {
     pub compose_files: BTreeMap<String, String>,
     #[serde(default)]
     pub runtime_symlink_target: Option<String>,
+    #[serde(default)]
+    pub paseo_pairing_file: Option<(PathBuf, String)>,
     #[serde(default)]
     pub inplace_container: Option<InPlaceContainerBackup>,
     #[serde(default)]
@@ -253,6 +264,7 @@ pub fn capture_upgrade_snapshot(
         "grimsel",
         "openhands-parallel",
         "openhands-backend",
+        "openhands-inplace",
     ] {
         let p = layout.stack_compose_path(stack_name);
         if p.exists()
@@ -266,6 +278,15 @@ pub fn capture_upgrade_snapshot(
         .ok()
         .map(|p| p.to_string_lossy().to_string());
 
+    let paseo_pairing_file = state.paseo.as_ref().and_then(|p| {
+        let path = if p.pairing_file.as_os_str().is_empty() {
+            layout.paseo_pairing_path()
+        } else {
+            p.pairing_file.clone()
+        };
+        fs::read_to_string(&path).ok().map(|raw| (path, raw))
+    });
+
     let snapshot = BackupSnapshot {
         id,
         kind: BackupKind::Upgrade,
@@ -273,6 +294,7 @@ pub fn capture_upgrade_snapshot(
         state_before: state.clone(),
         compose_files,
         runtime_symlink_target,
+        paseo_pairing_file,
         inplace_container: None,
         rolled_back: false,
     };

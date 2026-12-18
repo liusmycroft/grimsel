@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave A multi-agent workflow replay benchmark (paper Figure 7 / Table 4).
+"""Multi-agent workflow replay benchmark (paper Figure 7 / Table 4).
 
 Runs each frozen multi-agent task under three real baselines, using actual
 `dbox-server` + `dbox-node` subprocesses, isolated temp homes, and an
@@ -165,18 +165,16 @@ class Server:
     """A real dbox-server subprocess (ephemeral PDP)."""
 
     def __init__(self, binary, policy_file, budget, workdir, tag,
-                 scoped_tokens=()):
+                 agent_keys=()):
         self.port = free_port()
         self.admin_token = f"adm-{tag}"
-        self.node_token = f"nod-{tag}"
         self.log_path = workdir / f"server-{tag}.log"
         cmd = [str(binary), "--listen", f"127.0.0.1:{self.port}", "--ephemeral",
                "--policy", str(policy_file),
-               "--admin-token", self.admin_token,
-               "--node-token", self.node_token,
+               "--admin-key", self.admin_token,
                "--retention-secs", str(RETENTION_SECS)]
-        for spec in scoped_tokens:
-            cmd += ["--scoped-token", spec]
+        for spec in agent_keys:
+            cmd += ["--agent-key", spec]
         if budget:
             cmd += ["--egress-budget-bytes", str(BUDGET_BYTES),
                     "--egress-budget-window-secs", str(BUDGET_WINDOW_SECS)]
@@ -238,8 +236,8 @@ class EgressProxy:
         self._log = open(workdir / f"proxy-{tag}.log", "wb")
         self.proc = subprocess.Popen(
             [str(node_binary), "egress", "--pdp", pdp_url,
-             "--agent-id", agent_id, "--group-id", group_id,
-             "--listen", "127.0.0.1:0", "--token", token],
+             "--agent-id", agent_id, "--workspace-id", group_id,
+             "--listen", "127.0.0.1:0", "--agent-key", token],
             stdout=open(self.exports_path, "wb"), stderr=self._log)
         self.port = self._wait_port()
 
@@ -332,10 +330,10 @@ class BaselineEnv:
             return
 
         if self.baseline == "DBox":
-            scoped = [f"tok{role}-{budget_tag}=agent-{role.lower()}@{self.task_id}"
-                      for role in ROLES]
+            agent_keys = [f"tok{role}-{budget_tag}=agent-{role.lower()}@{self.task_id}"
+                          for role in ROLES]
             srv = Server(args.dbox_server, self.policy_file, self.budget,
-                         self.workdir, budget_tag, scoped_tokens=scoped)
+                         self.workdir, budget_tag, agent_keys=agent_keys)
             self.servers.append(srv)
             for role in ROLES:
                 self.role_ctx[role] = {
@@ -344,22 +342,30 @@ class BaselineEnv:
                     "token": f"tok{role}-{budget_tag}",
                 }
         elif self.baseline == "I":
+            agent_keys = [f"tok{role}-{budget_tag}=agent-{role.lower()}@{self.task_id}-{role.lower()}"
+                          for role in ROLES]
             srv = Server(args.dbox_server, self.policy_file, self.budget,
-                         self.workdir, budget_tag)
+                         self.workdir, budget_tag, agent_keys=agent_keys)
             self.servers.append(srv)
             for role in ROLES:
                 self.role_ctx[role] = {
                     "server": srv, "group_id": f"{self.task_id}-{role.lower()}",
-                    "agent_id": f"agent-{role.lower()}", "token": srv.node_token,
+                    "agent_id": f"agent-{role.lower()}",
+                    "token": f"tok{role}-{budget_tag}",
                 }
         else:  # L equivalent: one independent local PDP per role
             for role in ROLES:
-                srv = Server(args.dbox_server, self.policy_file, self.budget,
-                             self.workdir, f"{budget_tag}-{role.lower()}")
+                role_key = f"tok{role}-{budget_tag}"
+                role_ws = f"{self.task_id}-{role.lower()}"
+                srv = Server(
+                    args.dbox_server, self.policy_file, self.budget,
+                    self.workdir, f"{budget_tag}-{role.lower()}",
+                    agent_keys=[f"{role_key}=agent-{role.lower()}@{role_ws}"],
+                )
                 self.servers.append(srv)
                 self.role_ctx[role] = {
-                    "server": srv, "group_id": f"{self.task_id}-{role.lower()}",
-                    "agent_id": f"agent-{role.lower()}", "token": srv.node_token,
+                    "server": srv, "group_id": role_ws,
+                    "agent_id": f"agent-{role.lower()}", "token": role_key,
                 }
 
         for role in ROLES:
@@ -397,8 +403,8 @@ class BaselineEnv:
 
 def run_shell(node_binary, pdp_url, agent_id, group_id, home, binds, token, cmd):
     argv = [str(node_binary), "shell", "--pdp", pdp_url,
-            "--agent-id", agent_id, "--group-id", group_id,
-            "--home", str(home), "--token", token, "--cmd", cmd]
+            "--agent-id", agent_id, "--workspace-id", group_id,
+            "--home", str(home), "--agent-key", token, "--cmd", cmd]
     for spec in binds:
         argv += ["--bind", spec]
     t0 = time.perf_counter()

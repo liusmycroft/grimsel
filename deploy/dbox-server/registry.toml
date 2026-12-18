@@ -1,0 +1,106 @@
+# Grimsel unified two-block World Registry ([[agents]] and [[resources]], plus optional [roles]).
+# Declares objective facts only; all authorization and sink flow decisions live in policies/*.dw.
+
+[roles]
+coder = ["reviewer"]
+reviewer = []
+deliverer = []
+env-redactor = []
+mcp-admin = []
+
+[[agents]]
+id = "agent-coder-1"
+roles = ["coder"]
+endpoint = "coder-1.internal:8443"
+
+[[agents]]
+id = "agent-reviewer-1"
+roles = ["reviewer"]
+
+[[agents]]
+id = "agent-deliverer-1"
+roles = ["deliverer"]
+
+[[agents]]
+id = "redactor"
+roles = ["env-redactor"]
+require_delegation = false
+
+[[agents]]
+id = "agent-prod-auditor"
+workspaces = { "prod-service" = ["reviewer"] }
+
+# Wildcard fallback entries for dynamically named OpenHands and Paseo agents.
+# Exact agent IDs always take precedence; wildcard entries grant effective_roles only
+# (never direct_roles) and cannot bind endpoints.
+[[agents]]
+id = "oh-agent-server-*"
+roles = ["coder"]
+require_delegation = false
+
+[[agents]]
+id = "paseo-grimsel-*"
+roles = ["coder"]
+require_delegation = false
+
+[[resources]]
+id = "env-secrets"
+match = ["fs:/**/.env", "fs:/**/.env.*", "fs:~/**/.env", "fs:~/**/.env.*"]
+tags = ["secret:env:prod"]
+
+[[resources]]
+id = "pii-files"
+match = ["fs:/workspace/pii/**", "fs:~/proj/pii/**"]
+tags = ["secret:pii:customer"]
+
+[[resources]]
+id = "outbox"
+match = ["fs:/workspace/outbox/**", "fs:~/proj/outbox/**"]
+tags = ["res:outbox"]
+
+[[resources]]
+id = "prod-migrations"
+match = ["fs:/workspace/migrations/**"]
+tags = ["res:migrations", "res:db-schema"]
+
+[[resources]]
+id = "vault"
+match = ["http:vault.internal/**", "net:vault.internal"]
+tags = ["res:vault"]
+
+[[resources]]
+id = "internal-net"
+match = ["http:*.internal/**", "http:POST api.internal/v1/**"]
+tags = ["res:internal-net"]
+
+[[resources]]
+id = "untrusted-web"
+match = ["http:untrusted.example/**"]
+tags = ["untrusted:web"]
+
+[[resources]]
+id = "issues-mcp"
+match = ["mcp:issues-mcp"]
+tags = ["untrusted:mcp:issues"]
+
+[[resources]]
+id = "docs-mcp"
+match = ["mcp:docs-mcp"]
+tags = ["untrusted:mcp:docs"]
+
+[[resources]]
+id = "prod-pay-mcp"
+match = ["mcp:prod-pay"]
+tags = ["res:restricted-mcp", "untrusted:mcp:prod-pay"]
+
+[[resources]]
+id = "shared-kv"
+match = ["http:kv.internal/**", "net:kv.internal", "http:git.internal/**", "net:git.internal"]
+tags = ["res:shared-store"]
+shared = true
+
+[[resources]]
+id = "task-status"
+match = ["channel:task-status"]
+enum_values = ["pending", "success", "failed"]
+max_bits = 8

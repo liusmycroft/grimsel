@@ -4,6 +4,7 @@ import type { GrimselApiClient } from '../../lib/apiClient';
 import {
   aggregateEnvOutcomesVerdict,
   deriveGreenlightVerdict,
+  normalizeGreenlightVerdict,
   resolveWitnessOldNewVerdicts,
 } from '../../lib/format';
 import type {
@@ -14,25 +15,50 @@ import type {
   EnvComparisonOutcome,
   HealthCheckEntry,
   HealthChecksReport,
+  LiveHealthCheckEntry,
   PolicyHistorySummary,
   TraceWitness,
 } from '../../types/api';
 import { DecisionBadge, GreenlightBadge } from '../common/StatusBadge';
 import { JobProgressBar } from './JobProgressBar';
 
+function isLiveHealthCheckEntry(entry: HealthCheckEntry): entry is LiveHealthCheckEntry {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    'outcome' in entry &&
+    typeof entry.outcome === 'object' &&
+    entry.outcome !== null &&
+    'status' in entry.outcome
+  );
+}
+
 function isDirectCheckOutcome(entry: HealthCheckEntry): entry is CheckOutcome {
   return (
     typeof entry === 'object' &&
     entry !== null &&
     'status' in entry &&
-    !('env_outcomes' in entry)
+    !('env_outcomes' in entry) &&
+    !('outcome' in entry)
   );
 }
 
-function extractHealthOutcomes(entry: HealthCheckEntry): {
+export function extractHealthOutcomes(entry: HealthCheckEntry): {
   outcomes: EnvComparisonOutcome[];
   explicitVerdict?: ReturnType<typeof deriveGreenlightVerdict>;
 } {
+  if (isLiveHealthCheckEntry(entry)) {
+    return {
+      outcomes: [
+        {
+          env: { principal: 'All', action: 'All', resource: 'All' },
+          outcome: entry.outcome,
+          verdict: entry.verdict,
+        },
+      ],
+      explicitVerdict: entry.verdict,
+    };
+  }
   if (isDirectCheckOutcome(entry)) {
     return {
       outcomes: [
@@ -45,7 +71,7 @@ function extractHealthOutcomes(entry: HealthCheckEntry): {
   }
   return {
     outcomes: entry.env_outcomes || [],
-    explicitVerdict: entry.verdict,
+    explicitVerdict: normalizeGreenlightVerdict(entry.verdict),
   };
 }
 
@@ -203,12 +229,12 @@ export function NoNewAccessView({
   const [switchAt, setSwitchAt] = useState(1);
   const [allowBoundedBmc, setAllowBoundedBmc] = useState(false);
 
-  // Historical baseline selector ([m-03])
+  // Historical baseline selector
   const [historyList, setHistoryList] = useState<PolicyHistorySummary[]>([]);
   const [selectedBaselineGen, setSelectedBaselineGen] = useState<'live' | number>('live');
   const [historicalBaselineSource, setHistoricalBaselineSource] = useState<string | null>(null);
 
-  // Separate access_policy input for check_disjoint ([m-03])
+  // Separate access_policy input for check_disjoint
   const [disjointAccessPolicy, setDisjointAccessPolicy] = useState(
     'permit (principal, action == Box::Action::"shell:spawn", resource);',
   );
@@ -262,6 +288,9 @@ export function NoNewAccessView({
       ? baselineSource
       : historicalBaselineSource ?? baselineSource;
 
+  const effectiveUpdateMode: 'live' | 'cold' =
+    checkKind === 'check_disjoint' ? 'cold' : updateMode;
+
   const runCheck = async () => {
     abortRef.current?.abort();
     setError(null);
@@ -278,8 +307,8 @@ export function NoNewAccessView({
             : undefined,
         access_policy: checkKind === 'check_disjoint' ? disjointAccessPolicy : undefined,
         options: {
-          update_mode: updateMode,
-          switch_at: switchAt,
+          update_mode: effectiveUpdateMode,
+          ...(effectiveUpdateMode === 'live' ? { switch_at: switchAt } : {}),
           max_history_k: 8,
           allow_bounded_bmc: allowBoundedBmc,
         },
@@ -344,7 +373,13 @@ export function NoNewAccessView({
             <select
               aria-label="门禁类型"
               value={checkKind}
-              onChange={(e) => setCheckKind(e.target.value as typeof checkKind)}
+              onChange={(e) => {
+                const nextKind = e.target.value as typeof checkKind;
+                setCheckKind(nextKind);
+                if (nextKind === 'check_disjoint') {
+                  setUpdateMode('cold');
+                }
+              }}
               className="rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
             >
               <option value="check_no_new_access">check_no_new_access（无扩权门禁）</option>
@@ -384,9 +419,15 @@ export function NoNewAccessView({
                 <div className="inline-flex rounded border border-slate-200 bg-slate-50 p-0.5">
                   <button
                     type="button"
+                    disabled={checkKind === 'check_disjoint'}
+                    title={
+                      checkKind === 'check_disjoint'
+                        ? 'check_disjoint 仅支持 ColdStart 模式'
+                        : undefined
+                    }
                     onClick={() => setUpdateMode('live')}
-                    className={`rounded px-2.5 py-1 text-xs font-medium ${
-                      updateMode === 'live'
+                    className={`rounded px-2.5 py-1 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45 ${
+                      effectiveUpdateMode === 'live'
                         ? 'bg-slate-900 text-white'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
@@ -397,7 +438,7 @@ export function NoNewAccessView({
                     type="button"
                     onClick={() => setUpdateMode('cold')}
                     className={`rounded px-2.5 py-1 text-xs font-medium ${
-                      updateMode === 'cold'
+                      effectiveUpdateMode === 'cold'
                         ? 'bg-slate-900 text-white'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
@@ -406,7 +447,7 @@ export function NoNewAccessView({
                   </button>
                 </div>
 
-                {updateMode === 'live' && (
+                {effectiveUpdateMode === 'live' && (
                   <label className="inline-flex items-center gap-1.5 text-slate-600">
                     <span>switch_at:</span>
                     <input
@@ -488,6 +529,23 @@ export function NoNewAccessView({
         </div>
       )}
 
+      {job?.warnings && job.warnings.length > 0 && (
+        <div
+          data-testid="analyzer-job-warnings"
+          className="space-y-1 rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-950"
+        >
+          <div className="flex items-center gap-1.5 font-semibold">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+            分析器告警 ({job.warnings.length})
+          </div>
+          <ul className="list-disc space-y-0.5 pl-5 text-[11px]">
+            {job.warnings.map((w, idx) => (
+              <li key={idx}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {/* Comparison Report */}
       {cmpReport && overallVerdict && (
         <div className="space-y-3">
@@ -506,6 +564,18 @@ export function NoNewAccessView({
                   总裁决结论（AWS Greenlight 6 态）
                 </span>
                 <GreenlightBadge verdict={overallVerdict} />
+                {job?.gate_passed != null && (
+                  <span
+                    data-testid="analyzer-gate-passed"
+                    className={`rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                      job.gate_passed
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                        : 'border-rose-300 bg-rose-50 text-rose-800'
+                    }`}
+                  >
+                    {job.gate_passed ? '门禁通过 (gate_passed=true)' : '门禁阻断 (gate_passed=false)'}
+                  </span>
+                )}
               </div>
               {overallVerdict === 'inconclusive' && (
                 <p className="flex items-center gap-1.5 text-xs font-medium text-amber-950">
@@ -517,6 +587,7 @@ export function NoNewAccessView({
             <div className="font-mono text-xs text-slate-600">
               覆盖环境: {cmpReport.env_outcomes.length} · passed={String(cmpReport.passed)} ·
               inconclusive={String(cmpReport.inconclusive)}
+              {job?.effective_schedule ? ` · schedule=${job.effective_schedule}` : ''}
             </div>
           </div>
 
@@ -577,7 +648,7 @@ export function NoNewAccessView({
         </div>
       )}
 
-      {/* Health Checks Report (supports both direct CheckOutcome and wrapped env_outcomes) */}
+      {/* Health Checks Report (primary { outcome, verdict } wire format with legacy fallbacks) */}
       {healthReport && (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
           {(

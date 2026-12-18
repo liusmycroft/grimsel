@@ -1,0 +1,35 @@
+// Layer 1 (role): Read-only code inspection permissions for the "reviewer" role.
+// Cedar is default-deny, so omitting write/delete/network permits keeps pure reviewers
+// strictly read-only while letting child roles (such as "coder") inherit inspection access cleanly.
+
+@id("role_reviewer_fs_read")
+@description("Allow reviewer principals to read home-folded and workspace files; host credential stores remain blocked by global_deny_host_secrets.")
+permit (
+    principal in Box::Role::"reviewer",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "~" ||
+    context.input.path like "~/*" ||
+    context.input.path == "/workspace" ||
+    context.input.path like "/workspace/*"
+};
+
+@id("role_reviewer_git_readonly")
+@description("Allow reviewer principals to run read-only git inspection subcommands (status, diff, log).")
+permit (
+    principal in Box::Role::"reviewer",
+    action in [
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+)
+when {
+    context.input.program == "git" &&
+    context.input has arg1 &&
+    (context.input.arg1 == "status" ||
+     context.input.arg1 == "diff" ||
+     context.input.arg1 == "log")
+};

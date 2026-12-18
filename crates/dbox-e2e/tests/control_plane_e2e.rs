@@ -19,7 +19,7 @@ use dbox_proto::{
 use dbox_server::{
     AuthConfig, ControlPlaneConfig, DelegationConfig, EgressBudgetConfig, HttpOptions, PdpConfig,
     PdpService, RetentionConfig, RuntimeOptions, SecurityConfig, build_router_with_options,
-    export_schemas, parse_ifc_config_toml,
+    export_schemas, parse_registry_config_toml,
 };
 use dogwood_language::{IdSource, ParsedPolicySet, PolicySchema, ServiceSchema, Validator};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -28,7 +28,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 const DELEGATION_AND_IFC_POLICY: &str = include_str!("../../../examples/delegation_and_ifc.dw");
-const IFC_CONFIG_TOML: &str = include_str!("../../../examples/ifc_config.toml");
+const REGISTRY_TOML: &str = include_str!("../../../examples/registry.toml");
 
 const BASE_ALLOW_POLICY: &str = r#"
 @id("allow_fs_read")
@@ -235,10 +235,9 @@ fn shell_exec_req(agent: &str, group: &str, req_id: &str) -> serde_json::Value {
 async fn audit_decisions_survive_event_retention_truncation_restart_and_fail_closed() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("dbox-pdp.redb");
-    let ifc = parse_ifc_config_toml(IFC_CONFIG_TOML).expect("parse ifc config");
+    let registry = parse_registry_config_toml(REGISTRY_TOML).expect("parse registry config");
     let auth = AuthConfig {
         admin_token: Some("adm-audit".to_string()),
-        node_token: None,
         scoped_tokens: Vec::new(),
     };
 
@@ -257,7 +256,10 @@ async fn audit_decisions_survive_event_retention_truncation_restart_and_fail_clo
             "k1",
             b"audit-test-deleg-secret-key".to_vec(),
         )),
-        ifc: Some(ifc.clone()),
+        registry: Some(registry.clone()),
+        legacy_sources: Vec::new(),
+        runtime_controls: None,
+        ifc_enabled: true,
         approval_key: None,
     };
 
@@ -420,8 +422,8 @@ async fn audit_decisions_survive_event_retention_truncation_restart_and_fail_clo
         deny_rec
             .determining_policies
             .iter()
-            .any(|p| p == "ifc_sink_flow_control"),
-        "expected ifc_sink_flow_control, got {:?}",
+            .any(|p| p == "global_ifc_conf_egress_guard"),
+        "expected global_ifc_conf_egress_guard, got {:?}",
         deny_rec.determining_policies
     );
     let taints = deny_rec
@@ -433,13 +435,20 @@ async fn audit_decisions_survive_event_retention_truncation_restart_and_fail_clo
         "expected secret:env in conf, got {:?}",
         taints.conf
     );
-    assert!(!taints.flow_ok);
+    assert!(
+        taints
+            .payload_conf_classes
+            .iter()
+            .any(|c| c == "secret:env"),
+        "expected secret:env in payload_conf_classes, got {:?}",
+        taints.payload_conf_classes
+    );
 
     // Filter by policy_id also works.
     let (st, by_pol_v) = send_json_http(
         addr2,
         "GET",
-        "/v1/audit/decisions?policy_id=ifc_sink_flow_control",
+        "/v1/audit/decisions?policy_id=global_ifc_conf_egress_guard",
         Some("adm-audit"),
         None,
     )
@@ -455,7 +464,6 @@ async fn audit_decisions_survive_event_retention_truncation_restart_and_fail_clo
 async fn audit_stream_pushes_deny_sse_within_one_second() {
     let auth = AuthConfig {
         admin_token: Some("adm-sse".to_string()),
-        node_token: None,
         scoped_tokens: Vec::new(),
     };
     let (addr, svc, handle, tx) = spawn_server(
@@ -608,7 +616,6 @@ async fn dynamic_token_heartbeat_agents_quarantine_and_revocation_lifecycle() {
     let db_path = dir.path().join("lifecycle.redb");
     let auth = AuthConfig {
         admin_token: Some("adm-life".to_string()),
-        node_token: None,
         scoped_tokens: Vec::new(),
     };
     let make_cfg = || PdpConfig {
@@ -623,7 +630,10 @@ async fn dynamic_token_heartbeat_agents_quarantine_and_revocation_lifecycle() {
             "k1",
             b"life-test-deleg-secret-key".to_vec(),
         )),
-        ifc: None,
+        registry: None,
+        legacy_sources: Vec::new(),
+        runtime_controls: None,
+        ifc_enabled: false,
         approval_key: None,
     };
 
@@ -641,8 +651,10 @@ async fn dynamic_token_heartbeat_agents_quarantine_and_revocation_lifecycle() {
         agent_id: "agent-box-1".to_string(),
         group_id: "team-dev".to_string(),
         ambient: true,
+        require_delegation: None,
         ttl_secs: Some(86_400),
         note: Some("openhands-conv-88".to_string()),
+        roles: Vec::new(),
     };
     let (st, v) = send_json_http(
         addr,
@@ -654,8 +666,8 @@ async fn dynamic_token_heartbeat_agents_quarantine_and_revocation_lifecycle() {
     .await;
     assert_eq!(st, 200);
     let created: CreateTokenResponse = serde_json::from_value(v).unwrap();
-    assert!(created.token_id.starts_with("tok_"));
-    assert!(created.token.starts_with("dwt_"));
+    assert!(created.token_id.starts_with("key_"));
+    assert!(created.token.starts_with(concat!("grk_", "agt_")));
     assert!(created.expires_at_ns.is_some());
 
     // Verify GET /v1/tokens never leaks plaintext secret.
@@ -679,6 +691,7 @@ async fn dynamic_token_heartbeat_agents_quarantine_and_revocation_lifecycle() {
         client.send_heartbeat(&HeartbeatRequest {
             agent_id: "agent-box-1".to_string(),
             group_id: "team-dev".to_string(),
+            instance_id: None,
             mode: "grimsel-box".to_string(),
             host: Some("pod-03".to_string()),
             pid: Some(4242),
@@ -823,8 +836,10 @@ async fn dynamic_token_heartbeat_agents_quarantine_and_revocation_lifecycle() {
         agent_id: "svc-high-priv".to_string(),
         group_id: "team-dev".to_string(),
         ambient: false,
+        require_delegation: None,
         ttl_secs: Some(3600),
         note: Some("service-agent".to_string()),
+        roles: Vec::new(),
     };
     let (st, na_v) = send_json_http(
         addr,
@@ -881,17 +896,17 @@ async fn dynamic_token_heartbeat_agents_quarantine_and_revocation_lifecycle() {
     let still_denied: DecideResponse = serde_json::from_value(v).unwrap();
     assert_eq!(still_denied.decision, DecisionKind::Deny);
 
-    // Unquarantine via existing POST /v1/agent/{id}/risk/reset -> allowed again!
+    // Unquarantine via DELETE /v1/agent/{id}/quarantine -> allowed again!
     let (st, r_v) = send_json_http(
         addr2,
-        "POST",
-        "/v1/agent/agent-box-1/risk/reset",
+        "DELETE",
+        "/v1/agent/agent-box-1/quarantine",
         Some("adm-life"),
         None,
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(r_v["reset"], true);
+    assert_eq!(r_v["quarantined"], false);
 
     let (st, v) = send_json_http(
         addr2,
@@ -950,7 +965,6 @@ async fn policy_cas_validate_replay_diff_history_and_rollback_persist_across_res
     let db_path = dir.path().join("policy-ops.redb");
     let auth = AuthConfig {
         admin_token: Some("adm-pol".to_string()),
-        node_token: None,
         scoped_tokens: Vec::new(),
     };
     let make_cfg = || PdpConfig {
@@ -1204,7 +1218,6 @@ async fn policy_cas_validate_replay_diff_history_and_rollback_persist_across_res
 async fn schema_export_validates_with_dogwood_and_cors_preflight_succeeds() {
     let auth = AuthConfig {
         admin_token: Some("adm-schema".to_string()),
-        node_token: None,
         scoped_tokens: Vec::new(),
     };
     let http_opts = HttpOptions {
@@ -1339,7 +1352,6 @@ async fn override_policy_startup_archives_history_truncates_to_limit_and_allows_
     let db_path = dir.path().join("override-history.redb");
     let auth = AuthConfig {
         admin_token: Some("adm-ovr".to_string()),
-        node_token: None,
         scoped_tokens: Vec::new(),
     };
     let make_cfg = |policy: &str, override_policy: bool| PdpConfig {
@@ -1555,10 +1567,9 @@ async fn override_policy_startup_archives_history_truncates_to_limit_and_allows_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn validate_policies_replay_diff_has_zero_side_effects_on_live_state() {
-    let ifc = parse_ifc_config_toml(IFC_CONFIG_TOML).expect("parse ifc config");
+    let registry = parse_registry_config_toml(REGISTRY_TOML).expect("parse registry config");
     let auth = AuthConfig {
         admin_token: Some("adm-dry".to_string()),
-        node_token: None,
         scoped_tokens: Vec::new(),
     };
     let (addr, svc, handle, tx) = spawn_server(
@@ -1574,7 +1585,10 @@ async fn validate_policies_replay_diff_has_zero_side_effects_on_live_state() {
         },
         SecurityConfig {
             delegation: None,
-            ifc: Some(ifc),
+            registry: Some(registry),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: None,
         },
         ControlPlaneConfig::default(),
@@ -1686,7 +1700,6 @@ async fn validate_policies_replay_diff_has_zero_side_effects_on_live_state() {
 async fn audit_stream_resumes_from_last_event_id_and_emits_explicit_lagged_frame() {
     let auth = AuthConfig {
         admin_token: Some("adm-sse".to_string()),
-        node_token: None,
         scoped_tokens: Vec::new(),
     };
     let (addr, svc, handle, tx) = spawn_server(
@@ -1912,7 +1925,6 @@ async fn path_param_json_errors_and_security_boundary_regressions() {
     let db_path = dir.path().join("sec-reg.redb");
     let auth = AuthConfig {
         admin_token: Some("adm-sec".to_string()),
-        node_token: None,
         scoped_tokens: Vec::new(),
     };
     let make_cfg = || PdpConfig {
@@ -1927,7 +1939,10 @@ async fn path_param_json_errors_and_security_boundary_regressions() {
             "k1",
             b"sec-reg-delegation-secret-key".to_vec(),
         )),
-        ifc: None,
+        registry: None,
+        legacy_sources: Vec::new(),
+        runtime_controls: None,
+        ifc_enabled: false,
         approval_key: None,
     };
 
@@ -1971,8 +1986,10 @@ async fn path_param_json_errors_and_security_boundary_regressions() {
                 agent_id: "svc-strict".to_string(),
                 group_id: "group-1".to_string(),
                 ambient: false,
+                require_delegation: None,
                 ttl_secs: Some(3600),
                 note: Some("non-ambient-test".to_string()),
+                roles: Vec::new(),
             })
             .unwrap(),
         ),
@@ -2045,7 +2062,7 @@ async fn path_param_json_errors_and_security_boundary_regressions() {
     let req_with_deleg = DecideRequest::with_envelope(
         event_to_json(&ev),
         RequestEnvelope {
-            delegation: Some(deleg.token),
+            delegation_permit: Some(deleg.token),
             ..RequestEnvelope::default()
         },
     );
@@ -2072,8 +2089,10 @@ async fn path_param_json_errors_and_security_boundary_regressions() {
                 agent_id: "agent-g1".to_string(),
                 group_id: "group-1".to_string(),
                 ambient: true,
+                require_delegation: None,
                 ttl_secs: Some(3600),
                 note: Some("group-1-scoped".to_string()),
+                roles: Vec::new(),
             })
             .unwrap(),
         ),
@@ -2279,7 +2298,6 @@ async fn path_param_json_errors_and_security_boundary_regressions() {
 async fn concurrent_decides_stream_all_audit_ids_in_strict_order_without_gaps() {
     let auth = AuthConfig {
         admin_token: Some("adm-conc".to_string()),
-        node_token: None,
         scoped_tokens: Vec::new(),
     };
     let (addr, svc, handle, tx) = spawn_server(

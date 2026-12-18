@@ -10,7 +10,8 @@ import {
   GrimselApiError,
   type GrimselClient,
   type GrimselClientOptions,
-  type GrimselTokenInfo,
+  type GrimselKeyInfo,
+  type RegistryAgentEntry,
 } from "./grimselClient";
 
 export type TrackedEntityKind = "agent" | "terminal" | "command";
@@ -28,6 +29,7 @@ export interface TrackedTokenRecord {
   conversationId: string;
   boxDir: string;
   ambient: boolean;
+  roles?: string[];
   createdAtNs: number;
   expiresAtNs: number | null;
   note: string;
@@ -43,6 +45,20 @@ export interface EnsureAgentTokenParams {
   conversationId: string;
   boxDir: string;
   ambient: boolean;
+  roles?: string[];
+  /**
+   * Whether to check and enroll missing dynamic agents in the World Registry on launch.
+   * Defaults to `true` for foreground launches and MUST be `false` for background key renewal
+   * so renewal never modifies operator-managed registry entries.
+   */
+  enrollRegistry?: boolean;
+  /**
+   * Whether to immediately revoke still-unexpired superseded keys after minting a replacement.
+   * Defaults to `false` (non-destructive overlap renewal) for all ordinary launches, reopens,
+   * and background renewals so live running sandbox processes keep operating until natural TTL expiry.
+   * Set to `true` only for explicit administrative invalidation.
+   */
+  revokeSuperseded?: boolean;
   ttlSecs: number;
   stateRoot: string;
 }
@@ -133,6 +149,107 @@ const TOKEN_MAP_FILENAME = ".paseo-token-map.json";
 const DEFAULT_RUNTIME_CONFIG_DIR = "/tmp/grimsel-box-paseo-configs";
 const DEFAULT_RENEWAL_LEAD_MS = 10 * 60 * 1000;
 const NS_PER_MS = 1_000_000;
+
+export type RegistryCoverage =
+  | { kind: "exact"; entry: RegistryAgentEntry; created?: boolean }
+  | { kind: "wildcard"; entry: RegistryAgentEntry }
+  | { kind: "none" };
+
+/**
+ * Evaluates whether `agentId` is already covered by an exact or prefix-wildcard entry in
+ * the World Registry (matching dbox-proto exact-first resolution semantics).
+ */
+export function findRegistryAgentCoverage(
+  agents: readonly RegistryAgentEntry[],
+  agentId: string,
+): RegistryCoverage {
+  const exact = agents.find((entry) => entry.id === agentId);
+  if (exact) {
+    return { kind: "exact", entry: exact };
+  }
+  const wildcard = agents.find(
+    (entry) =>
+      entry.id.length > 1 &&
+      entry.id.endsWith("*") &&
+      agentId.startsWith(entry.id.slice(0, -1)),
+  );
+  if (wildcard) {
+    return { kind: "wildcard", entry: wildcard };
+  }
+  return { kind: "none" };
+}
+
+/**
+ * Separates first-time dynamic agent enrollment from key minting/renewal:
+ * - Never overwrites an existing exact operator-managed entry.
+ * - Prefers an existing matching wildcard fallback (e.g. `paseo-grimsel-*`) without creating a shadow exact entry.
+ * - Only creates a new entry when neither exact nor wildcard covers `agentId`, passing `expected_generation` when known.
+ */
+async function ensureAgentRegistryEnrollment(
+  client: GrimselClient,
+  params: {
+    agentId: string;
+    workspaceId: string;
+    roles: string[];
+  },
+): Promise<RegistryCoverage | null> {
+  if (typeof client.listRegistryAgents !== "function") {
+    return null;
+  }
+
+  const agents = await client.listRegistryAgents();
+  if (agents === null) {
+    // Legacy server without /v1/registry/agents endpoint.
+    return null;
+  }
+
+  const coverage = findRegistryAgentCoverage(agents, params.agentId);
+  if (coverage.kind === "exact" || coverage.kind === "wildcard") {
+    return coverage;
+  }
+
+  if (typeof client.upsertRegistryAgent !== "function") {
+    return coverage;
+  }
+
+  let expectedGeneration: number | undefined;
+  if (typeof client.getRegistry === "function") {
+    const snapshot = await client.getRegistry();
+    if (snapshot) {
+      const freshCoverage = findRegistryAgentCoverage(snapshot.agents, params.agentId);
+      if (freshCoverage.kind === "exact" || freshCoverage.kind === "wildcard") {
+        return freshCoverage;
+      }
+      expectedGeneration = snapshot.generation;
+    }
+  }
+
+  try {
+    await client.upsertRegistryAgent(params.agentId, params.workspaceId, params.roles, {
+      expectedGeneration,
+    });
+    return {
+      kind: "exact",
+      created: true,
+      entry: {
+        id: params.agentId,
+        workspace: params.workspaceId,
+        roles: params.roles,
+      },
+    };
+  } catch (err) {
+    if (err instanceof GrimselApiError && err.status === 409) {
+      const refreshed = await client.listRegistryAgents();
+      if (refreshed !== null) {
+        const afterConflict = findRegistryAgentCoverage(refreshed, params.agentId);
+        if (afterConflict.kind === "exact" || afterConflict.kind === "wildcard") {
+          return afterConflict;
+        }
+      }
+    }
+    throw err;
+  }
+}
 
 function sanitizeNoteToken(raw: string): string {
   return raw.trim().replace(/\s+/g, "_");
@@ -267,26 +384,64 @@ export function matchesEntityConfigFilename(filename: string, entityId: string):
   return pattern.test(filename);
 }
 
-function isRecordShape(raw: unknown): raw is TrackedTokenRecord {
+function normalizePersistedRecord(raw: unknown): TrackedTokenRecord | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    return false;
+    return null;
   }
   const obj = raw as Record<string, unknown>;
-  return (
-    typeof obj.key === "string" &&
-    (obj.kind === "agent" || obj.kind === "terminal" || obj.kind === "command") &&
-    typeof obj.entityId === "string" &&
-    typeof obj.tokenId === "string" &&
-    typeof obj.grimselAgentId === "string" &&
-    typeof obj.groupId === "string" &&
-    typeof obj.conversationId === "string" &&
-    typeof obj.boxDir === "string" &&
-    typeof obj.ambient === "boolean" &&
-    typeof obj.createdAtNs === "number" &&
-    (obj.expiresAtNs === null || typeof obj.expiresAtNs === "number") &&
-    typeof obj.note === "string" &&
-    (obj.pendingRevoke === undefined || typeof obj.pendingRevoke === "boolean")
-  );
+  const tokenId =
+    typeof obj.tokenId === "string"
+      ? obj.tokenId
+      : typeof obj.keyId === "string"
+        ? obj.keyId
+        : null;
+  const groupId =
+    typeof obj.groupId === "string"
+      ? obj.groupId
+      : typeof obj.workspaceId === "string"
+        ? obj.workspaceId
+        : null;
+  const ambient =
+    typeof obj.ambient === "boolean"
+      ? obj.ambient
+      : typeof obj.requireDelegation === "boolean"
+        ? !obj.requireDelegation
+        : null;
+  if (
+    typeof obj.key !== "string" ||
+    (obj.kind !== "agent" && obj.kind !== "terminal" && obj.kind !== "command") ||
+    typeof obj.entityId !== "string" ||
+    tokenId === null ||
+    typeof obj.grimselAgentId !== "string" ||
+    groupId === null ||
+    typeof obj.conversationId !== "string" ||
+    typeof obj.boxDir !== "string" ||
+    ambient === null ||
+    typeof obj.createdAtNs !== "number" ||
+    (obj.expiresAtNs !== null && typeof obj.expiresAtNs !== "number") ||
+    typeof obj.note !== "string" ||
+    (obj.pendingRevoke !== undefined && typeof obj.pendingRevoke !== "boolean")
+  ) {
+    return null;
+  }
+  return {
+    key: obj.key,
+    kind: obj.kind,
+    entityId: obj.entityId,
+    ...(typeof obj.paseoAgentId === "string" ? { paseoAgentId: obj.paseoAgentId } : {}),
+    workspaceId: typeof obj.workspaceId === "string" ? obj.workspaceId : null,
+    ...(typeof obj.provider === "string" ? { provider: obj.provider } : {}),
+    tokenId,
+    grimselAgentId: obj.grimselAgentId,
+    groupId,
+    conversationId: obj.conversationId,
+    boxDir: obj.boxDir,
+    ambient,
+    createdAtNs: obj.createdAtNs,
+    expiresAtNs: obj.expiresAtNs,
+    note: obj.note,
+    ...(obj.pendingRevoke ? { pendingRevoke: true } : {}),
+  };
 }
 
 export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
@@ -303,7 +458,7 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
 
   // Map from tokenId -> non-secret TrackedTokenRecord
   const recordsByTokenId = new Map<string, TrackedTokenRecord>();
-  // Ephemeral in-memory only map: tokenId -> plaintext ScopedToken (NEVER persisted or logged!)
+  // Ephemeral in-memory only map: tokenId -> plaintext Agent Key (NEVER persisted or logged!)
   const ephemeralSecrets = new Map<string, string>();
   let activeStateRoot: string | null = options.initialStateRoot
     ? path.resolve(options.initialStateRoot)
@@ -435,8 +590,9 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
         Array.isArray((parsed as PersistedTokenMapFile).records)
       ) {
         for (const item of (parsed as PersistedTokenMapFile).records) {
-          if (isRecordShape(item) && !recordsByTokenId.has(item.tokenId)) {
-            recordsByTokenId.set(item.tokenId, item);
+          const normalized = normalizePersistedRecord(item);
+          if (normalized && !recordsByTokenId.has(normalized.tokenId)) {
+            recordsByTokenId.set(normalized.tokenId, normalized);
           }
         }
       }
@@ -453,7 +609,7 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
   };
 
   const buildRecordFromServerInfo = (
-    infoItem: GrimselTokenInfo,
+    infoItem: GrimselKeyInfo,
     parsedNote: ParsedPaseoNote,
     stateRoot: string,
     pendingRevoke?: boolean,
@@ -461,7 +617,7 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
     const key =
       parsedNote.kind === "agent"
         ? `agent:${parsedNote.entityId}`
-        : `${parsedNote.kind}:${parsedNote.entityId}:${infoItem.token_id}`;
+        : `${parsedNote.kind}:${parsedNote.entityId}:${infoItem.key_id}`;
 
     return {
       key,
@@ -470,12 +626,12 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
       ...(parsedNote.kind === "agent" ? { paseoAgentId: parsedNote.entityId } : {}),
       workspaceId: parsedNote.workspaceId,
       ...(parsedNote.provider ? { provider: parsedNote.provider } : {}),
-      tokenId: infoItem.token_id,
+      tokenId: infoItem.key_id,
       grimselAgentId: infoItem.agent_id,
-      groupId: infoItem.group_id,
+      groupId: infoItem.workspace_id || infoItem.group_id,
       conversationId: buildGrimselConversationId(parsedNote.workspaceId, parsedNote.entityId),
       boxDir: buildGrimselBoxDir(stateRoot, parsedNote.entityId),
-      ambient: infoItem.ambient,
+      ambient: !infoItem.require_delegation,
       createdAtNs: infoItem.created_at_ns,
       expiresAtNs: infoItem.expires_at_ns ?? null,
       note: infoItem.note ?? "",
@@ -483,11 +639,11 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
     };
   };
 
-  const syncFromServerTokenList = (tokens: GrimselTokenInfo[], stateRoot: string): void => {
+  const syncFromServerKeyList = (keys: GrimselKeyInfo[], stateRoot: string): void => {
     loadFromDisk(stateRoot);
-    const serverStatusById = new Map<string, GrimselTokenInfo>();
-    for (const item of tokens) {
-      serverStatusById.set(item.token_id, item);
+    const serverStatusById = new Map<string, GrimselKeyInfo>();
+    for (const item of keys) {
+      serverStatusById.set(item.key_id, item);
     }
 
     let changed = false;
@@ -502,8 +658,8 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
       }
     }
 
-    // Reconcile active Paseo tokens from server notes (covers plugin reloads).
-    for (const item of tokens) {
+    // Reconcile active Paseo keys from server notes (covers plugin reloads).
+    for (const item of keys) {
       if (item.revoked || item.status !== "active") {
         continue;
       }
@@ -512,12 +668,12 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
         continue;
       }
       // Do not overwrite an existing local record (especially pendingRevoke: true).
-      if (recordsByTokenId.has(item.token_id)) {
+      if (recordsByTokenId.has(item.key_id)) {
         continue;
       }
 
       const record = buildRecordFromServerInfo(item, parsedNote, stateRoot);
-      recordsByTokenId.set(item.token_id, record);
+      recordsByTokenId.set(item.key_id, record);
       changed = true;
     }
 
@@ -528,20 +684,20 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
 
   const reconcileFromGrimsel = async (client: GrimselClient, stateRoot: string): Promise<void> => {
     loadFromDisk(stateRoot);
-    const resp = await client.listTokens();
-    syncFromServerTokenList(resp.tokens, stateRoot);
+    const resp = await client.listKeys();
+    syncFromServerKeyList(resp.keys, stateRoot);
   };
 
   const revokeTokenBestEffort = async (client: GrimselClient, tokenId: string): Promise<boolean> => {
     try {
-      await client.revokeToken(tokenId);
+      await client.revokeKey(tokenId);
       return true;
     } catch (err) {
       if (err instanceof GrimselApiError && err.status === 404) {
         return true;
       }
       warn(
-        `[grimsel] Failed to revoke ScopedToken ${tokenId}: ${
+        `[grimsel] Failed to revoke Agent Key ${tokenId}: ${
           err instanceof Error ? err.message : String(err)
         }`,
       );
@@ -580,15 +736,26 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
   ): Promise<EnsureTokenResult> => {
     loadFromDisk(params.stateRoot);
     const existingRecords = findRecordsForAgent(params.paseoAgentId, false);
+    const isDynamicPaseoAgent = params.grimselAgentId.startsWith("paseo-grimsel-");
+    const explicitRoles =
+      params.roles && params.roles.length > 0
+        ? params.roles.map((r) => r.trim()).filter((r) => r.length > 0)
+        : [];
+    const defaultDynamicRoles = isDynamicPaseoAgent ? ["coder"] : [];
+    const initialRequestedRoles =
+      explicitRoles.length > 0 ? explicitRoles : defaultDynamicRoles;
+    const rolesSignature = explicitRoles.join(",");
 
-    // Check if the newest existing token is reusable (in-memory secret present, matching identity/ambient, >lead left).
+    // Check if the newest existing token is reusable (in-memory secret present, matching identity/ambient/roles, >lead left).
     const newest = existingRecords[0];
     if (newest) {
       const cachedSecret = ephemeralSecrets.get(newest.tokenId);
+      const newestRolesSignature = (newest.roles ?? []).join(",");
       const identityMatches =
         newest.grimselAgentId === params.grimselAgentId &&
         newest.groupId === params.groupId &&
-        newest.ambient === params.ambient;
+        newest.ambient === params.ambient &&
+        (!rolesSignature || newestRolesSignature === rolesSignature);
       if (
         cachedSecret &&
         identityMatches &&
@@ -603,15 +770,49 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
       }
     }
 
+    // Separate enrollment from key renewal:
+    // - Background renewal (`enrollRegistry === false`) NEVER reads or writes registry entries.
+    // - Foreground launch checks registry coverage first, preserves exact operator entries untouched,
+    //   prefers existing wildcard fallbacks (`paseo-grimsel-*`), and only creates a generation-checked
+    //   entry when neither exact nor wildcard covers `grimselAgentId`.
+    let enrollmentCoverage: RegistryCoverage | null = null;
+    if (
+      params.enrollRegistry !== false &&
+      isDynamicPaseoAgent &&
+      initialRequestedRoles.length > 0
+    ) {
+      enrollmentCoverage = await ensureAgentRegistryEnrollment(client, {
+        agentId: params.grimselAgentId,
+        workspaceId: params.groupId,
+        roles: initialRequestedRoles,
+      });
+    }
+
+    // If an operator already manages an exact registry entry for this agent and the caller did not
+    // request an explicit role narrowing, avoid narrowing away operator-assigned roles on the key.
+    const preservedOperatorExact =
+      enrollmentCoverage?.kind === "exact" &&
+      !enrollmentCoverage.created &&
+      params.enrollRegistry !== false;
+    const keyRoles =
+      explicitRoles.length > 0
+        ? explicitRoles
+        : preservedOperatorExact
+          ? []
+          : defaultDynamicRoles;
+
     const note = buildAgentTokenNote(params.paseoAgentId, params.workspaceId, params.provider);
-    const minted = await client.createToken({
+    const minted = await client.createKey({
       agent_id: params.grimselAgentId,
-      group_id: params.groupId,
-      ambient: params.ambient,
+      workspace_id: params.groupId,
+      require_delegation: !params.ambient,
+      ...(keyRoles.length > 0 ? { roles: keyRoles } : {}),
       ttl_secs: params.ttlSecs,
       note,
     });
 
+    const effectiveRoles =
+      minted.roles.length > 0 ? minted.roles : keyRoles.length > 0 ? keyRoles : undefined;
     const newRecord: TrackedTokenRecord = {
       key: `agent:${params.paseoAgentId}`,
       kind: "agent",
@@ -619,22 +820,27 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
       paseoAgentId: params.paseoAgentId,
       workspaceId: params.workspaceId,
       provider: params.provider,
-      tokenId: minted.token_id,
+      tokenId: minted.key_id,
       grimselAgentId: minted.agent_id,
-      groupId: minted.group_id,
+      groupId: minted.workspace_id || minted.group_id,
       conversationId: params.conversationId,
       boxDir: params.boxDir,
-      ambient: minted.ambient,
+      ambient: !minted.require_delegation,
+      ...(effectiveRoles ? { roles: effectiveRoles } : {}),
       createdAtNs: minted.created_at_ns,
       expiresAtNs: minted.expires_at_ns ?? null,
       note,
     };
 
     recordsByTokenId.set(newRecord.tokenId, newRecord);
-    ephemeralSecrets.set(newRecord.tokenId, minted.token);
+    ephemeralSecrets.set(newRecord.tokenId, minted.key);
 
-    // Revoke superseded tokens for this agent after the replacement token is minted.
-    // If remote revocation fails, persist pendingRevoke=true so maintenance retries it.
+    // Non-destructive overlap renewal is the default for ALL ordinary launches, reopens,
+    // daemon restarts, and background renewals (`revokeSuperseded !== true`):
+    // still-unexpired predecessor keys remain valid until natural TTL expiry so already-running
+    // sandbox processes keep operating uninterrupted. Explicit immediate revocation happens
+    // only on administrative actions (`revokeForAgent`, `revokeForWorkspace`, or `revokeSuperseded: true`).
+    const shouldRevokeSuperseded = params.revokeSuperseded === true;
     const supersededTokenIds: string[] = [];
     for (const old of existingRecords) {
       if (old.tokenId === newRecord.tokenId) {
@@ -642,6 +848,12 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
       }
       ephemeralSecrets.delete(old.tokenId);
       supersededTokenIds.push(old.tokenId);
+      if (!shouldRevokeSuperseded) {
+        if (old.expiresAtNs !== null && isExpiredOrWithinLead(old, 0)) {
+          recordsByTokenId.delete(old.tokenId);
+        }
+        continue;
+      }
       const revoked = await revokeTokenBestEffort(client, old.tokenId);
       if (revoked) {
         recordsByTokenId.delete(old.tokenId);
@@ -653,7 +865,7 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
     persistToDisk(params.stateRoot);
 
     return {
-      token: minted.token,
+      token: minted.key,
       record: newRecord,
       reused: false,
       supersededTokenIds,
@@ -665,36 +877,36 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
     params: MintEntityTokenParams,
   ): Promise<EnsureTokenResult> => {
     loadFromDisk(params.stateRoot);
-    const minted = await client.createToken({
+    const minted = await client.createKey({
       agent_id: params.grimselAgentId,
-      group_id: params.groupId,
-      ambient: params.ambient,
+      workspace_id: params.groupId,
+      require_delegation: !params.ambient,
       ttl_secs: params.ttlSecs,
       note: params.note,
     });
 
     const record: TrackedTokenRecord = {
-      key: `${params.kind}:${params.entityId}:${minted.token_id}`,
+      key: `${params.kind}:${params.entityId}:${minted.key_id}`,
       kind: params.kind,
       entityId: params.entityId,
       workspaceId: params.workspaceId,
-      tokenId: minted.token_id,
+      tokenId: minted.key_id,
       grimselAgentId: minted.agent_id,
-      groupId: minted.group_id,
+      groupId: minted.workspace_id || minted.group_id,
       conversationId: params.conversationId,
       boxDir: params.boxDir,
-      ambient: minted.ambient,
+      ambient: !minted.require_delegation,
       createdAtNs: minted.created_at_ns,
       expiresAtNs: minted.expires_at_ns ?? null,
       note: params.note,
     };
 
     recordsByTokenId.set(record.tokenId, record);
-    ephemeralSecrets.set(record.tokenId, minted.token);
+    ephemeralSecrets.set(record.tokenId, minted.key);
     persistToDisk(params.stateRoot);
 
     return {
-      token: minted.token,
+      token: minted.key,
       record,
       reused: false,
       supersededTokenIds: [],
@@ -764,24 +976,24 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
 
     if (client) {
       try {
-        const listResp = await client.listTokens();
-        for (const item of listResp.tokens) {
+        const listResp = await client.listKeys();
+        for (const item of listResp.keys) {
           if (item.revoked || item.status !== "active") {
             continue;
           }
           const parsed = parsePaseoTokenNote(item.note);
           if (parsed?.kind === "agent" && parsed.entityId === paseoAgentId) {
-            if (!recordsToRevoke.has(item.token_id)) {
+            if (!recordsToRevoke.has(item.key_id)) {
               const fallbackRoot = activeStateRoot ?? "/tmp/grimsel-box-paseo-state";
               recordsToRevoke.set(
-                item.token_id,
+                item.key_id,
                 buildRecordFromServerInfo(item, parsed, fallbackRoot, true),
               );
             }
           }
         }
       } catch {
-        // Fall back to locally tracked token IDs if listing fails.
+        // Fall back to locally tracked key IDs if listing fails.
       }
     }
 
@@ -828,25 +1040,25 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
 
     if (client) {
       try {
-        const listResp = await client.listTokens();
-        for (const item of listResp.tokens) {
+        const listResp = await client.listKeys();
+        for (const item of listResp.keys) {
           if (item.revoked || item.status !== "active") {
             continue;
           }
           const parsed = parsePaseoTokenNote(item.note);
           if (parsed && parsed.workspaceId === workspaceId) {
             entityIdsToClean.add(parsed.entityId);
-            if (!recordsToRevoke.has(item.token_id)) {
+            if (!recordsToRevoke.has(item.key_id)) {
               const fallbackRoot = activeStateRoot ?? "/tmp/grimsel-box-paseo-state";
               recordsToRevoke.set(
-                item.token_id,
+                item.key_id,
                 buildRecordFromServerInfo(item, parsed, fallbackRoot, true),
               );
             }
           }
         }
       } catch {
-        // Fall back to locally tracked token IDs if listing fails.
+        // Fall back to locally tracked key IDs if listing fails.
       }
     }
 
@@ -953,17 +1165,20 @@ export function createTokenStore(options: TokenStoreOptions = {}): TokenStore {
           conversationId: record.conversationId,
           boxDir: record.boxDir,
           ambient: record.ambient,
+          roles: record.roles,
+          enrollRegistry: false,
+          revokeSuperseded: false,
           ttlSecs: params.ttlSecs,
           stateRoot: params.stateRoot,
         });
         renewedAgentIds.push(paseoAgentId);
         info(
-          `[grimsel] Preemptively renewed ScopedToken for agent ${paseoAgentId} (tokenId=${renewed.record.tokenId}); already-running strands-box processes inherit launch-time env vars and require reopen to pick up rotated credentials.`,
+          `[grimsel] Preemptively renewed Agent Key for agent ${paseoAgentId} (keyId=${renewed.record.tokenId}); previous unexpired key will remain valid until natural TTL expiry while subsequent launches use the newly minted key.`,
         );
       } catch (err) {
         failedAgentIds.push(paseoAgentId);
         warn(
-          `[grimsel] Failed to preemptively renew ScopedToken for agent ${paseoAgentId}: ${
+          `[grimsel] Failed to preemptively renew Agent Key for agent ${paseoAgentId}: ${
             err instanceof Error ? err.message : String(err)
           }`,
         );

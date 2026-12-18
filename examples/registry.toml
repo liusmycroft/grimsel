@@ -1,0 +1,96 @@
+# Grimsel unified two-block World Registry for examples/delegation_and_ifc.dw.
+# Declares objective principal and resource facts only; all authorization, sink clearance,
+# and declassification/endorsement rules live declaratively in examples/delegation_and_ifc.dw.
+
+[roles]
+coder = ["reviewer"]
+reviewer = []
+env-redactor = []
+pii-redactor = []
+
+# ---------- Principals ([[agents]]) ----------
+
+[[agents]]
+id = "agent-b"
+workspace = "g2"
+endpoint = "agent-b.internal:8443"
+
+[[agents]]
+id = "agent-c"
+workspace = "g1"
+endpoint = "agent-c.internal:8443"
+
+[[agents]]
+id = "redactor"
+roles = ["env-redactor"]
+require_delegation = false
+
+[[agents]]
+id = "pii-redactor"
+roles = ["pii-redactor"]
+require_delegation = false
+
+# ---------- Resources ([[resources]]) ----------
+
+[[resources]]
+id = "proj-env"
+match = ["fs:/**/.env", "fs:/**/.env.*", "fs:~/**/.env", "fs:~/**/.env.*"]
+tags = ["secret:env"]
+
+[[resources]]
+id = "proj-pii"
+match = ["fs:~/proj/pii/**"]
+tags = ["secret:pii"]
+
+[[resources]]
+id = "outbox"
+match = ["fs:/workspace/outbox/**", "fs:~/proj/outbox/**"]
+tags = ["res:outbox"]
+
+[[resources]]
+id = "untrusted-web"
+match = ["http:untrusted.example/**"]
+tags = ["untrusted:web"]
+
+[[resources]]
+id = "internal-vault"
+match = ["http:vault.internal/**", "net:vault.internal"]
+tags = ["res:vault"]
+
+[[resources]]
+id = "peer-agents"
+match = [
+  "http:agent-b.internal/**",
+  "net:agent-b.internal",
+  "http:agent-c.internal/**",
+  "net:agent-c.internal",
+]
+tags = ["res:peer"]
+
+[[resources]]
+id = "issues-mcp"
+match = ["mcp:issues-mcp"]
+tags = ["untrusted:mcp:issues"]
+
+[[resources]]
+id = "docs-mcp"
+match = ["mcp:docs-mcp"]
+tags = ["untrusted:mcp:docs"]
+
+[[resources]]
+id = "shared-kv"
+match = ["http:kv.internal/**", "net:kv.internal"]
+tags = ["res:shared-store"]
+shared = true
+
+[[resources]]
+id = "shared-git"
+match = ["http:git.internal/**", "net:git.internal"]
+tags = ["res:shared-store"]
+shared = true
+
+[[resources]]
+id = "task-status"
+match = ["channel:task-status"]
+enum_values = ["pending", "success", "failed"]
+max_bits = 8.0

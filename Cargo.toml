@@ -6,6 +6,7 @@ members = [
     "crates/dbox-node",
     "crates/dbox-e2e",
     "crates/dbox-cli",
+    "crates/dbox-redactor",
 ]
 
 [workspace.package]
@@ -21,6 +22,7 @@ rust-version = "1.98.1"
 dbox-proto = { path = "crates/dbox-proto" }
 dbox-server = { path = "crates/dbox-server" }
 dbox-node = { path = "crates/dbox-node" }
+dbox-redactor = { path = "crates/dbox-redactor" }
 
 # Dogwood 1.2.0 from crates.io (no lean-frontend / mcp-schema)
 dogwood-language = { version = "=1.2.0", default-features = false }
@@ -52,3 +54,4 @@ hex = "0.4"
 base64 = "0.22"
 toml = "1"
 flate2 = "1"
+regex = "1"

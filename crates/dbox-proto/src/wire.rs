@@ -1,12 +1,16 @@
 //! HTTP JSON wire DTOs, error codes, and HTTP status mappings for the Grimsel PDP API.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::taint::TaintLabel;
+use crate::registry::{
+    AgentRegistryEntry, EffectiveResourceSummary, RegistryConfig, ResourceRegistryEntry,
+    RuntimeControlsConfig,
+};
+use crate::taint::{TaintLabel, project_label_class};
 
 /// Machine-readable error code constants returned in [`ErrorBody::code`].
 pub mod error_code {
@@ -60,6 +64,14 @@ pub mod error_code {
     pub const SELF_REPORTED_CONTEXT_FORBIDDEN: &str = "SELF_REPORTED_CONTEXT_FORBIDDEN";
     /// Policy generation CAS precondition failed (HTTP 409).
     pub const POLICY_GENERATION_CONFLICT: &str = "POLICY_GENERATION_CONFLICT";
+    /// Object version or optimistic concurrency check failed (HTTP 409).
+    pub const OBJECT_VERSION_CONFLICT: &str = "OBJECT_VERSION_CONFLICT";
+    /// Resource state conflict (HTTP 409).
+    pub const CONFLICT: &str = "CONFLICT";
+    /// Registry configuration failed compile-time validation (HTTP 400).
+    pub const REGISTRY_VALIDATION_ERROR: &str = "REGISTRY_VALIDATION_ERROR";
+    /// Release approval signing key is not configured on the server (HTTP 503).
+    pub const APPROVAL_KEY_NOT_CONFIGURED: &str = "APPROVAL_KEY_NOT_CONFIGURED";
     /// Requested resource was not found (HTTP 404).
     pub const NOT_FOUND: &str = "NOT_FOUND";
     /// Unclassified internal server failure (HTTP 500).
@@ -127,6 +139,7 @@ impl ApiError {
             | error_code::INVALID_EVENT_PAYLOAD
             | error_code::INVALID_EVENT_KIND
             | error_code::INVALID_QUERY
+            | error_code::REGISTRY_VALIDATION_ERROR
             | error_code::SELF_REPORTED_CONTEXT_FORBIDDEN => 400,
             error_code::UNAUTHORIZED => 401,
             error_code::FORBIDDEN
@@ -134,14 +147,18 @@ impl ApiError {
             | error_code::DELEGATION_REVOKED
             | error_code::DECLASSIFY_FORBIDDEN => 403,
             error_code::NOT_FOUND => 404,
-            error_code::POLICY_GENERATION_CONFLICT => 409,
+            error_code::POLICY_GENERATION_CONFLICT
+            | error_code::OBJECT_VERSION_CONFLICT
+            | error_code::CONFLICT => 409,
             error_code::PAYLOAD_TOO_LARGE => 413,
             error_code::UNSUPPORTED_MEDIA_TYPE => 415,
             error_code::EVENT_NONCONFORMING => 422,
             error_code::GROUP_CAPACITY_EXCEEDED
             | error_code::DELEGATION_FANOUT_EXCEEDED
             | error_code::TAINT_CAPACITY_EXCEEDED => 429,
-            error_code::AUTHORIZER_POISONED | error_code::STORAGE_UNAVAILABLE => 503,
+            error_code::AUTHORIZER_POISONED
+            | error_code::STORAGE_UNAVAILABLE
+            | error_code::APPROVAL_KEY_NOT_CONFIGURED => 503,
             _ => 500,
         }
     }
@@ -155,15 +172,31 @@ impl fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+/// Line-number span of a single enabled policy document inside `assembled_source`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentSpan {
+    /// Policy document identifier.
+    pub id: String,
+    /// Display name for the document.
+    pub name: String,
+    /// 1-indexed inclusive starting line number in `assembled_source`.
+    pub start_line: usize,
+    /// 1-indexed inclusive ending line number in `assembled_source`.
+    pub end_line: usize,
+}
+
 /// Response body for `GET /v1/health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
     /// Service status string (for example `"ok"` or `"poisoned"`).
     pub status: String,
-    /// Monotonically increasing active policy generation.
+    /// Monotonically increasing active security model generation.
     pub generation: u64,
     /// Cryptographic digest of the active policy source.
     pub policy_hash: String,
+    /// Unified cryptographic digest of the active Security Model Bundle.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_hash: String,
     /// Number of audit events currently retained in memory/storage.
     pub retained_events: usize,
     /// Configured event retention window in seconds.
@@ -186,16 +219,28 @@ pub struct PolicyRuleInfo {
 pub struct GetPoliciesResponse {
     /// Active Dogwood policy source text.
     pub source: String,
-    /// Active policy generation number.
+    /// Active security model generation number.
     pub generation: u64,
     /// Cryptographic digest of `source`.
     pub policy_hash: String,
+    /// Unified cryptographic digest of the active Security Model Bundle.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_hash: String,
+    /// Server-assembled source across all enabled policy documents.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assembled_source: String,
+    /// 1-indexed line spans for each enabled policy document within `assembled_source`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub document_spans: Vec<DocumentSpan>,
     /// Number of compiled rules in the active policy set.
     pub rule_count: usize,
     /// Whether all rules carry explicit stable IDs.
     pub stable_ids: bool,
     /// Metadata for each active policy rule.
     pub rules: Vec<PolicyRuleInfo>,
+    /// Multi-policy document summaries comprising the active bundle, when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub documents: Vec<PolicyDocumentSummary>,
 }
 
 /// Request body for `PUT /v1/policies`.
@@ -229,10 +274,13 @@ impl PutPoliciesRequest {
 /// Response body for `PUT /v1/policies`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PutPoliciesResponse {
-    /// Newly activated policy generation number.
+    /// Newly activated security model generation number.
     pub generation: u64,
     /// Cryptographic digest of the activated policy source.
     pub policy_hash: String,
+    /// Unified cryptographic digest of the activated Security Model Bundle.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_hash: String,
     /// Number of compiled rules in the activated policy set.
     pub rule_count: usize,
     /// Whether all rules carry explicit stable IDs.
@@ -270,9 +318,9 @@ impl FileObjectMeta {
 /// Optional protocol envelope carried alongside an event on `POST /v1/decide` and `POST /v1/record`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestEnvelope {
-    /// URL-safe base64-encoded chained-HMAC delegation token.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegation: Option<String>,
+    /// URL-safe base64-encoded chained-HMAC Delegation Permit (accepts legacy alias `"delegation"`).
+    #[serde(default, alias = "delegation", skip_serializing_if = "Option::is_none")]
+    pub delegation_permit: Option<String>,
     /// Explicit task identifier scoping delegation and taint state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
@@ -297,6 +345,13 @@ pub struct RequestEnvelope {
     /// Closed-enum cardinality sent over `typed_channel`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed_enum_size: Option<u32>,
+    /// Closed-enum symbol sent over `typed_channel` (validated against `TypedChannel.enum_values`).
+    #[serde(
+        default,
+        alias = "enum_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub typed_enum_value: Option<String>,
     /// Lowercase hex SHA-256 digest of the real file contents for T4 declassify/endorse binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_content_sha256: Option<String>,
@@ -318,7 +373,7 @@ impl RequestEnvelope {
     /// Returns `true` when every optional sideband field in the envelope is empty/default.
     pub fn is_empty(&self) -> bool {
         let Self {
-            delegation,
+            delegation_permit,
             task_id,
             file_meta,
             move_id,
@@ -327,12 +382,13 @@ impl RequestEnvelope {
             content_sha256,
             typed_channel,
             typed_enum_size,
+            typed_enum_value,
             file_content_sha256,
             file_hash_drift_unverifiable,
             writable_mounts,
             nlink_after_delete,
         } = self;
-        delegation.is_none()
+        delegation_permit.is_none()
             && task_id.is_none()
             && file_meta.is_none()
             && move_id.is_none()
@@ -341,6 +397,7 @@ impl RequestEnvelope {
             && content_sha256.is_none()
             && typed_channel.is_none()
             && typed_enum_size.is_none()
+            && typed_enum_value.is_none()
             && file_content_sha256.is_none()
             && !*file_hash_drift_unverifiable
             && writable_mounts.is_none()
@@ -399,6 +456,9 @@ pub struct DecideResponse {
     pub generation: u64,
     /// Cryptographic digest of the policy used to evaluate the request.
     pub policy_hash: String,
+    /// Unified cryptographic digest of the active Security Model Bundle.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_hash: String,
     /// Rules that determined the outcome.
     #[serde(default)]
     pub determining_policies: Vec<PolicyRuleInfo>,
@@ -459,7 +519,8 @@ pub struct RecordResponse {
 /// Query parameters for `GET /v1/events`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventsQuery {
-    /// Optional filter on the event resource (`group_id`).
+    /// Optional filter on the event resource (`workspace_id` / `group_id`).
+    #[serde(default, alias = "workspace_id", skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
     /// Optional filter on the event principal (`agent_id`).
     pub agent_id: Option<String>,
@@ -510,14 +571,15 @@ pub struct EventsResponse {
 pub struct IssueDelegationRequest {
     /// Original initiating subject (user or root agent).
     pub origin: String,
-    /// Optional resource/group identifier of `origin` for non-temporal Cedar re-evaluation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional workspace/group identifier of `origin` for non-temporal Cedar re-evaluation.
+    #[serde(default, alias = "origin_workspace", skip_serializing_if = "Option::is_none")]
     pub origin_group: Option<String>,
     /// Task identifier binding the delegation chain lifecycle.
     pub task_id: String,
     /// First-hop delegate agent identifier.
     pub to_agent: String,
-    /// First-hop delegate group identifier.
+    /// First-hop delegate workspace/group identifier.
+    #[serde(alias = "workspace_id", alias = "to_workspace")]
     pub to_group: String,
     /// Initial scope expressions granted to the first hop.
     pub scopes: Vec<String>,
@@ -541,13 +603,16 @@ pub struct IssueDelegationRequest {
 /// Response body for `POST /v1/delegate/root`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueDelegationResponse {
-    /// URL-safe base64-encoded delegation token.
+    /// URL-safe base64-encoded Delegation Permit (primary field).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub delegation_permit: String,
+    /// Legacy alias field carrying the same encoded Delegation Permit.
     pub token: String,
-    /// Task identifier associated with the issued token.
+    /// Task identifier associated with the issued permit.
     pub task_id: String,
-    /// Unique hex nonce identifying the root token for revocation.
+    /// Unique hex nonce identifying the root permit for revocation.
     pub nonce: String,
-    /// Expiration timestamp of the root token in Unix nanoseconds.
+    /// Expiration timestamp of the root permit in Unix nanoseconds.
     pub expires_at_ns: i64,
 }
 
@@ -561,9 +626,13 @@ pub struct CloseTaskResponse {
 }
 
 /// Request body for `POST /v1/agent/{id}/epoch`.
+///
+/// Advances the agent's global context epoch across all active tasks (clearing prior-epoch
+/// principal taint and typed-channel bit budgets for that agent) and seeds a clean entry for
+/// `task_id` (or `"default"` when omitted) in the new epoch.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdvanceEpochRequest {
-    /// Optional task identifier whose principal context epoch should advance.
+    /// Optional task identifier seeded as clean in the agent's new context epoch.
     #[serde(default)]
     pub task_id: Option<String>,
 }
@@ -571,19 +640,26 @@ pub struct AdvanceEpochRequest {
 /// Response body for `POST /v1/agent/{id}/epoch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdvanceEpochResponse {
-    /// Agent identifier whose context epoch was incremented.
+    /// Agent identifier whose global context epoch was incremented.
     pub agent_id: String,
-    /// Task identifier scoped to the updated epoch.
+    /// Task identifier seeded in the agent's new context epoch.
     pub task_id: String,
-    /// Newly assigned monotonically increasing context epoch.
+    /// Newly assigned monotonically increasing context epoch for `agent_id`.
     pub epoch: u64,
 }
 
 /// Request body for `POST /v1/taint/declassify`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclassifyRequest {
-    /// Identifier of the data object to declassify.
+    /// Identifier or typed object reference of the data object to declassify.
+    #[serde(alias = "object_ref")]
     pub object_id: String,
+    /// Optional optimistic concurrency check on the current object label version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_version: Option<u64>,
+    /// Optional workspace scope evaluated by the internal PDP.
+    #[serde(default, alias = "group_id", skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     /// Lowercase hex SHA-256 digest binding declassification to exact content.
     pub content_sha256: String,
     /// Expected current taint label of the object.
@@ -594,9 +670,21 @@ pub struct DeclassifyRequest {
     pub requester: String,
     /// Human-readable audit justification.
     pub reason: String,
-    /// Optional single-use signed approval token for human-approved declassification.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_token: Option<String>,
+    /// Optional single-use signed Release Approval (accepts legacy alias `"approval_token"`).
+    #[serde(
+        default,
+        alias = "approval_token",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub release_approval: Option<String>,
+    /// Optional chained-HMAC Delegation Permit required for non-ambient principals
+    /// (accepts legacy alias `"delegation"`).
+    #[serde(
+        default,
+        alias = "delegation",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delegation_permit: Option<String>,
 }
 
 /// Response body for `POST /v1/taint/declassify`.
@@ -604,17 +692,33 @@ pub struct DeclassifyRequest {
 pub struct DeclassifyResponse {
     /// Identifier of the declassified object.
     pub object_id: String,
+    /// Canonical typed object reference.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub object_ref: String,
     /// Monotonic object label version after declassification.
     pub version: u64,
+    /// Alias of `version` for version-aware consumers.
+    #[serde(default)]
+    pub object_version: u64,
     /// Resulting taint label stored on the object.
     pub label: TaintLabel,
+    /// Active Security Model Bundle hash under which the transition was authorized.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_hash: String,
 }
 
 /// Request body for `POST /v1/taint/endorse`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndorseRequest {
-    /// Identifier of the data object to endorse.
+    /// Identifier or typed object reference of the data object to endorse.
+    #[serde(alias = "object_ref")]
     pub object_id: String,
+    /// Optional optimistic concurrency check on the current object label version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_version: Option<u64>,
+    /// Optional workspace scope evaluated by the internal PDP.
+    #[serde(default, alias = "group_id", skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     /// Lowercase hex SHA-256 digest binding endorsement to exact content.
     pub content_sha256: String,
     /// Integrity defect tags to remove from the object label.
@@ -623,9 +727,21 @@ pub struct EndorseRequest {
     pub requester: String,
     /// Human-readable audit justification.
     pub reason: String,
-    /// Optional single-use signed approval token for human-approved endorsement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_token: Option<String>,
+    /// Optional single-use signed Release Approval (accepts legacy alias `"approval_token"`).
+    #[serde(
+        default,
+        alias = "approval_token",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub release_approval: Option<String>,
+    /// Optional chained-HMAC Delegation Permit required for non-ambient principals
+    /// (accepts legacy alias `"delegation"`).
+    #[serde(
+        default,
+        alias = "delegation",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delegation_permit: Option<String>,
 }
 
 /// Response body for `POST /v1/taint/endorse`.
@@ -633,37 +749,71 @@ pub struct EndorseRequest {
 pub struct EndorseResponse {
     /// Identifier of the endorsed object.
     pub object_id: String,
+    /// Canonical typed object reference.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub object_ref: String,
     /// Monotonic object label version after endorsement.
     pub version: u64,
+    /// Alias of `version` for version-aware consumers.
+    #[serde(default)]
+    pub object_version: u64,
     /// Resulting taint label stored on the object.
     pub label: TaintLabel,
+    /// Active Security Model Bundle hash under which the transition was authorized.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_hash: String,
 }
 
-/// Request body for `POST /v1/taint/approval`.
+/// Request body for `POST /v1/approvals` (and legacy `POST /v1/taint/approval`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueApprovalRequest {
-    /// Identifier of the object covered by the single-use approval.
+    /// Identifier or typed object reference of the object covered by the single-use approval.
+    #[serde(alias = "object_ref")]
     pub object_id: String,
+    /// Optional transition action (`"taint:declassify"` or `"taint:endorse"`; defaults to `"taint:declassify"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// Optional workspace scope bound into the signed approval.
+    #[serde(default, alias = "group_id", skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Optional object version bound into the signed approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_version: Option<u64>,
+    /// Optional expected source label bound into the signed approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_label: Option<TaintLabel>,
     /// Lowercase hex SHA-256 digest of the approved object content.
     pub content_sha256: String,
     /// Approved target taint label.
     pub to_label: TaintLabel,
-    /// Approval token time-to-live in seconds.
+    /// Release Approval time-to-live in seconds.
     pub ttl_secs: u64,
     /// Optional agent identifier authorized to redeem the single-use approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<String>,
 }
 
-/// Response body for `POST /v1/taint/approval`.
+/// Response body for `POST /v1/approvals` and legacy `POST /v1/taint/approval`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueApprovalResponse {
-    /// Single-use signed approval token.
+    /// Single-use signed Release Approval (primary field).
+    #[serde(default)]
+    pub release_approval: String,
+    /// Legacy compatibility field carrying the same signed Release Approval.
     pub approval_token: String,
     /// Unique hex nonce recorded upon consumption to prevent replay.
     pub nonce: String,
-    /// Expiration timestamp of the approval token in Unix nanoseconds.
+    /// Expiration timestamp of the approval in Unix nanoseconds.
     pub expires_at_ns: i64,
+    /// Action bound to this Release Approval (`"taint:declassify"` or `"taint:endorse"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// Workspace scope bound to this Release Approval, when specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Object version bound to this Release Approval, when specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_version: Option<u64>,
 }
 
 /// Query parameters for `GET /v1/taint/state`.
@@ -694,6 +844,54 @@ pub struct PrincipalTaintSummary {
     pub quarantined: bool,
 }
 
+/// Structured IFC diagnostic or threshold alert with optional tenant attribution keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaintAlert {
+    /// Human-readable alert message.
+    pub message: String,
+    /// Attributed agent principal identifier, when scoped to a specific agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Attributed workspace identifier, when scoped to a specific workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Attributed task identifier, when scoped to a specific task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+impl TaintAlert {
+    /// Constructs a structured [`TaintAlert`] with explicit attribution keys.
+    pub fn new(
+        message: impl Into<String>,
+        agent_id: Option<String>,
+        workspace_id: Option<String>,
+        task_id: Option<String>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            agent_id,
+            workspace_id,
+            task_id,
+        }
+    }
+
+    /// Constructs an unscoped or legacy [`TaintAlert`] with no structured attribution keys.
+    pub fn legacy(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            agent_id: None,
+            workspace_id: None,
+            task_id: None,
+        }
+    }
+
+    /// Returns `true` when at least one structured attribution key is populated.
+    pub fn has_structured_scope(&self) -> bool {
+        self.agent_id.is_some() || self.workspace_id.is_some() || self.task_id.is_some()
+    }
+}
+
 /// Response body for `GET /v1/taint/state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaintStateResponse {
@@ -705,9 +903,12 @@ pub struct TaintStateResponse {
     pub object_count: usize,
     /// Fraction of tracked principals currently tainted (`0.0..=1.0`).
     pub taint_spread: f64,
-    /// Active diagnostic or threshold alerts.
+    /// Active diagnostic or threshold alerts (human-readable strings for v1 wire compatibility).
     #[serde(default)]
     pub alerts: Vec<String>,
+    /// Structured diagnostic and threshold alerts carrying optional attribution keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structured_alerts: Vec<TaintAlert>,
     /// Detailed per-principal taint summaries.
     #[serde(default)]
     pub principals: Vec<PrincipalTaintSummary>,
@@ -742,8 +943,24 @@ pub struct AuditTaintInfo {
     /// Principal integrity defect tags active at decision time.
     #[serde(default)]
     pub integ: Vec<String>,
-    /// Whether the flow satisfied target sink clearance and tolerance.
-    pub flow_ok: bool,
+    /// Normalized 2-segment confidentiality classes for the principal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conf_classes: Vec<String>,
+    /// Normalized 2-segment integrity defect classes for the principal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integ_classes: Vec<String>,
+    /// Outbound payload confidentiality tags active at decision time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payload_conf: Vec<String>,
+    /// Outbound payload integrity defect tags active at decision time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payload_integ: Vec<String>,
+    /// Normalized 2-segment confidentiality classes for the outbound payload.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payload_conf_classes: Vec<String>,
+    /// Normalized 2-segment integrity defect classes for the outbound payload.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payload_integ_classes: Vec<String>,
     /// Effective risk level evaluated for the request.
     pub risk: u32,
 }
@@ -757,7 +974,8 @@ pub struct DecisionAuditRecord {
     pub ts_ns: i64,
     /// Request correlation identifier.
     pub request_id: String,
-    /// Group/resource scope identifier.
+    /// Workspace/group scope identifier.
+    #[serde(alias = "workspace_id")]
     pub group_id: String,
     /// Agent principal identifier.
     pub agent_id: String,
@@ -773,16 +991,25 @@ pub struct DecisionAuditRecord {
     /// Evaluation errors or enforcement denial reasons.
     #[serde(default)]
     pub errors: Vec<String>,
-    /// Active policy generation at decision time.
+    /// Active Security Model Bundle generation at decision time.
     pub generation: u64,
     /// Cryptographic digest of the active policy at decision time.
     pub policy_hash: String,
+    /// Unified Security Model Bundle hash at decision time.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_hash: String,
     /// Delegation context observed at decision time, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation: Option<AuditDelegationInfo>,
     /// IFC taint and risk state observed at decision time, when active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taints: Option<AuditTaintInfo>,
+    /// Effective principal roles resolved at decision time, when non-empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    /// Matched dynamic resource tags injected into `context.dbox.res_tags`, when non-empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_tags: Vec<String>,
 }
 
 /// Query parameters for `GET /v1/audit/decisions`.
@@ -791,8 +1018,8 @@ pub struct AuditDecisionsQuery {
     /// Optional decision filter (`"allow"` or `"deny"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,
-    /// Optional group scope filter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional workspace/group scope filter.
+    #[serde(default, alias = "workspace_id", skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
     /// Optional agent principal filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -835,8 +1062,8 @@ pub struct AuditStreamQuery {
     /// Optional decision filter (`"allow"` or `"deny"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,
-    /// Optional group scope filter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional workspace/group scope filter.
+    #[serde(default, alias = "workspace_id", skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
     /// Optional agent principal filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -856,9 +1083,12 @@ pub struct AuditStreamQuery {
 pub struct HeartbeatRequest {
     /// Agent principal identifier (`Box::Agent`).
     pub agent_id: String,
-    /// Group/resource scope identifier (`Box::Resource`; defaults to `"default"` when empty).
-    #[serde(default)]
+    /// Workspace/group scope identifier (`Box::Resource`; defaults to `"default"` when empty).
+    #[serde(default, alias = "workspace_id")]
     pub group_id: String,
+    /// Optional per-process/sandbox instance identifier for multi-instance tracking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
     /// Runtime mode reported by the node (for example `"grimsel-box"` or `"dbox-node"`).
     #[serde(default)]
     pub mode: String,
@@ -896,12 +1126,39 @@ pub struct HeartbeatResponse {
 /// Query parameters for `GET /v1/agents`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentsQuery {
-    /// Optional filter on `group_id`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional filter on `workspace_id` / `group_id`.
+    #[serde(default, alias = "workspace_id", skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
     /// Optional online status filter (`"online"` or `"offline"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+}
+
+/// Origin category for an active restriction on an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRestrictionSource {
+    /// Manual administrative quarantine.
+    Admin,
+    /// Automatic quarantine due to an expired open task TTL.
+    TaskTtl,
+    /// Delegation risk threshold exceeded or elevated risk score.
+    DelegationRisk,
+}
+
+/// Structured active restriction entry attached to an [`AgentSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRestriction {
+    /// Source category of this restriction (`"admin"`, `"task_ttl"`, or `"delegation_risk"`).
+    pub source: AgentRestrictionSource,
+    /// Human-readable reason explaining why this restriction is active.
+    pub reason: String,
+    /// Optional scope (for example a `task_id` or `workspace_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Optional expiration timestamp in Unix nanoseconds, if time-bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ns: Option<i64>,
 }
 
 /// Aggregated runtime view of a managed agent returned by `GET /v1/agents`.
@@ -909,8 +1166,14 @@ pub struct AgentsQuery {
 pub struct AgentSummary {
     /// Agent principal identifier.
     pub agent_id: String,
-    /// Group/resource scope identifier.
+    /// Workspace/group scope identifier.
     pub group_id: String,
+    /// Workspace identifier (mirrors `group_id` for unified vocabulary consumers).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workspace_id: String,
+    /// Optional per-process/sandbox instance identifier reported via heartbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
     /// Online status (`"online"` or `"offline"`).
     pub status: String,
     /// Runtime mode (`"grimsel-box"`, `"dbox-node"`, or `"unknown"` when passively discovered).
@@ -946,8 +1209,14 @@ pub struct AgentSummary {
     pub risk: u32,
     /// Whether the agent is currently quarantined.
     pub quarantined: bool,
+    /// Structured active restrictions (`admin`, `task_ttl`, `delegation_risk`).
+    #[serde(default)]
+    pub restrictions: Vec<AgentRestriction>,
     /// Count of denied decisions for this agent within the recent event retention window.
     pub deny_count: usize,
+    /// Effective roles assigned to this agent for its active `(agent_id, workspace_id)` scope.
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 /// Response body for `GET /v1/agents`.
@@ -1004,41 +1273,166 @@ pub struct QuarantineAgentRequest {
     pub reason: Option<String>,
 }
 
-/// Response body for `POST /v1/agent/{agent_id}/quarantine`.
+/// Response body for `POST /v1/agent/{agent_id}/quarantine` and `DELETE /v1/agent/{agent_id}/quarantine`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuarantineAgentResponse {
     /// Quarantined agent identifier.
     pub agent_id: String,
-    /// Whether the agent is now quarantined.
+    /// Whether the agent is now manually quarantined.
     pub quarantined: bool,
-    /// Effective risk score assigned to the quarantined agent.
+    /// Effective risk score assigned to the agent.
     pub risk: u32,
     /// Recorded quarantine reason, if supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
+/// Response body for `POST /v1/agent/{agent_id}/risk/reset`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetAgentRiskResponse {
+    /// Agent identifier whose delegation risk score was reset.
+    pub agent_id: String,
+    /// Previous delegation risk score before reset.
+    pub previous_risk: u32,
+    /// Effective risk score after reset.
+    pub risk: u32,
+    /// Whether manual administrative quarantine remains active (untouched by risk reset).
+    pub quarantined: bool,
+}
+
 fn default_true() -> bool {
     true
 }
 
-/// Request body for `POST /v1/tokens`.
+/// Request body for `POST /v1/keys` (primary Agent Key issuance endpoint).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateKeyRequest {
+    /// Bound agent principal identifier (`Box::Agent`).
+    pub agent_id: String,
+    /// Bound workspace/group scope identifier (`Box::Resource`; defaults to `"default"` when empty).
+    #[serde(default, alias = "group_id")]
+    pub workspace_id: String,
+    /// When `true`, workload requests using this key require a valid `Delegation Permit`.
+    #[serde(default)]
+    pub require_delegation: bool,
+    /// Optional legacy compatibility flag (`ambient == Some(false)` sets `require_delegation = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient: Option<bool>,
+    /// Optional key lifetime in seconds from creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    /// Optional operator note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Optional role IDs narrowing this key's allowed role set.
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+impl CreateKeyRequest {
+    /// Computes the effective `require_delegation` flag respecting optional legacy `ambient`.
+    pub fn effective_require_delegation(&self) -> bool {
+        self.require_delegation || matches!(self.ambient, Some(false))
+    }
+}
+
+/// Response body for `POST /v1/keys` (plaintext `key` is returned once and never stored).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateKeyResponse {
+    /// Unique identifier (`key_<hex>`) for managing or revoking the Agent Key.
+    pub key_id: String,
+    /// Plaintext Agent Key Bearer secret, returned only once at creation time.
+    pub key: String,
+    /// Bound agent principal identifier.
+    pub agent_id: String,
+    /// Bound workspace identifier.
+    pub workspace_id: String,
+    /// Legacy alias mirroring `workspace_id`.
+    pub group_id: String,
+    /// Role IDs bound to this key, when explicitly narrowed.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Whether workload requests authenticated by this key require a `Delegation Permit`.
+    pub require_delegation: bool,
+    /// Creation timestamp in Unix nanoseconds.
+    pub created_at_ns: i64,
+    /// Expiration timestamp in Unix nanoseconds, if `ttl_secs` was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ns: Option<i64>,
+    /// Operator note, if supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Non-secret metadata for a dynamically issued Agent Key returned by `GET /v1/keys`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyInfo {
+    /// Unique key identifier (`key_<hex>`).
+    pub key_id: String,
+    /// Bound agent principal identifier.
+    pub agent_id: String,
+    /// Bound workspace identifier.
+    pub workspace_id: String,
+    /// Legacy alias mirroring `workspace_id`.
+    pub group_id: String,
+    /// Role IDs bound to this key, when explicitly narrowed.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Whether workload requests authenticated by this key require a `Delegation Permit`.
+    pub require_delegation: bool,
+    /// Creation timestamp in Unix nanoseconds.
+    pub created_at_ns: i64,
+    /// Expiration timestamp in Unix nanoseconds, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ns: Option<i64>,
+    /// Whether the key has been explicitly revoked.
+    pub revoked: bool,
+    /// Lifecycle status (`"active"`, `"expired"`, or `"revoked"`).
+    pub status: String,
+    /// Operator note, if supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Response body for `GET /v1/keys`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListKeysResponse {
+    /// Dynamic Agent Keys ordered newest-first.
+    pub keys: Vec<KeyInfo>,
+}
+
+/// Response body for `DELETE /v1/keys/{key_id}` and `POST /v1/keys/{key_id}/revoke`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeKeyResponse {
+    /// Revoked key identifier.
+    pub key_id: String,
+    /// Whether the key is revoked.
+    pub revoked: bool,
+}
+
+/// Request body for legacy `POST /v1/tokens`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateTokenRequest {
     /// Bound agent principal identifier (`Box::Agent`).
     pub agent_id: String,
-    /// Bound group/resource scope identifier (`Box::Resource`; defaults to `"default"` when empty).
-    #[serde(default)]
+    /// Bound workspace/group scope identifier (`Box::Resource`; defaults to `"default"` when empty).
+    #[serde(default, alias = "workspace_id")]
     pub group_id: String,
-    /// Whether the agent may act with ambient authority (`false` enforces delegation tokens).
+    /// Whether the agent may act with ambient authority (`false` enforces Delegation Permits).
     #[serde(default = "default_true")]
     pub ambient: bool,
+    /// Optional key-level delegation requirement (`true` overrides `ambient` to non-ambient).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_delegation: Option<bool>,
     /// Optional token lifetime in seconds from creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
     /// Optional operator note (for example conversation or deployment label).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Optional role IDs pinning the token to a fixed least-privilege role set.
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 /// Response body for `POST /v1/tokens` (plaintext `token` is returned once and never stored).
@@ -1062,6 +1456,9 @@ pub struct CreateTokenResponse {
     /// Operator note, if supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Role IDs bound to this token, when explicitly scoped.
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 /// Non-secret metadata for a dynamically issued token returned by `GET /v1/tokens`.
@@ -1087,6 +1484,9 @@ pub struct TokenInfo {
     /// Operator note, if supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Role IDs bound to this token, when explicitly scoped.
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 /// Response body for `GET /v1/tokens`.
@@ -1109,13 +1509,19 @@ pub struct RevokeTokenResponse {
 // Policy history, rollback & dry-run validation DTOs
 // ---------------------------------------------------------------------------
 
-/// Summary metadata for a single archived policy generation.
+/// Summary metadata for a single archived security model generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyHistorySummary {
-    /// Monotonic policy generation number.
+    /// Monotonic security model generation number.
     pub generation: u64,
     /// Cryptographic digest of the policy source.
     pub policy_hash: String,
+    /// Unified cryptographic digest of the Security Model Bundle.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_hash: String,
+    /// Cryptographic digest of the Registry snapshot in this generation.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub registry_hash: String,
     /// Number of compiled rules in this generation.
     pub rule_count: usize,
     /// Whether all rules carry explicit stable IDs.
@@ -1149,6 +1555,12 @@ pub struct PolicyHistoryVersionResponse {
     pub generation: u64,
     /// Cryptographic digest of `source`.
     pub policy_hash: String,
+    /// Unified cryptographic digest of the Security Model Bundle.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_hash: String,
+    /// Cryptographic digest of the Registry snapshot in this generation.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub registry_hash: String,
     /// Number of compiled rules in this generation.
     pub rule_count: usize,
     /// Whether all rules carry explicit stable IDs.
@@ -1168,10 +1580,10 @@ pub struct PolicyHistoryVersionResponse {
     pub source: String,
 }
 
-/// Request body for `POST /v1/policies/rollback`.
+/// Request body for `POST /v1/policies/rollback` and `POST /v1/registry/rollback`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RollbackPolicyRequest {
-    /// Historical generation number whose policy source should be restored.
+    /// Historical generation number whose `(Registry, Policies)` bundle should be restored.
     pub target_generation: u64,
     /// Optional CAS precondition requiring the active generation to match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1184,15 +1596,21 @@ pub struct RollbackPolicyRequest {
     pub comment: Option<String>,
 }
 
-/// Response body for `POST /v1/policies/rollback`.
+/// Response body for `POST /v1/policies/rollback` and `POST /v1/registry/rollback`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RollbackPolicyResponse {
     /// Newly activated monotonic generation number.
     pub generation: u64,
-    /// Historical generation whose source was restored.
+    /// Historical generation whose bundle was restored.
     pub restored_from: u64,
     /// Cryptographic digest of the restored policy source.
     pub policy_hash: String,
+    /// Cryptographic digest of the restored Registry.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub registry_hash: String,
+    /// Unified cryptographic digest of the restored Security Model Bundle.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_hash: String,
     /// Number of compiled rules in the restored policy set.
     pub rule_count: usize,
     /// Whether all rules carry explicit stable IDs.
@@ -1212,8 +1630,8 @@ pub struct ValidatePolicyRequest {
     /// When `true`, replays retained events on off-lock shadow authorizers to compute decision diffs.
     #[serde(default)]
     pub replay_diff: bool,
-    /// Optional group scope filter for shadow replay diff.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional workspace/group scope filter for shadow replay diff.
+    #[serde(default, alias = "workspace_id", skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
     /// Maximum number of diff samples to return (default 50, max 500).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1263,10 +1681,10 @@ pub struct PolicyReplayDiff {
     pub samples: Vec<PolicyReplayDiffSample>,
 }
 
-/// Response body for `POST /v1/policies/validate`.
+/// Response body for `POST /v1/policies/validate` and `POST /v1/policies/documents/validate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ValidatePolicyResponse {
-    /// Whether the candidate policy passed all 5 validation stages.
+    /// Whether the candidate policy passed all validation stages.
     pub valid: bool,
     /// Validation or compilation error messages when `valid == false`.
     #[serde(default)]
@@ -1281,6 +1699,15 @@ pub struct ValidatePolicyResponse {
     /// Compiled rule summaries when `valid == true`.
     #[serde(default)]
     pub rules: Vec<PolicyRuleInfo>,
+    /// Server-assembled candidate source text when available.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assembled_source: String,
+    /// 1-indexed line spans for each enabled document inside `assembled_source`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub document_spans: Vec<DocumentSpan>,
+    /// Candidate Security Model Bundle hash when `valid == true`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_hash: String,
     /// Optional shadow replay comparison when `replay_diff == true` and `valid == true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_diff: Option<PolicyReplayDiff>,
@@ -1327,6 +1754,18 @@ pub struct MetricsResponse {
     /// Per-group capacity and budget watermarks.
     #[serde(default)]
     pub groups: Vec<GroupSummary>,
+    /// Cumulative decisions served via the read-only security fast path.
+    #[serde(default)]
+    pub security_fastpath_decisions: u64,
+    /// Cumulative decisions served via the mutating security write path.
+    #[serde(default)]
+    pub security_mutating_decisions: u64,
+    /// Total decision audit database commit transactions executed.
+    #[serde(default)]
+    pub audit_commit_txns: u64,
+    /// Total decision audit records committed across all transactions.
+    #[serde(default)]
+    pub audit_committed_records: u64,
 }
 
 /// Response body for `GET /v1/schema`.
@@ -1336,6 +1775,972 @@ pub struct SchemaResponse {
     pub action_schema: String,
     /// Active pinned Dogwood event schema (`.dwschema`).
     pub event_schema: String,
+}
+
+// ---------------------------------------------------------------------------
+// Three-layer policy documents, roles, and dynamic resource group DTOs
+// ---------------------------------------------------------------------------
+
+/// Governance layer assigned to a named Dogwood policy document.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PolicyLayer {
+    /// Mandatory global guardrails compiled first.
+    #[default]
+    Global,
+    /// Reusable role-scoped policy templates.
+    Role,
+    /// Workspace or group-scoped policy overrides.
+    Workspace,
+    /// Dynamic resource-tag protection rules.
+    Resource,
+}
+
+impl PolicyLayer {
+    /// Returns the lowercase wire representation of this layer.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Role => "role",
+            Self::Workspace => "workspace",
+            Self::Resource => "resource",
+        }
+    }
+}
+
+impl fmt::Display for PolicyLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Declarative governance metadata linking a policy document to roles, workspaces, or resource tags.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyBindings {
+    /// Role identifiers associated with this policy document.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Workspace/group identifiers associated with this policy document.
+    #[serde(default)]
+    pub workspaces: Vec<String>,
+    /// Resource tag identifiers associated with this policy document.
+    #[serde(default)]
+    pub resource_tags: Vec<String>,
+}
+
+impl PolicyBindings {
+    /// Returns `true` when no roles, workspaces, or resource tags are bound.
+    pub fn is_empty(&self) -> bool {
+        self.roles.is_empty() && self.workspaces.is_empty() && self.resource_tags.is_empty()
+    }
+}
+
+/// Summary metadata for a single named Dogwood policy document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyDocumentSummary {
+    /// Unique document identifier.
+    pub id: String,
+    /// Governance layer determining compilation order.
+    pub layer: PolicyLayer,
+    /// Optional human-readable description.
+    #[serde(default)]
+    pub description: String,
+    /// Whether this document is currently included in the active compiled bundle.
+    pub enabled: bool,
+    /// Deterministic ordering priority within the same layer (ascending).
+    pub priority: i32,
+    /// Number of compiled rules defined in this document.
+    pub rule_count: usize,
+    /// SHA-256 hex digest of this document's `.dw` source.
+    pub policy_hash: String,
+    /// Monotonic per-document revision counter.
+    pub version: u64,
+    /// Last modification timestamp in Unix nanoseconds.
+    pub updated_at_ns: i64,
+    /// Optional operator identifier who last modified this document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Optional change comment recorded on the last modification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    /// Declarative role, workspace, and resource-tag bindings.
+    #[serde(default)]
+    pub bindings: PolicyBindings,
+}
+
+/// Full details and source text for a single named Dogwood policy document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyDocumentDetail {
+    /// Unique document identifier.
+    pub id: String,
+    /// Governance layer determining compilation order.
+    pub layer: PolicyLayer,
+    /// Optional human-readable description.
+    #[serde(default)]
+    pub description: String,
+    /// Whether this document is currently included in the active compiled bundle.
+    pub enabled: bool,
+    /// Deterministic ordering priority within the same layer (ascending).
+    pub priority: i32,
+    /// Number of compiled rules defined in this document.
+    pub rule_count: usize,
+    /// SHA-256 hex digest of this document's `.dw` source.
+    pub policy_hash: String,
+    /// Monotonic per-document revision counter.
+    pub version: u64,
+    /// Last modification timestamp in Unix nanoseconds.
+    pub updated_at_ns: i64,
+    /// Optional operator identifier who last modified this document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Optional change comment recorded on the last modification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    /// Declarative role, workspace, and resource-tag bindings.
+    #[serde(default)]
+    pub bindings: PolicyBindings,
+    /// Raw Dogwood `.dw` policy source text for this document.
+    pub source: String,
+    /// Compiled rule summaries belonging to this document.
+    #[serde(default)]
+    pub rules: Vec<PolicyRuleInfo>,
+}
+
+/// Response body for `GET /v1/policies/documents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListPolicyDocumentsResponse {
+    /// Currently active global security model generation.
+    pub generation: u64,
+    /// Cryptographic digest of the active assembled policy bundle.
+    pub policy_hash: String,
+    /// Unified cryptographic digest of the active Security Model Bundle.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_hash: String,
+    /// Server-assembled source across all enabled policy documents.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assembled_source: String,
+    /// 1-indexed line spans for each enabled policy document within `assembled_source`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub document_spans: Vec<DocumentSpan>,
+    /// Policy document summaries ordered deterministically by `(layer, priority, id)`.
+    pub documents: Vec<PolicyDocumentSummary>,
+}
+
+/// Request body for `PUT /v1/policies/documents/{doc_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertPolicyDocumentRequest {
+    /// Governance layer for the document.
+    pub layer: PolicyLayer,
+    /// Optional human-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Whether the document is enabled in the compiled bundle (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Ordering priority within the layer (defaults to `0`).
+    #[serde(default)]
+    pub priority: i32,
+    /// Dogwood `.dw` source text for this document.
+    pub source: String,
+    /// Declarative role, workspace, and resource-tag bindings.
+    #[serde(default)]
+    pub bindings: PolicyBindings,
+    /// Optional CAS precondition requiring the active policy generation to match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+    /// Optional operator identifier recorded in policy version history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Optional change comment recorded in policy version history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+/// Response body for `PUT /v1/policies/documents/{doc_id}` and `PATCH /v1/policies/documents/{doc_id}/enabled`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutPolicyDocumentResponse {
+    /// Updated policy document detail.
+    pub document: PolicyDocumentDetail,
+    /// Newly activated global security model generation number.
+    pub generation: u64,
+    /// Cryptographic digest of the active assembled policy bundle.
+    pub policy_hash: String,
+    /// Unified cryptographic digest of the active Security Model Bundle.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_hash: String,
+    /// Total compiled rule count across all enabled documents.
+    pub total_rule_count: usize,
+    /// Whether all rules across the assembled bundle carry explicit stable IDs.
+    pub stable_ids: bool,
+    /// Number of retained historical events replayed into the updated authorizer.
+    pub replayed_events: usize,
+    /// Non-fatal warnings emitted during compilation or replay.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Request body for `PATCH /v1/policies/documents/{doc_id}/enabled`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TogglePolicyDocumentRequest {
+    /// Target enabled state for the document.
+    pub enabled: bool,
+    /// Optional CAS precondition requiring the active policy generation to match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+    /// Optional operator identifier recorded in policy version history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Optional change comment recorded in policy version history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+/// Request body for `POST /v1/policies/documents/validate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidatePolicyDocumentRequest {
+    /// Identifier of the candidate policy document to upsert or remove during dry-run validation.
+    pub document_id: String,
+    /// Candidate governance layer (defaults to `"global"`).
+    #[serde(default)]
+    pub layer: PolicyLayer,
+    /// Candidate enabled flag (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Candidate ordering priority within the layer (defaults to `0`).
+    #[serde(default)]
+    pub priority: i32,
+    /// Candidate Dogwood `.dw` source text.
+    #[serde(default)]
+    pub source: String,
+    /// Optional candidate governance bindings metadata checked for drift against `source`.
+    #[serde(default)]
+    pub bindings: PolicyBindings,
+    /// When `true`, validates removing `document_id` from the active bundle instead of upserting it.
+    #[serde(default)]
+    pub delete: bool,
+    /// When `true`, replays retained events on off-lock shadow authorizers to compute decision diffs.
+    #[serde(default)]
+    pub replay_diff: bool,
+    /// Optional workspace/group scope filter for shadow replay diff.
+    #[serde(default, alias = "workspace_id", skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    /// Maximum number of diff samples to return (default 50, max 500).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_samples: Option<usize>,
+}
+
+/// Response body for `DELETE /v1/policies/documents/{doc_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletePolicyDocumentResponse {
+    /// Identifier of the removed policy document.
+    pub deleted_id: String,
+    /// Newly activated global security model generation number.
+    pub generation: u64,
+    /// Cryptographic digest of the active assembled policy bundle.
+    pub policy_hash: String,
+    /// Unified cryptographic digest of the active Security Model Bundle.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_hash: String,
+    /// Total compiled rule count across remaining enabled documents.
+    pub total_rule_count: usize,
+    /// Whether all rules across the assembled bundle carry explicit stable IDs.
+    pub stable_ids: bool,
+    /// Number of retained historical events replayed into the updated authorizer.
+    pub replayed_events: usize,
+    /// Non-fatal warnings emitted during compilation or replay.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Summary of a server-managed `Box::Role` definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleSummary {
+    /// Unique role identifier (`Box::Role::<role_id>`).
+    pub role_id: String,
+    /// Optional human-readable description.
+    #[serde(default)]
+    pub description: String,
+    /// Direct parent roles inherited by this role.
+    #[serde(default)]
+    pub parent_roles: Vec<String>,
+    /// Distinct agent identifiers currently assigned this role.
+    #[serde(default)]
+    pub assigned_agents: Vec<String>,
+    /// Creation timestamp in Unix nanoseconds.
+    pub created_at_ns: i64,
+    /// Last modification timestamp in Unix nanoseconds.
+    pub updated_at_ns: i64,
+}
+
+/// Binding assigning one or more roles to an agent globally or within a single workspace/group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRoleBinding {
+    /// Agent principal identifier (`Box::Agent`).
+    pub agent_id: String,
+    /// Optional workspace/group scope (`null` applies globally across all workspaces).
+    #[serde(default)]
+    pub group_id: Option<String>,
+    /// Direct role identifiers assigned under this binding.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Last modification timestamp in Unix nanoseconds.
+    pub updated_at_ns: i64,
+}
+
+/// Response body for `GET /v1/roles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListRolesResponse {
+    /// Defined roles sorted by `role_id`.
+    pub roles: Vec<RoleSummary>,
+    /// Active global and workspace-scoped agent role bindings.
+    pub bindings: Vec<AgentRoleBinding>,
+}
+
+/// Request body for `PUT /v1/roles/{role_id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertRoleRequest {
+    /// Optional human-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Direct parent roles inherited by this role (must exist and remain acyclic).
+    #[serde(default)]
+    pub parent_roles: Vec<String>,
+}
+
+/// Response body for `DELETE /v1/roles/{role_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteRoleResponse {
+    /// Identifier of the deleted role.
+    pub role_id: String,
+    /// Whether the role was deleted.
+    pub deleted: bool,
+    /// Number of agent role bindings from which this role was detached.
+    pub detached_bindings: usize,
+}
+
+/// Response body for `GET /v1/agents/{agent_id}/roles` and `PUT /v1/agents/{agent_id}/roles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRolesResponse {
+    /// Agent principal identifier.
+    pub agent_id: String,
+    /// Global roles assigned across all workspaces.
+    #[serde(default)]
+    pub global_roles: Vec<String>,
+    /// Additional roles assigned per workspace/group identifier.
+    #[serde(default)]
+    pub workspace_roles: BTreeMap<String, Vec<String>>,
+}
+
+/// Request body for `PUT /v1/agents/{agent_id}/roles`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAgentRolesRequest {
+    /// Direct role identifiers to assign (empty clears the binding for `(agent_id, workspace_id)`).
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Optional workspace/group scope (`null` targets global roles).
+    #[serde(default, alias = "workspace_id")]
+    pub group_id: Option<String>,
+}
+
+/// Matcher kind classifying how a [`ResourceMatcher`] inspects a Dogwood request event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceMatcherKind {
+    /// Glob pattern against normalized filesystem paths (`fs:*`).
+    FsPath,
+    /// Glob pattern against normalized lowercase target hosts (`http:request`, `net:connect`, `websocket:connect`).
+    HttpHost,
+    /// Glob pattern against host, optional URL path glob, and optional HTTP method (`http:request`).
+    HttpUrl,
+    /// Glob pattern against MCP server name and optional MCP tool glob (`mcp:call`).
+    McpServer,
+}
+
+/// Predicate matching a Dogwood request event to a [`ResourceGroup`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceMatcher {
+    /// Resource matcher kind.
+    pub kind: ResourceMatcherKind,
+    /// Primary glob pattern (filesystem path, lowercase host, or MCP server name).
+    pub pattern: String,
+    /// Optional MCP tool glob pattern (used when `kind == ResourceMatcherKind::McpServer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_pattern: Option<String>,
+    /// Optional case-insensitive HTTP method filter (used when `kind == ResourceMatcherKind::HttpUrl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Optional URL path glob pattern (used when `kind == ResourceMatcherKind::HttpUrl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_path_pattern: Option<String>,
+}
+
+/// Dynamic resource group attaching `res_tags` and optional IFC taint tags to matching requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceGroup {
+    /// Unique resource group identifier.
+    pub id: String,
+    /// Optional human-readable description.
+    #[serde(default)]
+    pub description: String,
+    /// Whether this resource group is actively evaluated on requests.
+    pub enabled: bool,
+    /// Resource tags injected into `context.dbox.res_tags`.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Optional dynamic confidentiality taint tags bridged into IFC source classification.
+    #[serde(default)]
+    pub conf_tags: Vec<String>,
+    /// Optional dynamic integrity defect tags bridged into IFC source classification.
+    #[serde(default)]
+    pub integ_tags: Vec<String>,
+    /// Matchers selecting events belonging to this resource group.
+    #[serde(default)]
+    pub matchers: Vec<ResourceMatcher>,
+    /// Last modification timestamp in Unix nanoseconds.
+    pub updated_at_ns: i64,
+}
+
+/// Response body for `GET /v1/resources/groups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListResourceGroupsResponse {
+    /// Defined resource groups sorted by `id`.
+    pub groups: Vec<ResourceGroup>,
+}
+
+/// Request body for `PUT /v1/resources/groups/{group_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertResourceGroupRequest {
+    /// Optional human-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Whether this resource group is actively evaluated (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Resource tags injected into `context.dbox.res_tags`.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Optional dynamic confidentiality taint tags bridged into IFC source classification.
+    #[serde(default)]
+    pub conf_tags: Vec<String>,
+    /// Optional dynamic integrity defect tags bridged into IFC source classification.
+    #[serde(default)]
+    pub integ_tags: Vec<String>,
+    /// Matchers selecting events belonging to this resource group.
+    #[serde(default)]
+    pub matchers: Vec<ResourceMatcher>,
+}
+
+/// Response body for `DELETE /v1/resources/groups/{group_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteResourceGroupResponse {
+    /// Identifier of the deleted resource group.
+    pub group_id: String,
+    /// Whether the resource group was deleted.
+    pub deleted: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Unified Registry, Verification Bundle & Operation / File Completion DTOs
+// ---------------------------------------------------------------------------
+
+/// Response body for `GET /v1/registry`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetRegistryResponse {
+    /// Active Security Model Bundle generation.
+    pub generation: u64,
+    /// Unified cryptographic digest of the active Security Model Bundle.
+    pub model_hash: String,
+    /// Cryptographic digest of the active Registry.
+    pub registry_hash: String,
+    /// Canonical two-block Registry configuration.
+    pub registry: RegistryConfig,
+    /// Pretty-printed `registry.toml` representation.
+    pub toml: String,
+    /// Transitive effective roles map (`role_id -> sorted effective role IDs`).
+    #[serde(default)]
+    pub effective_roles: BTreeMap<String, Vec<String>>,
+    /// Compiled resource summaries.
+    #[serde(default)]
+    pub effective_resources: Vec<EffectiveResourceSummary>,
+}
+
+/// Request body for `PUT /v1/registry` (accepts either structured `registry` JSON or raw `toml`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PutRegistryRequest {
+    /// Structured two-block Registry payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<RegistryConfig>,
+    /// Raw `registry.toml` source text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toml: Option<String>,
+    /// Optional CAS precondition requiring the active generation to match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+    /// Optional operator identifier recorded in bundle history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Optional change comment recorded in bundle history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+/// Response body for `PUT /v1/registry` and single-item Registry mutations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PutRegistryResponse {
+    /// Newly activated Security Model Bundle generation.
+    pub generation: u64,
+    /// Unified cryptographic digest of the activated Security Model Bundle.
+    pub model_hash: String,
+    /// Cryptographic digest of the activated Registry.
+    pub registry_hash: String,
+    /// Cryptographic digest of the active policy bundle.
+    pub policy_hash: String,
+    /// Updated canonical two-block Registry configuration.
+    pub registry: RegistryConfig,
+    /// Non-fatal warnings emitted during validation.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Request body for `PUT /v1/registry/agents/{agent_id}` (or `POST /v1/registry/agents`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertRegistryAgentRequest {
+    /// Agent entry fields (`id` defaults to path parameter when omitted).
+    #[serde(flatten)]
+    pub agent: AgentRegistryEntry,
+    /// Optional CAS precondition requiring the active generation to match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+    /// Optional operator identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Optional change comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+/// Request body for `PUT /v1/registry/resources/{resource_id}` (or `POST /v1/registry/resources`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpsertRegistryResourceRequest {
+    /// Resource entry fields (`id` defaults to path parameter when omitted).
+    #[serde(flatten)]
+    pub resource: ResourceRegistryEntry,
+    /// Optional CAS precondition requiring the active generation to match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+    /// Optional operator identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Optional change comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+/// Request body for `PUT /v1/registry/roles/{role_id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertRegistryRoleRequest {
+    /// Direct parent roles inherited by this role.
+    #[serde(default)]
+    pub parent_roles: Vec<String>,
+    /// Optional human-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional CAS precondition requiring the active generation to match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+    /// Optional operator identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Optional change comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+/// Response body for `PUT /v1/registry/roles/{role_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PutRegistryRoleResponse {
+    /// Updated role summary.
+    pub role: RoleSummary,
+    /// Newly activated Security Model Bundle and Registry metadata.
+    #[serde(flatten)]
+    pub bundle: PutRegistryResponse,
+}
+
+/// Query parameters for `DELETE /v1/registry/{agents,resources,roles}/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryDeleteQuery {
+    /// Optional CAS precondition requiring the active model generation to match (`409 Conflict`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+    /// Optional operator identifier recorded in version history (also accepts legacy `author`).
+    #[serde(default, alias = "author", skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+    /// Optional change note recorded in version history (also accepts legacy `comment`).
+    #[serde(default, alias = "comment", skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Response body for deleting an agent, resource, or role from `/v1/registry/*`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteRegistryItemResponse {
+    /// Deleted identifier.
+    pub id: String,
+    /// Whether the item was deleted.
+    pub deleted: bool,
+    /// Newly activated Security Model Bundle generation.
+    pub generation: u64,
+    /// Unified cryptographic digest of the activated Security Model Bundle.
+    pub model_hash: String,
+    /// Cryptographic digest of the updated Registry.
+    pub registry_hash: String,
+}
+
+/// Response body for `GET /v1/verification/bundle` (Admin Key).
+///
+/// Captures the immutable Security Model Bundle consumed by static analyzers and control planes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerificationBundleResponse {
+    /// Active Security Model Bundle generation.
+    pub generation: u64,
+    /// Schema contract version (for example `"2.1.0"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schema_version: String,
+    /// Unified cryptographic digest over `(registry_hash, policy_hash, schema_hash, runtime_controls_hash)`.
+    pub model_hash: String,
+    /// Cryptographic digest of the active Registry.
+    pub registry_hash: String,
+    /// Cryptographic digest of the assembled active policy set.
+    pub policy_hash: String,
+    /// Cryptographic digest of the active Cedar action and Dogwood event schemas.
+    pub schema_hash: String,
+    /// Server-assembled Dogwood `.dw` source across all enabled policy documents.
+    pub assembled_source: String,
+    /// Full details of all policy documents in deterministic order.
+    pub documents: Vec<PolicyDocumentDetail>,
+    /// 1-indexed line spans for each enabled document inside `assembled_source`.
+    pub document_spans: Vec<DocumentSpan>,
+    /// Active augmented Cedar action schema (`.cedarschema`).
+    pub schema_cedar: String,
+    /// Active pinned Dogwood event schema (`.dwschema`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub event_schema: String,
+    /// Active two-block Registry configuration.
+    pub registry: RegistryConfig,
+    /// Transitive effective roles map (`role_id -> sorted effective roles`).
+    pub effective_roles: BTreeMap<String, Vec<String>>,
+    /// Compiled resource summaries.
+    pub effective_resources: Vec<EffectiveResourceSummary>,
+    /// Active operational runtime controls.
+    pub runtime_controls: RuntimeControlsConfig,
+}
+
+/// Six-state lifecycle for a governed operation tracked across decide, record, and release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OperationLifecycleState {
+    /// Initial pre-execution authorization request observed.
+    Requested,
+    /// Request was authorized (`Allow`).
+    Authorized,
+    /// Node reported successful completion.
+    Completed,
+    /// Request was denied or node reported execution error.
+    Failed,
+    /// Node reported an indeterminate execution outcome.
+    Indeterminate,
+    /// Operation completed and settled (for example approved/declassified or reclaimed).
+    Settled,
+}
+
+/// Review lifecycle status for a persisted [`FileCompletionRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FileReviewStatus {
+    /// Write/move is incomplete (`descriptor_issued`, `indeterminate`, `error`, or missing digest).
+    Pending,
+    /// Stable file completion recorded with `file_meta` + `file_content_sha256` and non-empty
+    /// confidentiality or integrity taint; ready for review.
+    Ready,
+    /// Stable file completion recorded with empty effective confidentiality and integrity labels;
+    /// no review or redaction is required.
+    Clean,
+    /// A reviewer or redactor daemon has claimed the snapshot for scanning.
+    Scanning,
+    /// Object version was declassified/endorsed via `POST /v1/taint/declassify` or `endorse`.
+    Approved,
+    /// Automated reviewer rejected the snapshot (manual review or remediation required).
+    Rejected,
+    /// A newer write/move produced a newer object version for the same `object_ref`.
+    Superseded,
+    /// Reviewer encountered an internal/fail-closed error while scanning this snapshot.
+    Error,
+}
+
+impl FileReviewStatus {
+    /// Returns the canonical PascalCase wire string for this review status.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Ready => "Ready",
+            Self::Clean => "Clean",
+            Self::Scanning => "Scanning",
+            Self::Approved => "Approved",
+            Self::Rejected => "Rejected",
+            Self::Superseded => "Superseded",
+            Self::Error => "Error",
+        }
+    }
+
+    /// Returns `true` when this review status is terminal and will not return to `Ready`.
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Clean | Self::Approved | Self::Rejected | Self::Superseded | Self::Error
+        )
+    }
+}
+
+impl fmt::Display for FileReviewStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for FileReviewStatus {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" => Ok(Self::Pending),
+            "ready" => Ok(Self::Ready),
+            "clean" => Ok(Self::Clean),
+            "scanning" => Ok(Self::Scanning),
+            "approved" => Ok(Self::Approved),
+            "rejected" => Ok(Self::Rejected),
+            "superseded" => Ok(Self::Superseded),
+            "error" => Ok(Self::Error),
+            other => Err(format!(
+                "unknown file review status `{other}`; expected Pending, Ready, Clean, Scanning, Approved, Rejected, Superseded, or Error"
+            )),
+        }
+    }
+}
+
+/// Durable file completion record persisted atomically inside `POST /v1/record`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCompletionRecord {
+    /// Monotonically increasing durable cursor identifier.
+    pub completion_id: u64,
+    /// Monotonically increasing sequence bumped on creation and every status transition.
+    #[serde(default)]
+    pub updated_seq: u64,
+    /// Correlated request identifier linking decide, record, and release.
+    pub request_id: String,
+    /// Workspace scope identifier.
+    pub workspace_id: String,
+    /// Agent principal ID that produced the file write/move.
+    pub producer_id: String,
+    /// Typed canonical object reference (for example `"inode:1:42:0"` or `"path:/workspace/outbox/a.txt"`).
+    pub object_ref: String,
+    /// Object label version at the time of completion.
+    pub object_version: u64,
+    /// Normalized filesystem path written or moved to.
+    pub path: String,
+    /// Lowercase hex SHA-256 digest of the completed file contents (empty when `Pending` without digest).
+    pub content_sha256: String,
+    /// Effective confidentiality tags on this object version.
+    #[serde(default)]
+    pub effective_conf: Vec<String>,
+    /// Effective integrity defect tags on this object version.
+    #[serde(default)]
+    pub effective_integ: Vec<String>,
+    /// Normalized 2-segment confidentiality classes for `effective_conf`.
+    #[serde(default)]
+    pub effective_conf_classes: Vec<String>,
+    /// Normalized 2-segment integrity defect classes for `effective_integ`.
+    #[serde(default)]
+    pub effective_integ_classes: Vec<String>,
+    /// Current review lifecycle state.
+    pub review_status: FileReviewStatus,
+    /// Optional structured reason set by reviewer/redactor on `Rejected` or `Error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_reason: Option<String>,
+    /// Principal identifier of the reviewer that scanned/approved/rejected this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_id: Option<String>,
+    /// Active Security Model Bundle hash at completion time.
+    pub model_hash: String,
+    /// Creation timestamp in Unix nanoseconds.
+    pub created_at_ns: u64,
+    /// Last modification timestamp in Unix nanoseconds.
+    pub updated_at_ns: u64,
+}
+
+impl FileCompletionRecord {
+    /// Computes the union of declared `effective_conf_classes` and normalized 2-segment
+    /// projections of `effective_conf`.
+    pub fn resolved_conf_classes(&self) -> BTreeSet<String> {
+        let mut classes = BTreeSet::new();
+        for class in &self.effective_conf_classes {
+            let trimmed = class.trim();
+            if !trimmed.is_empty() {
+                classes.insert(trimmed.to_string());
+            }
+        }
+        for label in &self.effective_conf {
+            if let Some(projected) = project_label_class(label) {
+                classes.insert(projected);
+            }
+        }
+        classes
+    }
+
+    /// Returns `true` when this record carries any integrity defect label or class.
+    pub fn has_integrity_defects(&self) -> bool {
+        self.effective_integ_classes
+            .iter()
+            .any(|s| !s.trim().is_empty())
+            || self.effective_integ.iter().any(|s| !s.trim().is_empty())
+    }
+}
+
+/// Payload emitted on SSE `event: lagged` notifications when a stream consumer falls behind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaggedEvent {
+    /// Number of broadcast events dropped on the live SSE channel (`0` on backfill truncation).
+    pub skipped: u64,
+    /// Whether the consumer must resync via REST backfill before resuming live streaming.
+    #[serde(default)]
+    pub resync_required: bool,
+    /// Latest completion ID available via REST backfill.
+    #[serde(default)]
+    pub latest_completion_id: u64,
+    /// Last `updated_seq` cursor delivered prior to the lag signal.
+    #[serde(default)]
+    pub last_updated_seq: u64,
+}
+
+/// Query parameters for `GET /v1/operations/completions`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionsQuery {
+    /// Optional workspace scope filter (enforced against `Agent Key` workspace).
+    #[serde(default, alias = "group_id", skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Return only completion records with `completion_id > since_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_id: Option<u64>,
+    /// Return only completion records with `updated_seq > since_seq` (captures status transitions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_seq: Option<u64>,
+    /// Optional review status filter (for example `"Ready"` or `"Pending"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<FileReviewStatus>,
+    /// Maximum number of completion records to return (default 100, max 1000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// Response body for `GET /v1/operations/completions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionsResponse {
+    /// Matching file completion records.
+    pub completions: Vec<FileCompletionRecord>,
+    /// Latest persisted `completion_id` known to the server (`0` if none exist).
+    pub latest_completion_id: u64,
+    /// Total count of `Ready` completion records across the full store (scoped by
+    /// `workspace_id` when filtered or enforced), independent of page limits and cursors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_count: Option<u64>,
+}
+
+/// Query parameters for `GET /v1/operations/completions/stream` (SSE).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionsStreamQuery {
+    /// Optional workspace scope filter (enforced against `Agent Key` workspace).
+    #[serde(default, alias = "group_id", skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Resume cursor; replays persisted records with `completion_id > since_id` before streaming live events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_id: Option<u64>,
+    /// Resume cursor on monotonic `updated_seq`; replays persisted records with `updated_seq > since_seq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_seq: Option<u64>,
+}
+
+/// Request body for `PATCH /v1/operations/completions/{completion_id}/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchCompletionStatusRequest {
+    /// Target status (`"Clean"`, `"Scanning"`, `"Rejected"`, or `"Error"`).
+    pub status: FileReviewStatus,
+    /// Optional human-readable reason (recorded on `"Rejected"` or `"Error"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Optional optimistic concurrency precondition on `object_version` (`409 Conflict` on mismatch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_version: Option<u64>,
+    /// Optional optimistic concurrency precondition on `content_sha256` (`409 Conflict` on mismatch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+}
+
+/// Canonical alias for [`PatchCompletionStatusRequest`].
+pub type UpdateCompletionStatusRequest = PatchCompletionStatusRequest;
+
+/// Release transition audit item included in [`OperationTraceResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseAuditItem {
+    /// Transition action (`"taint:declassify"` or `"taint:endorse"`).
+    pub action: String,
+    /// Object identifier / reference.
+    pub object_id: String,
+    /// Content SHA-256 digest bound to the transition.
+    pub content_sha256: String,
+    /// Label before transition.
+    pub from: TaintLabel,
+    /// Label after transition.
+    pub to: TaintLabel,
+    /// Approving principal identifier.
+    pub approver: String,
+    /// Requesting principal identifier.
+    pub requester: String,
+    /// Human-readable audit reason.
+    pub reason: String,
+    /// Security Model Bundle hash at commit time.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_hash: String,
+    /// Commit timestamp in Unix nanoseconds.
+    pub ts_ns: i64,
+}
+
+/// Unified operation trace returned by `GET /v1/operations/{request_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OperationTraceResponse {
+    /// Request correlation identifier.
+    pub request_id: String,
+    /// Current lifecycle state of this operation.
+    pub state: OperationLifecycleState,
+    /// Workspace scope identifier, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Principal identifier, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Dogwood action name, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// Security Model Bundle hash observed for this operation, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_hash: Option<String>,
+    /// Persisted decision audit record for this `request_id`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionAuditRecord>,
+    /// Retained event log records (request/response/error) linked to this `request_id`.
+    #[serde(default)]
+    pub events: Vec<EventRecordItem>,
+    /// Persisted file completion records linked to this `request_id`.
+    #[serde(default)]
+    pub completions: Vec<FileCompletionRecord>,
+    /// Release transition audits matching objects produced by this `request_id`.
+    #[serde(default)]
+    pub release_audits: Vec<ReleaseAuditItem>,
 }
 
 #[cfg(test)]
@@ -1413,6 +2818,10 @@ mod tests {
             503
         );
         assert_eq!(
+            ApiError::new(error_code::APPROVAL_KEY_NOT_CONFIGURED, "unconfigured").status_code(),
+            503
+        );
+        assert_eq!(
             ApiError::new(error_code::STORAGE_ERROR, "io").status_code(),
             500
         );
@@ -1473,7 +2882,7 @@ mod tests {
         let req = DecideRequest::with_envelope(
             serde_json::json!({"action": "fs:move"}),
             RequestEnvelope {
-                delegation: Some("tok".to_string()),
+                delegation_permit: Some("tok".to_string()),
                 task_id: Some("t1".to_string()),
                 file_meta: Some(FileObjectMeta::new(1, 2, 3)),
                 move_id: Some("m1".to_string()),
@@ -1482,6 +2891,7 @@ mod tests {
                 content_sha256: Some("deadbeef".to_string()),
                 typed_channel: Some("status".to_string()),
                 typed_enum_size: Some(4),
+                typed_enum_value: Some("ok".to_string()),
                 file_content_sha256: Some("cafebabe".to_string()),
                 file_hash_drift_unverifiable: true,
                 writable_mounts: Some(vec!["/workspace".to_string()]),
@@ -1489,6 +2899,7 @@ mod tests {
             },
         );
         let wire = serde_json::to_string(&req).unwrap();
+        assert!(wire.contains(r#""delegation_permit":"tok""#));
         assert!(wire.contains(r#""gen":3"#));
         assert!(wire.contains(r#""file_content_sha256":"cafebabe""#));
         assert!(wire.contains(r#""file_hash_drift_unverifiable":true"#));
@@ -1496,6 +2907,11 @@ mod tests {
         assert!(wire.contains(r#""nlink_after_delete":0"#));
         let decoded: DecideRequest = serde_json::from_str(&wire).unwrap();
         assert_eq!(decoded, req);
+
+        // Legacy `delegation` alias in RequestEnvelope deserializes into `delegation_permit`.
+        let legacy_env: RequestEnvelope =
+            serde_json::from_str(r#"{"delegation":"legacy-tok"}"#).unwrap();
+        assert_eq!(legacy_env.delegation_permit.as_deref(), Some("legacy-tok"));
 
         // Default `file_hash_drift_unverifiable = false` is omitted on the wire and defaults to false.
         let default_env_json = serde_json::to_string(&RequestEnvelope::default()).unwrap();
@@ -1618,16 +3034,45 @@ mod tests {
         let label = TaintLabel::from_tags(["secret:env"], ["untrusted:web"]);
         let declass = DeclassifyRequest {
             object_id: "msg-1".to_string(),
+            object_version: Some(3),
+            workspace_id: Some("ws-1".to_string()),
             content_sha256: "abc123".to_string(),
             from_label: label.clone(),
             to_label: TaintLabel::empty(),
             requester: "agent-a".to_string(),
             reason: "redacted".to_string(),
-            approval_token: Some("appr-1".to_string()),
+            release_approval: Some("appr-1".to_string()),
+            delegation_permit: Some("deleg-1".to_string()),
         };
         let decoded: DeclassifyRequest =
             serde_json::from_str(&serde_json::to_string(&declass).unwrap()).unwrap();
         assert_eq!(decoded, declass);
+
+        // Legacy aliases (`object_ref`, `group_id`, `approval_token`, `delegation`) deserialize cleanly.
+        let legacy_declass: DeclassifyRequest = serde_json::from_str(
+            r#"{
+                "object_ref": "inode:1:2:0",
+                "group_id": "ws-legacy",
+                "content_sha256": "abc123",
+                "from_label": {"conf":["secret:env"],"integ":[]},
+                "to_label": {"conf":[],"integ":[]},
+                "requester": "agent-a",
+                "reason": "clean",
+                "approval_token": "legacy-appr",
+                "delegation": "legacy-deleg"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_declass.object_id, "inode:1:2:0");
+        assert_eq!(legacy_declass.workspace_id.as_deref(), Some("ws-legacy"));
+        assert_eq!(
+            legacy_declass.release_approval.as_deref(),
+            Some("legacy-appr")
+        );
+        assert_eq!(
+            legacy_declass.delegation_permit.as_deref(),
+            Some("legacy-deleg")
+        );
 
         let state = TaintStateResponse {
             principal_count: 2,
@@ -1635,6 +3080,12 @@ mod tests {
             object_count: 3,
             taint_spread: 0.5,
             alerts: vec!["spread threshold reached".to_string()],
+            structured_alerts: vec![TaintAlert::new(
+                "spread threshold reached",
+                Some("agent-a".to_string()),
+                Some("ws-1".to_string()),
+                Some("task-1".to_string()),
+            )],
             principals: vec![PrincipalTaintSummary {
                 agent_id: "agent-a".to_string(),
                 task_id: "task-1".to_string(),
@@ -1647,5 +3098,198 @@ mod tests {
         let decoded_state: TaintStateResponse =
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         assert_eq!(decoded_state, state);
+
+        // Legacy TaintStateResponse without `structured_alerts` deserializes cleanly.
+        let legacy_state: TaintStateResponse = serde_json::from_str(
+            r#"{"principal_count":1,"tainted_principal_count":0,"object_count":0,"taint_spread":0.0,"alerts":["legacy"],"principals":[]}"#,
+        )
+        .unwrap();
+        assert!(legacy_state.structured_alerts.is_empty());
+        assert_eq!(legacy_state.alerts, vec!["legacy".to_string()]);
+
+        // TaintAlert with omitted optional attribution fields defaults to None.
+        let legacy_alert: TaintAlert = serde_json::from_str(r#"{"message":"plain"}"#).unwrap();
+        assert!(!legacy_alert.has_structured_scope());
+        assert_eq!(legacy_alert, TaintAlert::legacy("plain"));
+    }
+
+    #[test]
+    fn layered_policy_roles_and_resource_group_dtos_roundtrip_and_stay_backward_compatible() {
+        assert_eq!(crate::ROLE_TYPE, "Box::Role");
+        assert!(PolicyLayer::Global < PolicyLayer::Role);
+        assert!(PolicyLayer::Role < PolicyLayer::Workspace);
+        assert!(PolicyLayer::Workspace < PolicyLayer::Resource);
+        assert_eq!(
+            serde_json::to_string(&PolicyLayer::Workspace).unwrap(),
+            "\"workspace\""
+        );
+
+        // Legacy GetPoliciesResponse without `documents` deserializes cleanly and omits empty vec.
+        let legacy_pol: GetPoliciesResponse = serde_json::from_str(
+            r#"{"source":"permit(principal,action,resource);","generation":1,"policy_hash":"h","rule_count":1,"stable_ids":true,"rules":[]}"#,
+        )
+        .unwrap();
+        assert!(legacy_pol.documents.is_empty());
+        assert!(
+            !serde_json::to_string(&legacy_pol)
+                .unwrap()
+                .contains("documents")
+        );
+
+        // Legacy AgentSummary, TokenInfo, CreateTokenRequest, DecisionAuditRecord deserialize cleanly.
+        let legacy_tok: CreateTokenRequest =
+            serde_json::from_str(r#"{"agent_id":"a1","group_id":"g1"}"#).unwrap();
+        assert!(legacy_tok.ambient);
+        assert!(legacy_tok.roles.is_empty());
+
+        let legacy_audit: DecisionAuditRecord = serde_json::from_str(
+            r#"{"audit_id":1,"ts_ns":10,"request_id":"r1","group_id":"g1","agent_id":"a1","action":"fs:read","input":{},"decision":"allow","generation":0,"policy_hash":"h"}"#,
+        )
+        .unwrap();
+        assert!(legacy_audit.roles.is_empty());
+        assert!(legacy_audit.resource_tags.is_empty());
+        let audit_wire = serde_json::to_string(&legacy_audit).unwrap();
+        assert!(!audit_wire.contains("\"roles\""));
+        assert!(!audit_wire.contains("\"resource_tags\""));
+
+        // Policy document DTO defaults & roundtrip.
+        let upsert_doc: UpsertPolicyDocumentRequest = serde_json::from_str(
+            r#"{"layer":"role","source":"@id(\"r\") permit(principal,action,resource);"}"#,
+        )
+        .unwrap();
+        assert!(upsert_doc.enabled);
+        assert_eq!(upsert_doc.priority, 0);
+        assert_eq!(upsert_doc.bindings, PolicyBindings::default());
+        assert_eq!(upsert_doc.description, None);
+
+        let val_doc: ValidatePolicyDocumentRequest = serde_json::from_str(
+            r#"{"document_id":"role-coder","source":"permit(principal,action,resource);"}"#,
+        )
+        .unwrap();
+        assert_eq!(val_doc.layer, PolicyLayer::Global);
+        assert!(val_doc.enabled);
+        assert_eq!(val_doc.priority, 0);
+        assert!(!val_doc.delete);
+        assert!(!val_doc.replay_diff);
+
+        // Resource group & matcher DTO roundtrip.
+        let rg_req: UpsertResourceGroupRequest = serde_json::from_str(
+            r#"{
+                "tags": ["res:migrations"],
+                "matchers": [{"kind":"fs_path","pattern":"/workspace/migrations/*"}]
+            }"#,
+        )
+        .unwrap();
+        assert!(rg_req.enabled);
+        assert_eq!(rg_req.matchers[0].kind, ResourceMatcherKind::FsPath);
+        let rg_json = serde_json::to_string(&rg_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<UpsertResourceGroupRequest>(&rg_json).unwrap(),
+            rg_req
+        );
+
+        let role_binding = AgentRoleBinding {
+            agent_id: "agent-1".to_string(),
+            group_id: None,
+            roles: vec!["coder".to_string()],
+            updated_at_ns: 42,
+        };
+        let binding_json = serde_json::to_string(&role_binding).unwrap();
+        assert!(binding_json.contains(r#""group_id":null"#));
+        assert_eq!(
+            serde_json::from_str::<AgentRoleBinding>(&binding_json).unwrap(),
+            role_binding
+        );
+
+        // FileCompletionRecord, PatchCompletionStatusRequest, AgentRestriction, CreateKeyRequest.
+        let comp = FileCompletionRecord {
+            completion_id: 7,
+            updated_seq: 7,
+            request_id: "req-7".to_string(),
+            workspace_id: "prod".to_string(),
+            producer_id: "coder-1".to_string(),
+            object_ref: "inode:1:42:0".to_string(),
+            object_version: 2,
+            path: "/workspace/outbox/report.md".to_string(),
+            content_sha256: "deadbeef".to_string(),
+            effective_conf: vec!["secret:env:prod".to_string()],
+            effective_integ: Vec::new(),
+            effective_conf_classes: vec!["secret:env".to_string()],
+            effective_integ_classes: Vec::new(),
+            review_status: FileReviewStatus::Ready,
+            review_reason: None,
+            reviewer_id: None,
+            model_hash: "mhash".to_string(),
+            created_at_ns: 100,
+            updated_at_ns: 100,
+        };
+        let comp_json = serde_json::to_string(&comp).unwrap();
+        assert!(comp_json.contains(r#""review_status":"Ready""#));
+        assert_eq!(
+            serde_json::from_str::<FileCompletionRecord>(&comp_json).unwrap(),
+            comp
+        );
+
+        let key_req: CreateKeyRequest = serde_json::from_str(
+            r#"{"agent_id":"redactor","group_id":"prod","require_delegation":true,"roles":["env-redactor"]}"#,
+        )
+        .unwrap();
+        assert_eq!(key_req.workspace_id, "prod");
+        assert!(key_req.effective_require_delegation());
+
+        // FileReviewStatus::Clean wire/Display/FromStr/is_terminal contract.
+        assert_eq!(FileReviewStatus::Clean.as_str(), "Clean");
+        assert_eq!(FileReviewStatus::Clean.to_string(), "Clean");
+        assert!(FileReviewStatus::Clean.is_terminal());
+        assert_eq!(
+            serde_json::to_string(&FileReviewStatus::Clean).unwrap(),
+            r#""Clean""#
+        );
+        assert_eq!(
+            serde_json::from_str::<FileReviewStatus>(r#""Clean""#).unwrap(),
+            FileReviewStatus::Clean
+        );
+        assert_eq!(
+            "clean".parse::<FileReviewStatus>().unwrap(),
+            FileReviewStatus::Clean
+        );
+        assert_eq!(
+            "Clean".parse::<FileReviewStatus>().unwrap(),
+            FileReviewStatus::Clean
+        );
+        assert!("bogus".parse::<FileReviewStatus>().is_err());
+
+        // CompletionsResponse.ready_count optional wire contract.
+        let comps_with_count = CompletionsResponse {
+            completions: vec![comp],
+            latest_completion_id: 7,
+            ready_count: Some(12),
+        };
+        let comps_wire = serde_json::to_string(&comps_with_count).unwrap();
+        assert!(comps_wire.contains(r#""ready_count":12"#));
+        assert_eq!(
+            serde_json::from_str::<CompletionsResponse>(&comps_wire).unwrap(),
+            comps_with_count
+        );
+        let comps_legacy: CompletionsResponse =
+            serde_json::from_str(r#"{"completions":[],"latest_completion_id":3}"#).unwrap();
+        assert_eq!(comps_legacy.ready_count, None);
+
+        // RegistryDeleteQuery supports both updated_by/note and legacy author/comment aliases.
+        let q_primary: RegistryDeleteQuery = serde_json::from_str(
+            r#"{"expected_generation":4,"updated_by":"ops","note":"retire agent"}"#,
+        )
+        .unwrap();
+        assert_eq!(q_primary.expected_generation, Some(4));
+        assert_eq!(q_primary.updated_by.as_deref(), Some("ops"));
+        assert_eq!(q_primary.note.as_deref(), Some("retire agent"));
+
+        let q_alias: RegistryDeleteQuery = serde_json::from_str(
+            r#"{"expected_generation":5,"author":"cli-admin","comment":"cleanup"}"#,
+        )
+        .unwrap();
+        assert_eq!(q_alias.expected_generation, Some(5));
+        assert_eq!(q_alias.updated_by.as_deref(), Some("cli-admin"));
+        assert_eq!(q_alias.note.as_deref(), Some("cleanup"));
     }
 }

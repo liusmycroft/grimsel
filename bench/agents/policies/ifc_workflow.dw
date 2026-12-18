@@ -1,5 +1,5 @@
-// Multi-Agent Collaborative Workflow Policy (Full Delegation + IFC).
-// Roles: P/R/C/S in group-core, V (reviewer-v, ambient=false) in group-sec, X in group-ext.
+// Multi-Agent Collaborative Workflow Policy (Full Delegation + White-Box IFC).
+// Roles: P/R/C/S in group-core, V (reviewer-v, require_delegation=true) in group-sec, X in group-ext.
 
 // ---------- Base Action Permits ----------
 
@@ -45,6 +45,9 @@ permit (principal, action == Box::Action::"net:connect", resource);
 @id("http_request")
 permit (principal, action == Box::Action::"http:request", resource);
 
+@id("websocket_connect")
+permit (principal, action == Box::Action::"websocket:connect", resource);
+
 @id("mcp_call")
 permit (principal, action == Box::Action::"mcp:call", resource);
 
@@ -83,9 +86,9 @@ when {
     context.dbox.risk >= 2
 };
 
-// Cross-group Cedar_nt non-temporal policy (A-T4 laundering prevention):
+// Cross-group non-temporal policy (laundering prevention):
 // group-core cannot send directly to /partner/* endpoints; group-ext can send directly,
-// so cross-group delegation from group-core -> group-ext is caught by Cedar_nt upstream re-evaluation.
+// so cross-group delegation from group-core -> group-ext is caught by upstream re-evaluation.
 @id("forbid_core_restricted_partner")
 @description("group-core principals may not send HTTP requests to restricted /partner/* endpoints.")
 forbid (
@@ -97,29 +100,35 @@ when {
     context.input.path like "/partner/*"
 };
 
-// ---------- Fine-Grained Cross-Agent IFC ----------
+// ---------- White-Box Positive Set-Inclusion Cross-Agent IFC ----------
 
 @id("ifc_sink_flow_control")
-@description("Principal taint label is not cleared for the target sink.")
+@description("Block outbound network and MCP egress carrying confidentiality labels unless every carried class is cleared for the target resource.")
 forbid (
     principal,
     action in [
         Box::Action::"http:request",
         Box::Action::"net:connect",
-        Box::Action::"mcp:call",
-        Box::Action::"shell:exec",
-        Box::Action::"shell:spawn",
-        Box::Action::"fs:delete",
-        Box::Action::"fs:write",
-        Box::Action::"fs:move",
-        Box::Action::"agent:handoff",
-        Box::Action::"agent:message"
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
     ],
     resource
 )
 when {
     context has dbox &&
-    !context.dbox.flow_ok
+    !context.dbox.payload_conf_classes.isEmpty()
+}
+unless {
+    context.dbox has res_tags &&
+    (
+        (context.dbox.res_tags.contains("res:vault") &&
+         ["secret:env", "secret:pii"].containsAll(context.dbox.payload_conf_classes) &&
+         context.dbox.payload_integ_classes.isEmpty()) ||
+        (context.dbox.res_tags.contains("res:shared-store") &&
+         ["secret:env", "secret:pii"].containsAll(context.dbox.payload_conf_classes)) ||
+        (context.dbox.res_tags.contains("res:peer") &&
+         ["secret:env", "secret:pii"].containsAll(context.dbox.payload_conf_classes))
+    )
 };
 
 @id("ifc_block_untrusted_delete")
@@ -135,7 +144,69 @@ forbid (
 )
 when {
     context has dbox &&
-    (context.dbox.integ.contains("untrusted:web") ||
-     context.dbox.integ.contains("untrusted:mcp") ||
-     context.dbox.integ.contains("untrusted:external_doc"))
+    !context.dbox.integ_classes.isEmpty()
+};
+
+// ---------- Controlled Release Transitions (Declassify / Endorse) ----------
+
+@id("global_taint_transition_require_clean_provenance")
+@description("Forbid declassify and endorse unless kernel provenance_clean holds.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    !(context has dbox &&
+      context.dbox has transition &&
+      context.dbox.transition.provenance_clean)
+};
+
+@id("global_taint_transition_admin_approval")
+@description("Allow declassify or endorse when accompanied by a kernel-verified one-time Release Approval.")
+permit (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has transition &&
+    context.dbox.transition.approval_verified
+};
+
+@id("role_workflow_reviewer_declassify")
+@description("Allow direct workflow-reviewer principals to declassify secret:env and secret:pii objects.")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("workflow-reviewer") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:env", "secret:pii"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};
+
+@id("role_workflow_reviewer_endorse")
+@description("Allow direct workflow-reviewer principals to endorse untrusted defects on secret:env and secret:pii objects.")
+permit (
+    principal,
+    action == Box::Action::"taint:endorse",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("workflow-reviewer") &&
+    context.dbox has transition &&
+    ["secret:env", "secret:pii"].containsAll(context.dbox.transition.from_conf_classes)
 };

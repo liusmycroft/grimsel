@@ -9,11 +9,13 @@ export interface OpenHandsCanvasBridge {
   settings?: {
     grimselUrl?: string;
     analyzerUrl?: string;
+    adminKey?: string;
     adminToken?: string;
     analyzerApiToken?: string;
     useMock?: boolean;
   };
   grimselUrl?: string;
+  adminKey?: string;
   adminToken?: string;
   analyzerApiToken?: string;
   onContextChange?: (cb: (ctx: Partial<OpenHandsHostState>) => void) => () => void;
@@ -25,6 +27,7 @@ export interface OpenHandsHostState {
   grimselUrl: string;
   dboxBaseUrl: string;
   analyzerBaseUrl: string;
+  adminKey?: string;
   adminToken?: string;
   analyzerApiToken?: string;
   initialPanel: 'panel1' | 'panel2';
@@ -147,8 +150,13 @@ export function resolveOpenHandsContext(
   const dboxBaseUrl = explicitDbox || normalizeGatewayBase(effectiveGrimselUrl, 'dbox');
   const analyzerBaseUrl = explicitAnalyzer || normalizeGatewayBase(effectiveGrimselUrl, 'analyzer');
 
-  // Security: NEVER read adminToken from URL query parameters; only accept via trusted in-memory host bridge.
-  const adminToken = bridge?.settings?.adminToken || bridge?.adminToken || undefined;
+  // Security: NEVER read admin_key or admin_token from URL query parameters; only accept via trusted in-memory host bridge.
+  const adminKey =
+    bridge?.settings?.adminKey ||
+    bridge?.adminKey ||
+    bridge?.settings?.adminToken ||
+    bridge?.adminToken ||
+    undefined;
   const analyzerApiToken = bridge?.settings?.analyzerApiToken || bridge?.analyzerApiToken || undefined;
 
   const panelParam = params.get('panel');
@@ -170,7 +178,8 @@ export function resolveOpenHandsContext(
     grimselUrl: effectiveGrimselUrl || DEFAULT_EMBEDDED_GRIMSEL_URL,
     dboxBaseUrl,
     analyzerBaseUrl,
-    adminToken,
+    adminKey,
+    adminToken: adminKey,
     analyzerApiToken,
     initialPanel,
     defaultMock,
@@ -222,9 +231,14 @@ export function subscribeOpenHandsHost(
       }
     }
 
-    if (typeof payload.adminToken === 'string') {
+    if (typeof payload.adminKey === 'string') {
+      patch.adminKey = payload.adminKey;
+      patch.adminToken = payload.adminKey;
+    } else if (typeof payload.adminToken === 'string') {
+      patch.adminKey = payload.adminToken;
       patch.adminToken = payload.adminToken;
     } else if (originChanged) {
+      patch.adminKey = '';
       patch.adminToken = '';
     }
 
@@ -290,12 +304,13 @@ export function subscribeOpenHandsHost(
 }
 
 export function toGrimselHostContext(state: OpenHandsHostState): HostContext {
+  const adminKey = state.adminKey ?? state.adminToken;
   return {
     embedded: state.embedded,
     conversationId: state.conversationId,
     dboxBaseUrl: state.dboxBaseUrl,
     analyzerBaseUrl: state.analyzerBaseUrl,
-    adminToken: state.adminToken,
+    adminToken: adminKey,
     analyzerApiToken: state.analyzerApiToken,
     initialPanel: state.initialPanel,
     defaultMock: state.defaultMock,

@@ -1,6 +1,6 @@
 # Grimsel
 
-Grimsel connects Paseo to a Grimsel policy control plane (`dbox-server`) and a Grimsel Box sandbox runtime (`strands-box`). It registers three opt-in, fail-closed managed ACP providers while leaving all ordinary Paseo providers (`claude`, `codex`, `opencode`, etc.) completely untouched.
+Grimsel connects Paseo to a Grimsel policy control plane (`dbox-server`) and a Grimsel Box sandbox runtime (`grimsel-box`). It registers three opt-in, fail-closed managed ACP providers while leaving all ordinary Paseo providers (`claude`, `codex`, `opencode`, etc.) completely untouched.
 
 ## Managed Providers
 
@@ -25,7 +25,7 @@ Run the bootstrap command on your Paseo daemon host:
 grimsel paseo
 ```
 
-This writes `~/.grimsel/paseo-pairing.json` (overridable via `GRIMSEL_PASEO_PAIRING_FILE`) and links the `grimsel-box` runtime bundle at `~/.grimsel/runtimes/current/runtime-manifest.json`. The plugin discovers the control plane, Web Console URL, admin token, launcher wrapper, and `strands-box` binary automatically.
+This writes `~/.grimsel/paseo-pairing.json` (overridable via `GRIMSEL_PASEO_PAIRING_FILE`) and links the Grimsel Box runtime bundle at `~/.grimsel/runtimes/current/runtime-manifest.json`. The plugin discovers the control plane, Web Console URL, admin key, launcher wrapper, and `strands-box` binary automatically.
 
 ### 2. Start a Managed Agent
 
@@ -42,13 +42,13 @@ Inside Paseo, the plugin provides:
 - Paseo daemon and app `>=0.21.4`.
 - Linux or macOS on the Paseo daemon host (client panels work on desktop, web, iOS, and Android).
 - Target ACP CLI on `PATH` (`claude-agent-acp`, `codex-acp`, and/or `opencode`).
-- Reachable Grimsel PDP (`dbox-server`, default `http://127.0.0.1:8080`) and `grimsel-box` runtime bundle (`strands-box` + `run-paseo-in-grimsel-box.sh`).
+- Reachable Grimsel PDP (`dbox-server`, default `http://127.0.0.1:8080`) and Grimsel Box runtime bundle (`strands-box` + `run-paseo-in-grimsel-box.sh`).
 
 ## Configuration
 
 **Discovery precedence**: Explicit plugin settings > daemon environment variables (`GRIMSEL_URL`, `GRIMSEL_WEB_CONSOLE_URL`, `GRIMSEL_PASEO_WRAPPER_PATH`, `GRIMSEL_BOX_BIN`, `GRIMSEL_BOX_RUNTIME_MANIFEST`) > `~/.grimsel/paseo-pairing.json` > `~/.grimsel/runtimes/current/runtime-manifest.json` > built-in defaults.
 
-**Admin token precedence**: Daemon `0600` secret file (`GRIMSEL_PASEO_SECRET_FILE`) > `DBOX_ADMIN_TOKEN` / `GRIMSEL_ADMIN_TOKEN` > `paseo-pairing.json`.
+**Admin Key precedence**: Daemon `0600` secret file (`GRIMSEL_PASEO_SECRET_FILE`) > `GRIMSEL_ADMIN_KEY` (legacy `GRIMSEL_ADMIN_TOKEN` / `DBOX_ADMIN_TOKEN` fallback) > `paseo-pairing.json`.
 
 Key settings:
 
@@ -56,8 +56,8 @@ Key settings:
 - `wrapperPath`: Optional absolute path override for `run-paseo-in-grimsel-box.sh`.
 - `stateRoot`: Root directory for per-agent `GRIMSEL_BOX_DIR` state folders (default `/tmp/grimsel-box-paseo-state`).
 - `groupMode` / `fixedGroupId`: Group agents `per-workspace` (default) or under a single `fixed` group ID (default `paseo`).
-- `defaultTokenTtlSecs`: Validity window (`60`–`604800`, default `86400`) for issued per-agent scoped tokens.
-- `nonAmbientProviders`: Provider IDs that require explicit delegation tokens (`ambient: false`).
+- `defaultTokenTtlSecs`: Validity window (`60`–`604800`, default `86400`) for issued per-agent Agent Keys (`POST /v1/keys`).
+- `nonAmbientProviders`: Provider IDs that require explicit Delegation Permits (`require_delegation: true`).
 - `notifyOnDeny`: Stream policy denials as Paseo notifications (default `true`).
 - `wrapTerminals` / `wrapCommands` / `wrapAllLegacyProviders`: Optional launch-wrap toggles (all `false` by default).
 

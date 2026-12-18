@@ -79,7 +79,25 @@ impl NodeConfig {
         }
     }
 
-    /// Configures the default chained-HMAC delegation token attached to PDP requests.
+    /// Configures the workspace scope identifier (`Box::Resource`).
+    pub fn with_workspace_id(mut self, workspace_id: impl Into<String>) -> Self {
+        self.group_id = workspace_id.into();
+        self
+    }
+
+    /// Configures the Bearer Agent Key forwarded to the PDP as `Authorization: Bearer <key>`.
+    pub fn with_agent_key(mut self, key: impl Into<String>) -> Self {
+        self.auth_token = Some(key.into());
+        self
+    }
+
+    /// Configures the default chained-HMAC Delegation Permit attached to PDP requests.
+    pub fn with_delegation_permit(mut self, permit: impl Into<String>) -> Self {
+        self.delegation_token = Some(permit.into());
+        self
+    }
+
+    /// Compatibility alias for [`Self::with_delegation_permit`].
     pub fn with_delegation_token(mut self, token: impl Into<String>) -> Self {
         self.delegation_token = Some(token.into());
         self
@@ -560,9 +578,14 @@ impl DistributedBoxNode {
         &self.pdp_client
     }
 
-    /// Sets or clears the default chained-HMAC delegation token attached to PDP requests.
+    /// Sets or clears the default chained-HMAC Delegation Permit attached to PDP requests.
+    pub fn set_delegation_permit(&self, permit: Option<String>) {
+        self.pdp_client.set_delegation_permit(permit);
+    }
+
+    /// Compatibility alias for [`Self::set_delegation_permit`].
     pub fn set_delegation_token(&self, token: Option<String>) {
-        self.pdp_client.set_delegation_token(token);
+        self.pdp_client.set_delegation_permit(token);
     }
 
     /// Sets or clears the default task identifier attached to PDP requests.
@@ -1212,6 +1235,7 @@ mod tests {
                             request_id: format!("req-{seq}"),
                             generation: 1,
                             policy_hash: "test".to_string(),
+                            model_hash: String::new(),
                             determining_policies: Vec::new(),
                             errors: Vec::new(),
                             taint_version: None,
@@ -1328,6 +1352,7 @@ mod tests {
                             request_id: format!("req-{seq}"),
                             generation: 1,
                             policy_hash: "test".to_string(),
+                            model_hash: String::new(),
                             determining_policies: if deny {
                                 vec![PolicyRuleInfo {
                                     id: "forbid_env_read".to_string(),
@@ -1435,6 +1460,7 @@ mod tests {
                             request_id: format!("req-{seq}"),
                             generation: 1,
                             policy_hash: "test".to_string(),
+                            model_hash: String::new(),
                             determining_policies: if deny {
                                 vec![PolicyRuleInfo {
                                     id: "forbid_env_read".to_string(),
@@ -1543,6 +1569,7 @@ mod tests {
                             request_id: format!("req-{seq}"),
                             generation: 1,
                             policy_hash: "test".to_string(),
+                            model_hash: String::new(),
                             determining_policies: vec![PolicyRuleInfo {
                                 id: "forbid_net_connect".to_string(),
                                 revision: "1".to_string(),
@@ -1913,6 +1940,7 @@ mod tests {
                             request_id: format!("req-{seq}"),
                             generation: 1,
                             policy_hash: "test".to_string(),
+                            model_hash: String::new(),
                             determining_policies: Vec::new(),
                             errors: Vec::new(),
                             taint_version: None,
@@ -1980,20 +2008,20 @@ mod tests {
             assert!(
                 shell_reqs.iter().any(|req| {
                     req.envelope.as_ref().is_some_and(|env| {
-                        env.delegation.as_deref() == Some("tok-initial")
+                        env.delegation_permit.as_deref() == Some("tok-initial")
                             && env.task_id.as_deref() == Some("task-initial")
                     })
                 }),
-                "expected initial delegation_token and task_id on first shell:exec"
+                "expected initial delegation_permit and task_id on first shell:exec"
             );
             assert!(
                 shell_reqs.iter().any(|req| {
                     req.envelope.as_ref().is_some_and(|env| {
-                        env.delegation.as_deref() == Some("tok-updated")
+                        env.delegation_permit.as_deref() == Some("tok-updated")
                             && env.task_id.as_deref() == Some("task-updated")
                     })
                 }),
-                "expected updated delegation_token and task_id on second shell:exec"
+                "expected updated delegation_permit and task_id on second shell:exec"
             );
 
             let handoff_req = requests
@@ -2084,6 +2112,7 @@ mod tests {
                             request_id: format!("req-{seq}"),
                             generation: 1,
                             policy_hash: "test".to_string(),
+                            model_hash: String::new(),
                             determining_policies: Vec::new(),
                             errors: Vec::new(),
                             taint_version: None,
@@ -2238,6 +2267,7 @@ mod tests {
                             request_id: format!("req-{seq}"),
                             generation: 1,
                             policy_hash: "test".to_string(),
+                            model_hash: String::new(),
                             determining_policies: Vec::new(),
                             errors: Vec::new(),
                             taint_version: None,

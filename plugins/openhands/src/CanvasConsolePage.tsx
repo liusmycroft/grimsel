@@ -26,6 +26,7 @@ export function CanvasConsolePage({ host, path }: CanvasConsolePageProps) {
   const [draftGrimselUrl, setDraftGrimselUrl] = useState('');
   const [draftUseMock, setDraftUseMock] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveRetryable, setSaveRetryable] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
 
   useEffect(() => {
@@ -53,13 +54,14 @@ export function CanvasConsolePage({ host, path }: CanvasConsolePageProps) {
     setDraftGrimselUrl(resolved.grimselUrl);
     setDraftUseMock(resolved.useMock);
     setSaveError(null);
+    setSaveRetryable(false);
     setSavedNotice(false);
     setEditorOpen((prev) => !prev);
   };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const performSave = async () => {
     setSaveError(null);
+    setSaveRetryable(false);
     setSavedNotice(false);
 
     const trimmed = draftGrimselUrl.trim();
@@ -68,14 +70,20 @@ export function CanvasConsolePage({ host, path }: CanvasConsolePageProps) {
       useMock: draftUseMock,
     };
 
-    const result = await saveExtensionConfig(host.storage, nextInput);
+    const result = await saveExtensionConfig(host.storage, nextInput, stored);
     if (!result.ok) {
       setSaveError(result.error);
+      setSaveRetryable(result.retryable);
       return;
     }
     setStored(result.config);
     setSavedNotice(true);
     setEditorOpen(false);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await performSave();
   };
 
   const safeExternalHref =
@@ -194,8 +202,22 @@ export function CanvasConsolePage({ host, path }: CanvasConsolePageProps) {
               </button>
 
               {saveError && (
-                <div className="w-full text-[11px] text-rose-700" role="alert">
-                  {saveError}
+                <div
+                  className="flex w-full flex-wrap items-center justify-between gap-2 rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700"
+                  role="alert"
+                  data-testid="canvas-settings-error"
+                >
+                  <span>{saveError}</span>
+                  {saveRetryable && (
+                    <button
+                      type="button"
+                      data-testid="canvas-settings-retry"
+                      onClick={() => void performSave()}
+                      className="rounded border border-rose-300 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
+                    >
+                      重试保存
+                    </button>
+                  )}
                 </div>
               )}
             </form>

@@ -3,6 +3,11 @@
 # Local development (explicit dev env file; NEVER use dev.env.example in production):
 #   docker compose --env-file deploy/dev.env.example up --build
 #
+# Optional read-only auto-review daemon (dbox-redactor):
+#   GRIMSEL_REDACTOR_KEY=<scoped-agent-key> \
+#   GRIMSEL_REDACTOR_OUTBOX_DIR=/path/to/sandbox/outbox \
+#     docker compose --env-file deploy/dev.env.example --profile redactor up --build
+#
 # Production / turnkey local deployment (auto-generates 0600 credentials in ~/.grimsel/credentials.env):
 #   grimsel openhands
 #   grimsel paseo
@@ -14,6 +19,7 @@
 
 services:
   dbox-server:
+    image: ${GRIMSEL_SERVER_IMAGE:-grimsel-server:local}
     build:
       context: ..
       dockerfile: grimsel/deploy/dbox-server/Dockerfile
@@ -22,12 +28,12 @@ services:
       - 0.0.0.0:8080
       - --db
       - /data/dbox-pdp.redb
-      - --policy
-      - /etc/grimsel/policy.dw
-      - --ifc-config
-      - /etc/grimsel/ifc_config.toml
+      - --registry
+      - /etc/dbox/registry.toml
+      - --policy-dir
+      - /etc/dbox/policies
     environment:
-      DBOX_ADMIN_TOKEN: ${DBOX_ADMIN_TOKEN:?Set DBOX_ADMIN_TOKEN or run grimsel}
+      GRIMSEL_ADMIN_KEY: ${GRIMSEL_ADMIN_KEY:?Set GRIMSEL_ADMIN_KEY or pass --env-file deploy/dev.env.example}
       DBOX_DELEGATION_KEY: ${DBOX_DELEGATION_KEY:?Set DBOX_DELEGATION_KEY or run grimsel}
       DBOX_CORS_ALLOW_ORIGINS: ${DBOX_CORS_ALLOW_ORIGINS:-http://127.0.0.1:8000,http://localhost:8000,http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:3000,http://localhost:3000}
       DBOX_AUDIT_RETENTION_DAYS: ${DBOX_AUDIT_RETENTION_DAYS:-30}
@@ -37,13 +43,45 @@ services:
       - "${DBOX_BIND_ADDR:-127.0.0.1}:8080:8080"
     volumes:
       - grimsel-data:/data
-      - ${DBOX_POLICY_FILE:-./deploy/dbox-server/policy.dw}:/etc/grimsel/policy.dw:ro
-      - ${DBOX_IFC_CONFIG_FILE:-./deploy/dbox-server/ifc_config.toml}:/etc/grimsel/ifc_config.toml:ro
+      - ${GRIMSEL_REGISTRY_FILE:-./deploy/dbox-server/registry.toml}:/etc/dbox/registry.toml:ro
+      - ${GRIMSEL_POLICY_DIR:-./deploy/dbox-server/policies}:/etc/dbox/policies:ro
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/v1/health"]
       interval: 10s
       timeout: 3s
       retries: 5
+    restart: unless-stopped
+
+  dbox-redactor:
+    profiles:
+      - redactor
+    # Reuses the dbox-server image (which builds both /usr/local/bin/dbox-server and
+    # /usr/local/bin/dbox-redactor under deploy/dbox-server/Dockerfile.dockerignore).
+    image: ${GRIMSEL_SERVER_IMAGE:-grimsel-server:local}
+    entrypoint:
+      - /usr/local/bin/dbox-redactor
+    command:
+      - start
+      - --config
+      - /etc/grimsel/redactor.toml
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      GRIMSEL_SERVER_URL: http://dbox-server:8080
+      GRIMSEL_REDACTOR_KEY: ${GRIMSEL_REDACTOR_KEY:-}
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - redactor-data:/var/lib/grimsel
+      - ${GRIMSEL_REDACTOR_CONFIG:-./deploy/dbox-server/redactor.example.toml}:/etc/grimsel/redactor.toml:ro
+      - ${GRIMSEL_REDACTOR_OUTBOX_DIR:-./outbox}:/mnt/outbox-ro:ro
+    depends_on:
+      dbox-server:
+        condition: service_healthy
     restart: unless-stopped
 
   web:
@@ -65,10 +103,11 @@ services:
       - /data/analyzer-findings.redb
       - --grimsel-url
       - http://dbox-server:8080
-      - --grimsel-token
-      - ${DBOX_ADMIN_TOKEN:?Set DBOX_ADMIN_TOKEN or run grimsel}
       - --cors-allow-origins
       - ${DBOX_CORS_ALLOW_ORIGINS:-http://127.0.0.1:8000,http://localhost:8000,http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:3000,http://localhost:3000}
+    environment:
+      GRIMSEL_ADMIN_KEY: ${GRIMSEL_ADMIN_KEY:?Set GRIMSEL_ADMIN_KEY or pass --env-file deploy/dev.env.example}
+      GRIMSEL_ANALYZER_API_TOKEN: ${GRIMSEL_ANALYZER_API_TOKEN:-${GRIMSEL_ADMIN_KEY}}
     ports:
       - "${ANALYZER_BIND_ADDR:-127.0.0.1}:8081:8081"
     volumes:
@@ -89,6 +128,7 @@ services:
       - "${GRIMSEL_GATEWAY_BIND_ADDR:-127.0.0.1}:8000:8000"
     volumes:
       - ./deploy/gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${GRIMSEL_EXTENSIONS_DIR:-./deploy/gateway/extensions}:/usr/share/nginx/grimsel-extensions:ro
     depends_on:
       dbox-server:
         condition: service_healthy
@@ -101,3 +141,4 @@ services:
 volumes:
   grimsel-data:
   analyzer-data:
+  redactor-data:

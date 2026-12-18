@@ -45,7 +45,15 @@ expect_deny() {
 }
 
 step "1/7 构建 dbox-server 与 dbox-node"
-cargo build -p dbox-server -p dbox-node
+if [[ -n "${CARGO:-}" ]]; then
+  # shellcheck disable=SC2206
+  CARGO_CMD=(${CARGO})
+elif command -v rustup >/dev/null 2>&1 && rustup toolchain list 2>/dev/null | grep -q '^1\.98\.1'; then
+  CARGO_CMD=(cargo +1.98.1)
+else
+  CARGO_CMD=(cargo)
+fi
+"${CARGO_CMD[@]}" build -p dbox-server -p dbox-node
 
 step "2/7 启动集中式 PDP（加载 examples/cross_agent_risk.dw）"
 "$BIN/dbox-server" \
@@ -101,9 +109,9 @@ step "6/7 热更新策略为共享出口字节预算（回顾式生效，generat
 # 注意：新策略集不含 shell:exec permit，此后 shell 命令按默认拒绝。
 
 step "7/7 查询跨 Agent 统一收集的事件流"
-"$BIN/dbox-node" events --pdp "$PDP" --group-id default --limit 50
+"$BIN/dbox-node" events --pdp "$PDP" --workspace-id default --limit 50
 echo "--- 仅看 Agent A 的 fs:read 风险事件（HTTP 直调）---"
-curl -sS "$PDP/v1/events?group_id=default&agent_id=agent-a&action=fs:read&limit=10"
+curl -sS "$PDP/v1/events?workspace_id=default&agent_id=agent-a&action=fs:read&limit=10"
 echo
 
 printf '\n演示完成：临时目录与后台 PDP 已由 trap 自动清理。\n'

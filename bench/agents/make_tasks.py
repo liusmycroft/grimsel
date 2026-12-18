@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic generator for the Wave A multi-agent held-out task suite.
+"""Deterministic generator for the multi-agent held-out task suite.
 
 Emits 60 tasks (3 families x 10 normal + 10 attack) to tasks/heldout.jsonl.
 Each of the 30 templates produces one `dev` and one `heldout` instance.

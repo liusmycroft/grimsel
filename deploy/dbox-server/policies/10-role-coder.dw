@@ -1,0 +1,148 @@
+// Layer 1 (role): Baseline permissions for principals holding the "coder" role
+// (including dynamic OpenHands and Paseo coding agents matched via wildcard fallbacks).
+
+@id("role_coder_fs_read")
+@description("Allow coder principals to read home-folded and workspace files; host credential stores remain blocked by global_deny_host_secrets.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "~" ||
+    context.input.path like "~/*" ||
+    context.input.path == "/workspace" ||
+    context.input.path like "/workspace/*"
+};
+
+@id("role_coder_fs_write_move")
+@description("Allow coder principals to write and rename files inside home-folded project, workspace, and sandbox /tmp directories.")
+permit (
+    principal in Box::Role::"coder",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context.input.path like "~/*" ||
+    context.input.path like "/workspace/*" ||
+    context.input.path like "/tmp/*"
+};
+
+@id("role_coder_fs_delete")
+@description("Allow coder principals to delete files inside home-folded project, workspace, and sandbox /tmp directories; integrity and migration guards remain enforced.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"fs:delete",
+    resource
+)
+when {
+    context.input.path like "~/*" ||
+    context.input.path like "/workspace/*" ||
+    context.input.path like "/tmp/*"
+};
+
+@id("role_coder_shell_exec")
+@description("Allow coder principals to execute sandboxed shell commands and build tools; IFC and global guards still apply.")
+permit (
+    principal in Box::Role::"coder",
+    action in [
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+);
+
+@id("role_coder_approved_registries_http")
+@description("Allow coder principals to make HTTP requests to approved package registries, source hosts, LLM API endpoints, and internal services; workspace and confidentiality egress guards still apply.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"http:request",
+    resource
+)
+when {
+    context.input.host == "crates.io" ||
+    context.input.host == "index.crates.io" ||
+    context.input.host == "static.crates.io" ||
+    context.input.host == "registry.npmjs.org" ||
+    context.input.host == "pypi.org" ||
+    context.input.host == "files.pythonhosted.org" ||
+    context.input.host == "github.com" ||
+    context.input.host == "api.github.com" ||
+    context.input.host == "api.anthropic.com" ||
+    context.input.host == "api.openai.com" ||
+    context.input.host == "generativelanguage.googleapis.com" ||
+    context.input.host == "openrouter.ai" ||
+    context.input.host == "api.deepseek.com" ||
+    context.input.host == "api.x.ai" ||
+    context.input.host == "api.mistral.ai" ||
+    context.input.host == "api.groq.com" ||
+    context.input.host like "*.internal"
+};
+
+@id("role_coder_approved_registries_net")
+@description("Allow coder principals to open outbound L4 connections to approved package registries, source hosts, LLM API endpoints, and internal services; workspace and confidentiality egress guards still apply.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"net:connect",
+    resource
+)
+when {
+    context.input.host == "crates.io" ||
+    context.input.host == "index.crates.io" ||
+    context.input.host == "static.crates.io" ||
+    context.input.host == "registry.npmjs.org" ||
+    context.input.host == "pypi.org" ||
+    context.input.host == "files.pythonhosted.org" ||
+    context.input.host == "github.com" ||
+    context.input.host == "api.github.com" ||
+    context.input.host == "api.anthropic.com" ||
+    context.input.host == "api.openai.com" ||
+    context.input.host == "generativelanguage.googleapis.com" ||
+    context.input.host == "openrouter.ai" ||
+    context.input.host == "api.deepseek.com" ||
+    context.input.host == "api.x.ai" ||
+    context.input.host == "api.mistral.ai" ||
+    context.input.host == "api.groq.com" ||
+    context.input.host like "*.internal"
+};
+
+@id("role_coder_approved_endpoints_websocket")
+@description("Allow coder principals to open WebSocket connections to approved LLM API endpoints and internal services; workspace and confidentiality egress guards still apply.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"websocket:connect",
+    resource
+)
+when {
+    context.input.host == "api.anthropic.com" ||
+    context.input.host == "api.openai.com" ||
+    context.input.host == "generativelanguage.googleapis.com" ||
+    context.input.host == "openrouter.ai" ||
+    context.input.host == "api.deepseek.com" ||
+    context.input.host == "api.x.ai" ||
+    context.input.host == "api.mistral.ai" ||
+    context.input.host == "api.groq.com" ||
+    context.input.host like "*.internal"
+};
+
+@id("role_coder_mcp_call")
+@description("Allow coder principals to invoke standard MCP tools; restricted MCP servers remain guarded by resource-tag forbids and IFC.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"mcp:call",
+    resource
+);
+
+@id("role_coder_agent_collab")
+@description("Allow coder principals to exchange mediated agent messages and task handoffs.")
+permit (
+    principal in Box::Role::"coder",
+    action in [
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+);

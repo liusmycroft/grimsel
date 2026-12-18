@@ -17,6 +17,114 @@ export interface ComposerPillPresentation {
   readonly title: string;
 }
 
+export function isHealthStorageError(health: DboxHealth | null | undefined): boolean {
+  if (!health) {
+    return false;
+  }
+  return health.status === "storage_error" || Boolean(health.storage_error);
+}
+
+export function isHealthUnhealthy(health: DboxHealth | null | undefined): boolean {
+  if (!health) {
+    return false;
+  }
+  return health.poisoned || isHealthStorageError(health) || health.status !== "ok";
+}
+
+export function getHealthErrorMessage(health: DboxHealth | null | undefined): string | null {
+  if (!health) {
+    return null;
+  }
+  if (health.poisoned) {
+    return health.storage_error ?? "dbox-server authorizer is poisoned";
+  }
+  if (isHealthStorageError(health)) {
+    return health.storage_error ?? "dbox-server reported storage_error (durable storage failure)";
+  }
+  if (health.status !== "ok") {
+    return `dbox-server reported unhealthy status (${health.status})`;
+  }
+  return null;
+}
+
+export function buildAgentListKey(agent: {
+  readonly agent_id: string;
+  readonly workspace_id?: string | null;
+  readonly group_id?: string | null;
+  readonly instance_id?: string | null;
+}): string {
+  const ws = agent.workspace_id || agent.group_id || "default";
+  const inst = agent.instance_id ?? "";
+  return `${agent.agent_id}@${ws}:${inst}`;
+}
+
+/**
+ * Resolves the focused workspace agent using the composite instance key rather than bare `agent_id`,
+ * so simultaneous instances sharing an `agent_id` select and inspect independently.
+ */
+export function resolveFocusedWorkspaceAgent(params: {
+  readonly workspaceAgents: readonly AgentAsset[];
+  readonly selectedAgentKey: string | null;
+  readonly fallbackAgent?: AgentAsset | null;
+}): AgentAsset | null {
+  if (params.selectedAgentKey) {
+    const exactInstance = params.workspaceAgents.find(
+      (agent) => buildAgentListKey(agent) === params.selectedAgentKey,
+    );
+    if (exactInstance) {
+      return exactInstance;
+    }
+  }
+  return params.fallbackAgent ?? params.workspaceAgents[0] ?? null;
+}
+
+export function isAgentRowSelected(
+  item: AgentAsset,
+  focusedAgent: AgentAsset | null,
+  selectedAgentKey: string | null,
+): boolean {
+  const itemKey = buildAgentListKey(item);
+  if (selectedAgentKey) {
+    return itemKey === selectedAgentKey;
+  }
+  if (focusedAgent) {
+    return itemKey === buildAgentListKey(focusedAgent);
+  }
+  return false;
+}
+
+export interface AgentWideActionScope {
+  readonly agentId: string;
+  readonly instanceCount: number;
+  readonly scopeNotice: string;
+}
+
+/**
+ * Describes the principal-wide impact of quarantine, unquarantine, and risk-reset actions,
+ * highlighting when multiple simultaneous instances share the same Grimsel `agent_id`.
+ */
+export function describeAgentWideActionScope(
+  focusedAgent: AgentAsset | null,
+  workspaceAgents: readonly AgentAsset[],
+): AgentWideActionScope | null {
+  if (!focusedAgent) {
+    return null;
+  }
+  const matchingInstances = workspaceAgents.filter(
+    (item) => item.agent_id === focusedAgent.agent_id,
+  );
+  const instanceCount = Math.max(1, matchingInstances.length);
+  const scopeNotice =
+    instanceCount > 1
+      ? `作用域：按 Agent ID (${focusedAgent.agent_id}) 全局生效，将同时影响共享该标识的 ${instanceCount} 个并发实例。`
+      : `作用域：按 Agent ID (${focusedAgent.agent_id}) 全局生效（隔离、解除隔离与风险重置作用于该主体而非单个进程实例）。`;
+  return {
+    agentId: focusedAgent.agent_id,
+    instanceCount,
+    scopeNotice,
+  };
+}
+
 function countTaints(agent: AgentAsset | null | undefined): number {
   if (!agent?.taints) {
     return 0;
@@ -110,17 +218,24 @@ export function resolveComposerPillPresentation(params: {
     }
 
     case "degraded": {
+      const healthStorageError = isHealthStorageError(overview.health);
+      const healthUnhealthy = isHealthUnhealthy(overview.health);
       const reason =
         overview.protectionReason ??
         overview.error ??
+        getHealthErrorMessage(overview.health) ??
         (!overview.reachable ? "Grimsel 离线" : "心跳异常");
       const shortReason = !overview.reachable
         ? "Grimsel 离线"
-        : grimselAgent?.status === "offline"
-          ? "心跳离线"
-          : overview.health?.poisoned
-            ? "Grimsel 异常"
-            : "心跳异常";
+        : overview.health?.poisoned
+          ? "Grimsel 异常"
+          : healthStorageError
+            ? "存储异常"
+            : healthUnhealthy
+              ? `状态异常 (${overview.health?.status})`
+              : grimselAgent?.status === "offline"
+                ? "心跳离线"
+                : "心跳异常";
       return {
         icon: "AlertTriangle",
         label: `Grimsel · 降级 (${shortReason})`,

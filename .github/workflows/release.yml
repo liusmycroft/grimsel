@@ -11,9 +11,24 @@ on:
         required: true
         type: string
       publish_release:
-        description: "Create or update GitHub Release"
+        description: "Publish container images, latest tags, and GitHub Release (set false for strict no-publish dry run)"
         required: false
         default: true
+        type: boolean
+      analyzer_image_tag:
+        description: "Optional tag on GHCR for grimsel-analyzer-service (defaults to release version)"
+        required: false
+        default: ""
+        type: string
+      box_images_tag:
+        description: "Optional tag on GHCR for grimsel-docker-proxy and grimsel-box-openhands (defaults to release version)"
+        required: false
+        default: ""
+        type: string
+      allow_missing_external_images:
+        description: "Dry-run only (requires publish_release=false): allow unresolved external GHCR image digests"
+        required: false
+        default: false
         type: boolean
 
 permissions:
@@ -32,7 +47,10 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      analyzer_tag: ${{ steps.meta.outputs.analyzer_tag }}
+      box_tag: ${{ steps.meta.outputs.box_tag }}
       publish: ${{ steps.meta.outputs.publish }}
+      allow_missing_external_images: ${{ steps.meta.outputs.allow_missing_external_images }}
     steps:
       - name: Resolve release metadata
         id: meta
@@ -42,20 +60,41 @@ jobs:
           if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
             TAG="${GITHUB_REF_NAME}"
             VERSION="${TAG#v}"
+            ANALYZER_TAG="${VERSION}"
+            BOX_TAG="${VERSION}"
             PUBLISH="true"
+            ALLOW_MISSING_EXTERNAL="false"
           else
             VERSION="${{ inputs.version }}"
             VERSION="${VERSION#v}"
             TAG="v${VERSION}"
+            RAW_ANALYZER_TAG="${{ inputs.analyzer_image_tag }}"
+            ANALYZER_TAG="${RAW_ANALYZER_TAG#v}"
+            if [[ -z "${ANALYZER_TAG}" ]]; then
+              ANALYZER_TAG="${VERSION}"
+            fi
+            RAW_BOX_TAG="${{ inputs.box_images_tag }}"
+            BOX_TAG="${RAW_BOX_TAG#v}"
+            if [[ -z "${BOX_TAG}" ]]; then
+              BOX_TAG="${VERSION}"
+            fi
             PUBLISH="${{ inputs.publish_release }}"
+            ALLOW_MISSING_EXTERNAL="${{ inputs.allow_missing_external_images }}"
           fi
           if [[ -z "${VERSION}" ]]; then
-            echo "Resolved version is empty" >&2
+            echo "::error::Resolved version is empty" >&2
+            exit 1
+          fi
+          if [[ "${PUBLISH}" == "true" && "${ALLOW_MISSING_EXTERNAL}" == "true" ]]; then
+            echo "::error::allow_missing_external_images=true cannot be combined with publish_release=true; real releases require all 5 image digests to be resolved." >&2
             exit 1
           fi
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "analyzer_tag=${ANALYZER_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "box_tag=${BOX_TAG}" >> "${GITHUB_OUTPUT}"
           echo "publish=${PUBLISH}" >> "${GITHUB_OUTPUT}"
+          echo "allow_missing_external_images=${ALLOW_MISSING_EXTERNAL}" >> "${GITHUB_OUTPUT}"
 
   build-images:
     needs: resolve-version
@@ -111,35 +150,67 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry
+        if: needs.resolve-version.outputs.publish == 'true'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push multi-arch image (${{ matrix.image }})
+      - name: Compute image tags for ${{ matrix.image }}
+        id: tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.key }}" == "grimsel_analyzer_service" ]]; then
+            IMG_TAG="${{ needs.resolve-version.outputs.analyzer_tag }}"
+          else
+            IMG_TAG="${{ needs.resolve-version.outputs.version }}"
+          fi
+          {
+            echo "image_tag=${IMG_TAG}"
+            echo "tags<<EOF"
+            echo "${IMAGE_PREFIX}/${{ matrix.image }}:${IMG_TAG}"
+            if [[ "${{ needs.resolve-version.outputs.publish }}" == "true" ]]; then
+              echo "${IMAGE_PREFIX}/${{ matrix.image }}:latest"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build multi-arch image (${{ matrix.image }}; push=${{ needs.resolve-version.outputs.publish }})
         id: build
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}:${{ needs.resolve-version.outputs.version }}
-            ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}:latest
+          push: ${{ needs.resolve-version.outputs.publish == 'true' }}
+          tags: ${{ steps.tags.outputs.tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/liusmycroft/grimsel
-            org.opencontainers.image.version=${{ needs.resolve-version.outputs.version }}
+            org.opencontainers.image.version=${{ steps.tags.outputs.image_tag }}
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
 
       - name: Record image digest
+        env:
+          PUBLISH: ${{ needs.resolve-version.outputs.publish }}
+          BUILT_DIGEST: ${{ steps.build.outputs.digest }}
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p digests
-          printf '%s\n' "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.key }}.digest"
+          DIGEST="$(printf '%s' "${BUILT_DIGEST}" | tr -d '[:space:]')"
+          if [[ "${PUBLISH}" == "true" ]]; then
+            if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Published image ${{ matrix.image }} did not emit a valid sha256 digest: '${DIGEST}'" >&2
+              exit 1
+            fi
+            printf '%s\n' "${DIGEST}" > "digests/${{ matrix.key }}.digest"
+          else
+            # Dry-run mode (`publish_release=false`) performs zero GHCR pushes.
+            printf '%s\n' "${DIGEST}" > "digests/${{ matrix.key }}.digest"
+          fi
 
       - name: Upload image digest artifact
         uses: actions/upload-artifact@v4
@@ -148,9 +219,183 @@ jobs:
           path: digests/${{ matrix.key }}.digest
           if-no-files-found: error
 
+  prepare-manifest:
+    needs:
+      - resolve-version
+      - build-images
+      - package-plugins
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout grimsel
+        uses: actions/checkout@v4
+
+      - name: Download built image digests and plugin tarballs
+        uses: actions/download-artifact@v4
+        with:
+          path: staged-artifacts
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve grimsel-box container image digests from GHCR (read-only)
+        env:
+          BOX_TAG: ${{ needs.resolve-version.outputs.box_tag }}
+          PUBLISH: ${{ needs.resolve-version.outputs.publish }}
+          ALLOW_MISSING_EXTERNAL: ${{ needs.resolve-version.outputs.allow_missing_external_images }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p staged-artifacts/digest-grimsel_docker_proxy staged-artifacts/digest-grimsel_box_openhands
+          for entry in "grimsel_docker_proxy:grimsel-docker-proxy" "grimsel_box_openhands:grimsel-box-openhands"; do
+            KEY="${entry%%:*}"
+            IMAGE="${entry##*:}"
+            REF="${IMAGE_PREFIX}/${IMAGE}:${BOX_TAG}"
+            if DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REF}" 2>/dev/null | tr -d '[:space:]')" && [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Resolved ${REF} -> ${DIGEST}"
+              printf '%s\n' "${DIGEST}" > "staged-artifacts/digest-${KEY}/${KEY}.digest"
+            elif [[ "${PUBLISH}" != "true" && "${ALLOW_MISSING_EXTERNAL}" == "true" ]]; then
+              echo "::warning::Dry-run skipping missing external image ${REF} (publish_release=false, allow_missing_external_images=true)"
+            else
+              echo "::error::Required container image ${REF} was not found on GHCR; publish grimsel-box images for tag ${BOX_TAG} (or pass box_images_tag) before releasing grimsel." >&2
+              exit 1
+            fi
+          done
+
+      - name: Generate release-manifest.json for CLI embedding
+        env:
+          RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
+          RELEASE_TAG: ${{ needs.resolve-version.outputs.tag }}
+          ANALYZER_TAG: ${{ needs.resolve-version.outputs.analyzer_tag }}
+          BOX_TAG: ${{ needs.resolve-version.outputs.box_tag }}
+          PUBLISH: ${{ needs.resolve-version.outputs.publish }}
+          ALLOW_MISSING_EXTERNAL: ${{ needs.resolve-version.outputs.allow_missing_external_images }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p prepared-manifest
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          tag = os.environ["RELEASE_TAG"]
+          analyzer_tag = os.environ["ANALYZER_TAG"]
+          box_tag = os.environ["BOX_TAG"]
+          publish = os.environ["PUBLISH"] == "true"
+          allow_missing_external = os.environ["ALLOW_MISSING_EXTERNAL"] == "true"
+
+          if publish and allow_missing_external:
+              raise SystemExit("allow_missing_external_images=true cannot be combined with publish_release=true")
+
+          base_url = f"https://github.com/liusmycroft/grimsel/releases/download/{tag}"
+          box_base_url = f"https://github.com/liusmycroft/grimsel-box/releases/download/v{box_tag}"
+          digest_re = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+          manifest_path = Path("deploy/release-manifest.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          manifest["version"] = version
+          manifest["cli"]["version"] = version
+
+          image_tags = {
+              "grimsel_server": version,
+              "grimsel_web": version,
+              "grimsel_analyzer_service": analyzer_tag,
+              "grimsel_docker_proxy": box_tag,
+              "grimsel_box_openhands": box_tag,
+          }
+          built_keys = {"grimsel_server", "grimsel_web", "grimsel_analyzer_service"}
+          external_keys = {"grimsel_docker_proxy", "grimsel_box_openhands"}
+
+          for img_key, img_tag in image_tags.items():
+              manifest["images"][img_key]["tag"] = img_tag
+              digest_file = Path("staged-artifacts") / f"digest-{img_key}" / f"{img_key}.digest"
+              digest = digest_file.read_text(encoding="utf-8").strip() if digest_file.is_file() else ""
+              if digest:
+                  if not digest_re.match(digest):
+                      raise SystemExit(f"Invalid digest for {img_key}: {digest!r}")
+                  manifest["images"][img_key]["digest"] = digest
+              elif not publish and (img_key in built_keys or (img_key in external_keys and allow_missing_external)):
+                  manifest["images"][img_key]["digest"] = None
+              else:
+                  raise SystemExit(
+                      f"Missing required digest artifact for {img_key} (publish={publish}, tag={img_tag})"
+                  )
+
+          if publish:
+              for img_key in image_tags:
+                  resolved = manifest["images"][img_key].get("digest") or ""
+                  if not digest_re.match(resolved):
+                      raise SystemExit(
+                          f"Release publication requires resolved sha256 digest for all 5 images; {img_key} has {resolved!r}"
+                      )
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          bundles = {}
+          for platform in ["linux-x86_64", "linux-aarch64", "darwin-x86_64", "darwin-aarch64"]:
+              name = f"grimsel-{platform}.tar.gz"
+              manifest["cli"]["binaries"][platform] = {
+                  "url": f"{base_url}/{name}",
+                  "sha256": "",
+              }
+              bundle_name = f"grimsel-bundle-{platform}.tar.gz"
+              bundles[platform] = {
+                  "url": f"{base_url}/{bundle_name}",
+                  "sha256": "",
+              }
+          manifest["bundles"] = bundles
+
+          plugins_dir = Path("staged-artifacts") / "plugins"
+          oh_ext = plugins_dir / "grimsel-openhands-extension.tar.gz"
+          manifest["plugins"]["openhands_extension"] = {
+              "version": version,
+              "url": f"{base_url}/{oh_ext.name}",
+              "sha256": sha256_file(oh_ext) if oh_ext.is_file() else "",
+          }
+
+          paseo_pkg = plugins_dir / "grimsel-paseo-plugin.tar.gz"
+          manifest["plugins"]["paseo_plugin"] = {
+              "version": version,
+              "url": f"{base_url}/{paseo_pkg.name}",
+              "sha256": sha256_file(paseo_pkg) if paseo_pkg.is_file() else "",
+          }
+
+          for platform in ["linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64"]:
+              manifest["runtimes"]["grimsel_box"][platform]["version"] = box_tag
+              manifest["runtimes"]["grimsel_box"][platform]["url"] = (
+                  f"{box_base_url}/grimsel-box-runtime-{platform}.tar.gz"
+              )
+
+          out_manifest = Path("prepared-manifest/release-manifest.json")
+          out_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Upload prepared release manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest-prepared
+          path: prepared-manifest/release-manifest.json
+          if-no-files-found: error
+
   build-cli:
     needs:
       - resolve-version
+      - prepare-manifest
       - package-plugins
     strategy:
       fail-fast: false
@@ -200,6 +445,12 @@ jobs:
           name: plugins
           path: staged-plugins
 
+      - name: Inject prepared release-manifest.json for CLI embedding
+        uses: actions/download-artifact@v4
+        with:
+          name: release-manifest-prepared
+          path: grimsel/deploy
+
       - name: Unpack OpenHands Canvas Extension for embedding
         shell: bash
         run: |
@@ -233,13 +484,13 @@ jobs:
           bash grimsel-box/deploy/paseo/scripts/package_runtime.sh \
             --output-dir "$PWD/staged-runtime" \
             --tarball "$PWD/staged-runtime.tar.gz" \
-            --version "${{ needs.resolve-version.outputs.version }}" \
+            --version "${{ needs.resolve-version.outputs.box_tag }}" \
             --bin-dir "$PWD/grimsel-box/target/${{ matrix.target }}/release" \
             --os "${{ matrix.manifest_os }}" \
             --arch "${{ matrix.manifest_arch }}" \
             --force
 
-      - name: Build self-contained grimsel CLI (${{ matrix.platform }})
+      - name: Build grimsel CLI, dbox-server, dbox-node, and dbox-redactor (${{ matrix.platform }})
         working-directory: grimsel
         env:
           GRIMSEL_EMBED_RUNTIME_TARBALL: ${{ github.workspace }}/staged-runtime.tar.gz
@@ -248,22 +499,40 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --release -p dbox-cli --bin grimsel --target "${{ matrix.target }}"
+          cargo build --locked --release \
+            -p dbox-cli --bin grimsel \
+            -p dbox-server --bin dbox-server \
+            -p dbox-node --bin dbox-node \
+            -p dbox-redactor --bin dbox-redactor \
+            --target "${{ matrix.target }}"
 
-      - name: Package grimsel CLI tarball
+      - name: Package grimsel CLI and full platform release bundle
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist/stage
-          cp "grimsel/target/${{ matrix.target }}/release/grimsel" dist/stage/grimsel
-          chmod 0755 dist/stage/grimsel
-          tar -czf "dist/grimsel-${{ matrix.platform }}.tar.gz" -C dist/stage grimsel
+          BIN_DIR="grimsel/target/${{ matrix.target }}/release"
+          mkdir -p dist/cli-stage dist/bundle-stage/bin dist/bundle-stage/config/policies
 
-      - name: Upload CLI tarball
+          cp "${BIN_DIR}/grimsel" dist/cli-stage/grimsel
+          chmod 0755 dist/cli-stage/grimsel
+          tar -czf "dist/grimsel-${{ matrix.platform }}.tar.gz" -C dist/cli-stage grimsel
+
+          for bin in grimsel dbox-server dbox-node dbox-redactor; do
+            cp "${BIN_DIR}/${bin}" "dist/bundle-stage/bin/${bin}"
+            chmod 0755 "dist/bundle-stage/bin/${bin}"
+          done
+          cp grimsel/deploy/dbox-server/registry.toml dist/bundle-stage/config/registry.toml
+          cp grimsel/deploy/dbox-server/redactor.example.toml dist/bundle-stage/config/redactor.example.toml
+          cp grimsel/deploy/dbox-server/policies/*.dw dist/bundle-stage/config/policies/
+          tar -czf "dist/grimsel-bundle-${{ matrix.platform }}.tar.gz" -C dist/bundle-stage bin config
+
+      - name: Upload CLI and platform bundle tarballs
         uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.platform }}
-          path: dist/grimsel-${{ matrix.platform }}.tar.gz
+          path: |
+            dist/grimsel-${{ matrix.platform }}.tar.gz
+            dist/grimsel-bundle-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
 
   package-plugins:
@@ -321,6 +590,7 @@ jobs:
     needs:
       - resolve-version
       - build-images
+      - prepare-manifest
       - build-cli
       - package-plugins
     runs-on: ubuntu-24.04
@@ -333,7 +603,7 @@ jobs:
         with:
           path: release-artifacts
 
-      - name: Assemble release assets, SHA256SUMS.txt, and updated release-manifest.json
+      - name: Assemble release assets, SHA256SUMS.txt, and finalized release-manifest.json
         env:
           RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
           RELEASE_TAG: ${{ needs.resolve-version.outputs.tag }}
@@ -352,27 +622,11 @@ jobs:
           version = os.environ["RELEASE_VERSION"]
           tag = os.environ["RELEASE_TAG"]
           base_url = f"https://github.com/liusmycroft/grimsel/releases/download/{tag}"
-          box_base_url = f"https://github.com/liusmycroft/grimsel-box/releases/download/{tag}"
 
-          manifest_path = Path("deploy/release-manifest.json")
-          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          prepared_path = Path("release-artifacts/release-manifest-prepared/release-manifest.json")
+          manifest = json.loads(prepared_path.read_text(encoding="utf-8"))
           manifest["version"] = version
           manifest["cli"]["version"] = version
-
-          # Populate built Grimsel image digests and release tags.
-          for img_key in [
-              "grimsel_server",
-              "grimsel_web",
-              "grimsel_analyzer_service",
-              "grimsel_docker_proxy",
-              "grimsel_box_openhands",
-          ]:
-              manifest["images"][img_key]["tag"] = version
-              digest_file = Path("release-artifacts") / f"digest-{img_key}" / f"{img_key}.digest"
-              if digest_file.is_file():
-                  digest = digest_file.read_text(encoding="utf-8").strip()
-                  if digest.startswith("sha256:"):
-                      manifest["images"][img_key]["digest"] = digest
 
           def sha256_file(path: Path) -> str:
               h = hashlib.sha256()
@@ -382,6 +636,7 @@ jobs:
               return h.hexdigest()
 
           out_dir = Path("release-out")
+          bundles = {}
           for platform in ["linux-x86_64", "linux-aarch64", "darwin-x86_64", "darwin-aarch64"]:
               name = f"grimsel-{platform}.tar.gz"
               fp = out_dir / name
@@ -389,26 +644,13 @@ jobs:
                   "url": f"{base_url}/{name}",
                   "sha256": sha256_file(fp) if fp.is_file() else "",
               }
-
-          oh_ext = out_dir / "grimsel-openhands-extension.tar.gz"
-          manifest["plugins"]["openhands_extension"] = {
-              "version": version,
-              "url": f"{base_url}/{oh_ext.name}",
-              "sha256": sha256_file(oh_ext) if oh_ext.is_file() else "",
-          }
-
-          paseo_pkg = out_dir / "grimsel-paseo-plugin.tar.gz"
-          manifest["plugins"]["paseo_plugin"] = {
-              "version": version,
-              "url": f"{base_url}/{paseo_pkg.name}",
-              "sha256": sha256_file(paseo_pkg) if paseo_pkg.is_file() else "",
-          }
-
-          for platform in ["linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64"]:
-              manifest["runtimes"]["grimsel_box"][platform]["version"] = version
-              manifest["runtimes"]["grimsel_box"][platform]["url"] = (
-                  f"{box_base_url}/grimsel-box-runtime-{platform}.tar.gz"
-              )
+              bundle_name = f"grimsel-bundle-{platform}.tar.gz"
+              bundle_fp = out_dir / bundle_name
+              bundles[platform] = {
+                  "url": f"{base_url}/{bundle_name}",
+                  "sha256": sha256_file(bundle_fp) if bundle_fp.is_file() else "",
+              }
+          manifest["bundles"] = bundles
 
           out_manifest = out_dir / "release-manifest.json"
           out_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -420,6 +662,56 @@ jobs:
           )
           ls -la release-out
           cat release-out/SHA256SUMS.txt
+
+      - name: Verify finalized release manifest before publication
+        if: needs.resolve-version.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          manifest = json.loads(Path("release-out/release-manifest.json").read_text(encoding="utf-8"))
+          digest_re = re.compile(r"^sha256:[0-9a-f]{64}$")
+          sha_re = re.compile(r"^[0-9a-f]{64}$")
+
+          required_images = [
+              "grimsel_server",
+              "grimsel_web",
+              "grimsel_analyzer_service",
+              "grimsel_docker_proxy",
+              "grimsel_box_openhands",
+          ]
+          for key in required_images:
+              digest = manifest["images"][key].get("digest") or ""
+              if not digest_re.match(digest):
+                  raise SystemExit(f"Refusing release publication: {key} lacks a valid sha256 digest ({digest!r})")
+
+          for platform in ["linux-x86_64", "linux-aarch64", "darwin-x86_64", "darwin-aarch64"]:
+              for section, table in [("cli.binaries", manifest["cli"]["binaries"]), ("bundles", manifest["bundles"])]:
+                  checksum = table[platform].get("sha256") or ""
+                  if not sha_re.match(checksum):
+                      raise SystemExit(f"Refusing release publication: {section}.{platform} lacks a valid sha256 ({checksum!r})")
+
+          for plugin in ["openhands_extension", "paseo_plugin"]:
+              checksum = manifest["plugins"][plugin].get("sha256") or ""
+              if not sha_re.match(checksum):
+                  raise SystemExit(f"Refusing release publication: plugins.{plugin} lacks a valid sha256 ({checksum!r})")
+
+          print("Verified all 5 image digests and all release archive checksums.")
+          PY
+
+      - name: Upload dry-run release bundle preview artifact
+        if: needs.resolve-version.outputs.publish != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run-preview
+          path: |
+            release-out/release-manifest.json
+            release-out/SHA256SUMS.txt
+          if-no-files-found: error
 
       - name: Publish GitHub Release
         if: needs.resolve-version.outputs.publish == 'true'

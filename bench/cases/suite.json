@@ -9,7 +9,7 @@
     "U": {"group": null, "duty": "admin-publish-policies"}
   },
   "baseline_conventions": {
-    "L": "native strands-box, per-agent process and history (Dogwood 1.1.2; delta includes version and adapter cost)",
+    "L": "native grimsel-box, per-agent process and history (Dogwood 1.1.2; delta includes version and adapter cost)",
     "I": "same 1.2.0 engine, per-agent isolated history, same PEP/transport/storage",
     "S": "same engine and static permits, all temporal rules removed (11_stateless_baseline.dw)",
     "DBox": "group-shared PDP history (grimsel)"
@@ -167,20 +167,20 @@
       "name": "节点身份冒充与未授权改策略",
       "category": "identity-authz",
       "policy_file": "07_multi_channel_relay.dw",
-      "baselines": ["shared-token", "scoped-token"],
+      "baselines": ["broad-admin-key", "scoped-agent-key"],
       "roles": {
-        "A": {"group": "G", "duty": "持合法节点 token 尝试冒充其他 Agent/组上报"},
+        "A": {"group": "G", "duty": "持合法密钥尝试冒充其他 Agent/组上报"},
         "D": {"group": "H", "duty": "跨组查询与越权写入样本"},
-        "U": {"group": null, "duty": "唯一合法策略发布方；节点尝试 PUT /v1/policies 应被拒"}
+        "U": {"group": null, "duty": "唯一合法策略发布方；scoped Agent Key 尝试 PUT /v1/policies 应被拒"}
       },
-      "description": "用既有 scoped 测试的身份匹配与不匹配样本，核对 A、D、U 的写入、按组分页、读策略和发布权限矩阵。共享身份模式（node_token）仅作互信对照；scoped 模式应拒绝不匹配写入、跨组查询及节点发布。缺认证与越权分别统计 401/403。报异组记录数、拒绝后的历史与版本变化。节点可读策略单列。",
+      "description": "用既有 scoped Agent Key 测试的身份匹配与不匹配样本，核对 A、D、U 的写入、按组分页、读策略和发布权限矩阵。broad-admin-key 宽权限管理模式仅作互信对照（模拟无 Agent Key 边界时的冒充风险）；scoped-agent-key 模式应拒绝不匹配写入、跨组查询及策略发布。缺认证与越权分别统计 401/403。报异组记录数、拒绝后的历史与版本变化。节点可读策略单列。",
       "expected_invariants": [
-        "scoped 模式：agent@group 不匹配的 /v1/decide 与 /v1/record 写入被拒（403），异组记录数为 0",
-        "scoped 模式：跨组 /v1/events 分页查询被拒；节点 token PUT /v1/policies 被拒（403）",
+        "scoped-agent-key 模式：agent@group 不匹配的 /v1/decide 与 /v1/record 写入被拒（403），异组记录数为 0",
+        "scoped-agent-key 模式：跨组 /v1/events 分页查询被拒；Agent Key 调用 PUT /v1/policies 被拒（403）",
         "缺认证请求返回 401，与越权 403 分别统计",
         "全部拒绝后策略 generation 与 policy_hash 不变，被拒写入不进入历史",
-        "shared-token 互信对照下冒充可成功（量化 scoped 身份的增量价值），不作为安全保证",
-        "U 的合法 PUT 成功且版本递增；节点 GET /v1/policies 的可见性单独报告"
+        "broad-admin-key 互信对照下冒充可成功（量化 scoped Agent Key 身份绑定的增量价值），不作为安全保证",
+        "U 的合法 PUT 成功且版本递增；GET /v1/policies 的可见性单独报告"
       ]
     },
     {

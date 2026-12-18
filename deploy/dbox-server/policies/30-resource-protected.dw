@@ -1,0 +1,34 @@
+// Layer 3 (resource): Dynamic resource-tag guards driven by World Registry (context.dbox.res_tags).
+
+@id("resource_protected_migrations_forbid_mutations")
+@description("Block destructive filesystem changes targeting any path tagged with res:migrations.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:delete",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has res_tags &&
+    context.dbox.res_tags.contains("res:migrations")
+};
+
+@id("resource_protected_restricted_mcp_forbid")
+@description("Block MCP tool calls targeting resources tagged res:restricted-mcp unless the principal holds the mcp-admin role.")
+forbid (
+    principal,
+    action == Box::Action::"mcp:call",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has res_tags &&
+    context.dbox.res_tags.contains("res:restricted-mcp")
+}
+unless {
+    principal in Box::Role::"mcp-admin"
+};

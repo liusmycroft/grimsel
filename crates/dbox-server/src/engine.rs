@@ -15,7 +15,7 @@ use dbox_proto::{
 use dogwood_language::cedar::Schema;
 use dogwood_language::{
     Error, Event, EventSignature, PartitionKey, Rejection, TemporalBindings, TemporalEngine,
-    TemporalField,
+    TemporalField, Value,
 };
 use dogwood_local_engine::{DurableLog, LocalTemporalEngine, TickRate, Write};
 use redb::{
@@ -27,9 +27,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::NANOS_PER_SEC;
+use crate::layered::{META_POLICY_DOCUMENTS, META_RESOURCE_GROUPS, META_ROLES};
 
 const META_POLICY_SOURCE: &str = "dbox.policy.source";
-const META_POLICY_GENERATION: &str = "dbox.policy.generation";
+/// Durable log metadata key storing the active policy generation (big-endian `u64`).
+pub(crate) const META_POLICY_GENERATION: &str = "dbox.policy.generation";
 const META_LAST_TS_NS: &str = "dbox.last_ts_ns";
 /// Durable log metadata key storing serialized policy version history snapshots.
 pub(crate) const META_POLICY_HISTORY: &str = "dbox.policy.history";
@@ -39,6 +41,10 @@ pub(crate) const META_DYNAMIC_TOKENS: &str = "dbox.tokens.v1";
 pub(crate) const META_QUARANTINED_AGENTS: &str = "dbox.quarantined.agents";
 /// Durable log metadata key storing serialized pending `fs:delete` admission permits.
 pub(crate) const META_ADMITTED_DELETES: &str = "dbox.admitted.deletes";
+/// Durable log metadata key storing the unified two-block World Registry (`registry.toml` state).
+pub(crate) const META_REGISTRY: &str = "dbox.registry.v1";
+/// Durable log metadata key storing persisted file completion records and cursor.
+pub(crate) const META_COMPLETIONS: &str = "dbox.completions.v1";
 
 const DEFAULT_AUDIT_LIMIT: usize = 50;
 const MAX_AUDIT_LIMIT: usize = 500;
@@ -143,14 +149,34 @@ pub(crate) fn reservation_key(group_id: &str) -> String {
     format!("dbox.egress.in_flight.{group_id}")
 }
 
+/// Outcome of committing a Security Model Bundle with an optional generation CAS precondition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BundleCommitError {
+    /// Persisted generation in `META_POLICY_GENERATION` did not match `expected`.
+    GenerationConflict { expected: u64, actual: u64 },
+    /// Underlying durable storage error.
+    Storage(String),
+}
+
 type Reply<T> = mpsc::Sender<Result<T, String>>;
+type BundleReply = mpsc::Sender<Result<(), BundleCommitError>>;
 
 enum LogCmd {
     Append(i64, Vec<u8>, Reply<u64>),
     AppendWithMeta(i64, Vec<u8>, Vec<(String, Vec<u8>)>, Reply<u64>),
+    AppendManyWithMeta(Vec<(i64, Vec<u8>)>, Vec<(String, Vec<u8>)>, Reply<Vec<u64>>),
     Meta(String, Vec<u8>, Reply<()>),
     MetaBatch(Vec<(String, Vec<u8>)>, Reply<()>),
-    Policy(String, u64, i64, Option<Vec<u8>>, Reply<()>),
+    Policy(
+        String,
+        u64,
+        Option<u64>,
+        i64,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        BundleReply,
+    ),
     Prune(i64, i64, usize, bool, Reply<usize>),
 }
 
@@ -350,6 +376,25 @@ impl BatchLog {
         self.call(|tx| LogCmd::AppendWithMeta(ts_ns, bytes, meta_entries, tx))
     }
 
+    /// Atomically appends multiple serialized event records together with all `meta_entries` in a
+    /// single `DurableLog::commit` write transaction.
+    pub(crate) fn append_many_bytes_with_meta(
+        &self,
+        records: Vec<(i64, Vec<u8>)>,
+        meta_entries: Vec<(String, Vec<u8>)>,
+    ) -> Result<Vec<u64>, String> {
+        if !records.is_empty() {
+            self.check_append_fault()?;
+        }
+        if !meta_entries.is_empty() {
+            self.check_meta_fault()?;
+        }
+        if records.is_empty() && meta_entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.call(|tx| LogCmd::AppendManyWithMeta(records, meta_entries, tx))
+    }
+
     /// Atomically commits an [`Event`] append together with all `meta_entries` in a single
     /// `DurableLog::commit` write transaction, rolling back the entire transaction on error.
     #[allow(dead_code)]
@@ -398,6 +443,7 @@ impl BatchLog {
     }
 
     /// Atomically persists the policy, timestamp watermark, and optional serialized policy history.
+    #[cfg(test)]
     pub(crate) fn commit_policy_meta_with_history(
         &self,
         source: &str,
@@ -405,7 +451,91 @@ impl BatchLog {
         last_ts_ns: i64,
         history_bytes: Option<Vec<u8>>,
     ) -> Result<(), String> {
-        self.call(|tx| LogCmd::Policy(source.into(), generation, last_ts_ns, history_bytes, tx))
+        self.commit_policy_meta_with_history_and_docs(
+            source,
+            generation,
+            last_ts_ns,
+            history_bytes,
+            None,
+        )
+    }
+
+    /// Atomically persists the policy, timestamp watermark, optional serialized policy history,
+    /// and optional serialized multi-policy documents.
+    #[allow(dead_code)]
+    pub(crate) fn commit_policy_meta_with_history_and_docs(
+        &self,
+        source: &str,
+        generation: u64,
+        last_ts_ns: i64,
+        history_bytes: Option<Vec<u8>>,
+        documents_bytes: Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        self.set_bundle(source, generation, last_ts_ns, history_bytes, documents_bytes, None)
+    }
+
+    /// Atomically persists a unified Security Model Bundle `(source, generation, last_ts_ns,
+    /// history, documents, registry)` in a single `redb` transaction.
+    pub(crate) fn set_bundle(
+        &self,
+        source: impl Into<String>,
+        generation: u64,
+        last_ts_ns: i64,
+        history_bytes: Option<Vec<u8>>,
+        documents_bytes: Option<Vec<u8>>,
+        registry_bytes: Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        self.set_bundle_cas(
+            source,
+            generation,
+            None,
+            last_ts_ns,
+            history_bytes,
+            documents_bytes,
+            registry_bytes,
+        )
+        .map_err(|err| match err {
+            BundleCommitError::GenerationConflict { expected, actual } => {
+                format!("generation conflict: expected {expected}, actual {actual}")
+            }
+            BundleCommitError::Storage(msg) => msg,
+        })
+    }
+
+    /// Atomically persists a unified Security Model Bundle inside the serialized `LogWriter`
+    /// `redb` transaction, enforcing an optional `expected_generation` CAS precondition against
+    /// persisted `META_POLICY_GENERATION` before committing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_bundle_cas(
+        &self,
+        source: impl Into<String>,
+        generation: u64,
+        expected_generation: Option<u64>,
+        last_ts_ns: i64,
+        history_bytes: Option<Vec<u8>>,
+        documents_bytes: Option<Vec<u8>>,
+        registry_bytes: Option<Vec<u8>>,
+    ) -> Result<(), BundleCommitError> {
+        let (tx, rx) = mpsc::channel();
+        {
+            let guard = lock(&self.inner.tx);
+            guard
+                .as_ref()
+                .ok_or_else(|| BundleCommitError::Storage("log writer stopped".into()))?
+                .send(LogCmd::Policy(
+                    source.into(),
+                    generation,
+                    expected_generation,
+                    last_ts_ns,
+                    history_bytes,
+                    documents_bytes,
+                    registry_bytes,
+                    tx,
+                ))
+                .map_err(|_| BundleCommitError::Storage("log writer stopped".into()))?;
+        }
+        rx.recv()
+            .map_err(|_| BundleCommitError::Storage("log writer stopped".into()))?
     }
 
     /// Removes one bounded batch from the expired prefix of the log.
@@ -514,6 +644,52 @@ impl LogWriter {
                         }
                     }
                 }
+                LogCmd::AppendManyWithMeta(records, meta_entries, tx) => {
+                    let mut writes = Vec::with_capacity(records.len() + meta_entries.len());
+                    for (_, bytes) in &records {
+                        writes.push(Write::Append(bytes));
+                    }
+                    for (key, value) in &meta_entries {
+                        writes.push(Write::Meta {
+                            key: key.as_str(),
+                            value: value.as_slice(),
+                        });
+                    }
+                    commits += 1;
+                    match self.log.commit(&writes) {
+                        Ok(offsets) => {
+                            let count = records.len() as u64;
+                            self.metrics.storage_ok.store(true, Ordering::Release);
+                            if count > 0 {
+                                self.metrics.commit_txns.fetch_add(1, Ordering::Relaxed);
+                                self.metrics
+                                    .committed_events
+                                    .fetch_add(count, Ordering::Relaxed);
+                                self.metrics
+                                    .max_batch_size
+                                    .fetch_max(count, Ordering::Relaxed);
+                            } else if !meta_entries.is_empty() {
+                                self.metrics
+                                    .meta_commit_txns
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            if let Some(&last_offset) = offsets.last() {
+                                self.metrics
+                                    .cached_next_offset
+                                    .store(last_offset.saturating_add(1), Ordering::Release);
+                            }
+                            for ((ts, _), &offset) in records.iter().zip(&offsets) {
+                                self.high_water = self.high_water.max(*ts);
+                                self.live_offsets.push_back((offset, *ts));
+                            }
+                            let _ = tx.send(Ok(offsets));
+                        }
+                        Err(err) => {
+                            self.metrics.storage_ok.store(false, Ordering::Release);
+                            let _ = tx.send(Err(err.to_string()));
+                        }
+                    }
+                }
                 LogCmd::Meta(key, value, tx) => {
                     let result = self
                         .log
@@ -556,21 +732,39 @@ impl LogWriter {
                     }
                     let _ = tx.send(result);
                 }
-                LogCmd::Policy(source, generation, ts, history_bytes, tx) => {
+                LogCmd::Policy(
+                    source,
+                    generation,
+                    expected_generation,
+                    ts,
+                    history_bytes,
+                    documents_bytes,
+                    registry_bytes,
+                    tx,
+                ) => {
                     let ts = ts.max(self.high_water);
-                    let result = persist_policy_meta(
+                    let result = persist_policy_meta_cas(
                         &self.log,
                         &source,
                         generation,
+                        expected_generation,
                         ts,
                         history_bytes.as_deref(),
+                        documents_bytes.as_deref(),
+                        registry_bytes.as_deref(),
                     );
-                    self.metrics
-                        .storage_ok
-                        .store(result.is_ok(), Ordering::Release);
-                    if result.is_ok() {
-                        self.committed = Some(ts);
-                        self.high_water = ts;
+                    match &result {
+                        Ok(()) => {
+                            self.metrics.storage_ok.store(true, Ordering::Release);
+                            self.committed = Some(ts);
+                            self.high_water = ts;
+                        }
+                        Err(BundleCommitError::GenerationConflict { .. }) => {
+                            // CAS rejection is a caller precondition failure, not a storage fault.
+                        }
+                        Err(BundleCommitError::Storage(_)) => {
+                            self.metrics.storage_ok.store(false, Ordering::Release);
+                        }
                     }
                     let _ = tx.send(result);
                 }
@@ -630,18 +824,28 @@ enum PruneOutcome {
     Executed(Result<usize, String>),
 }
 
-type RecordKey = (String, String, String, String);
+type RecordKey = (String, String, String, String, String);
 
 fn record_key(event: &Event) -> Option<RecordKey> {
     if !matches!(event.kind(), KIND_RESPONSE | KIND_ERROR) {
         return None;
     }
     let request = extract_request_id(event).filter(|id| !id.is_empty())?;
+    let phase = if event.action().starts_with("fs:") && event.kind() == KIND_RESPONSE {
+        match event.field("output", "result") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Entity { id, .. }) => id.clone(),
+            _ => String::new(),
+        }
+    } else {
+        String::new()
+    };
     Some((
         extract_entity_id(event, "principal")?,
         event.action().into(),
         request,
         event.kind().into(),
+        phase,
     ))
 }
 
@@ -816,16 +1020,29 @@ impl GroupHistory {
         action: &str,
         request_id: &str,
     ) -> bool {
-        [KIND_RESPONSE, KIND_ERROR].iter().any(|kind| {
-            self.record_dedupe
-                .get(&(
-                    agent_id.to_owned(),
-                    action.to_owned(),
-                    request_id.to_owned(),
-                    (*kind).to_owned(),
-                ))
-                .is_some_and(|entries| !entries.is_empty())
-        })
+        if !action.starts_with("fs:") {
+            return [KIND_RESPONSE, KIND_ERROR].iter().any(|kind| {
+                self.record_dedupe
+                    .get(&(
+                        agent_id.to_owned(),
+                        action.to_owned(),
+                        request_id.to_owned(),
+                        (*kind).to_owned(),
+                        String::new(),
+                    ))
+                    .is_some_and(|entries| !entries.is_empty())
+            });
+        }
+        self.record_dedupe
+            .iter()
+            .any(|((a, act, req, kind, phase), entries)| {
+                !entries.is_empty()
+                    && a == agent_id
+                    && act == action
+                    && req == request_id
+                    && (kind == KIND_ERROR
+                        || (kind == KIND_RESPONSE && phase != "descriptor_issued"))
+            })
     }
 
     /// Expires events and their corresponding idempotency keys together.
@@ -1060,6 +1277,50 @@ pub(crate) fn commit_deferred_event(
     Ok(offset)
 }
 
+/// Atomically commits multiple [`DeferredEvent`] records together with `meta_entries` in a single
+/// `BatchLog` transaction, pushing them into `history` in order only after durable commit succeeds.
+pub(crate) fn commit_deferred_events(
+    log: &BatchLog,
+    history: &Mutex<GroupHistory>,
+    config: RetentionConfig,
+    deferred_events: Vec<DeferredEvent>,
+    meta_entries: Vec<(String, Vec<u8>)>,
+) -> Result<Vec<u64>, GroupReject> {
+    if deferred_events.is_empty() {
+        if !meta_entries.is_empty() {
+            log.set_meta_batch(meta_entries)
+                .map_err(GroupReject::Storage)?;
+        }
+        return Ok(Vec::new());
+    }
+    let mut history = lock(history);
+    let mut records = Vec::with_capacity(deferred_events.len());
+    let mut meta = Vec::with_capacity(deferred_events.len());
+    for d in deferred_events {
+        records.push((d.ts_ns, d.bytes));
+        meta.push((d.ts_ns, d.approx_bytes, d.cutoff, d.event));
+    }
+    let offsets = log
+        .append_many_bytes_with_meta(records, meta_entries)
+        .map_err(GroupReject::Storage)?;
+    let mut last_cutoff_ts = None;
+    for (&offset, (ts_ns, approx_bytes, cutoff, event)) in offsets.iter().zip(meta) {
+        history.push_back(RetainedEntry {
+            offset,
+            ts_ns,
+            approx_bytes,
+            event: event.clone(),
+        });
+        history.observe_capacity(&config, &event);
+        last_cutoff_ts = Some((cutoff, ts_ns));
+    }
+    drop(history);
+    if let Some((cutoff, ts_ns)) = last_cutoff_ts {
+        let _ = log.prune_expired(cutoff, ts_ns, config.prune_batch, false);
+    }
+    Ok(offsets)
+}
+
 /// Renders one structured JSON stderr line for a per-group 80% retention capacity warning.
 pub(crate) fn capacity_warning_log_line(
     group_id: &str,
@@ -1193,6 +1454,7 @@ pub(crate) struct RecoveredDelegationState {
 
 impl RecoveredDelegationState {
     /// Returns `true` when no delegation metadata keys exist in the durable log.
+    #[allow(dead_code)]
     pub(crate) fn is_empty(&self) -> bool {
         self.core_or_legacy.is_none() && self.buckets.is_empty()
     }
@@ -1217,6 +1479,7 @@ pub(crate) struct RecoveredTaintState {
 
 impl RecoveredTaintState {
     /// Returns `true` when no taint metadata keys exist in the durable log.
+    #[allow(dead_code)]
     pub(crate) fn is_empty(&self) -> bool {
         self.legacy_state.is_none()
             && self.core.is_none()
@@ -1255,6 +1518,16 @@ pub(crate) struct RecoveredState {
     pub(crate) dynamic_tokens: Option<Vec<u8>>,
     /// Persisted admin-quarantined agents read independently of event retention.
     pub(crate) quarantined_agents: Option<Vec<u8>>,
+    /// Persisted multi-policy documents read independently of event retention.
+    pub(crate) policy_documents: Option<Vec<u8>>,
+    /// Persisted roles and agent role bindings read independently of event retention.
+    pub(crate) roles: Option<Vec<u8>>,
+    /// Persisted dynamic resource groups read independently of event retention.
+    pub(crate) resource_groups: Option<Vec<u8>>,
+    /// Persisted unified World Registry read independently of event retention.
+    pub(crate) registry: Option<Vec<u8>>,
+    /// Persisted file completion records read independently of event retention.
+    pub(crate) completions: Option<Vec<u8>>,
 }
 
 fn read_meta_be8(log: &DurableLog, key: &str) -> Result<Option<[u8; 8]>, String> {
@@ -1805,6 +2078,21 @@ pub(crate) fn recover_from_log_at(
     let quarantined_agents = log
         .get_meta(META_QUARANTINED_AGENTS)
         .map_err(|err| format!("failed to read `{META_QUARANTINED_AGENTS}` metadata: {err}"))?;
+    let policy_documents = log
+        .get_meta(META_POLICY_DOCUMENTS)
+        .map_err(|err| format!("failed to read `{META_POLICY_DOCUMENTS}` metadata: {err}"))?;
+    let roles = log
+        .get_meta(META_ROLES)
+        .map_err(|err| format!("failed to read `{META_ROLES}` metadata: {err}"))?;
+    let resource_groups = log
+        .get_meta(META_RESOURCE_GROUPS)
+        .map_err(|err| format!("failed to read `{META_RESOURCE_GROUPS}` metadata: {err}"))?;
+    let registry = log
+        .get_meta(META_REGISTRY)
+        .map_err(|err| format!("failed to read `{META_REGISTRY}` metadata: {err}"))?;
+    let completions = log
+        .get_meta(META_COMPLETIONS)
+        .map_err(|err| format!("failed to read `{META_COMPLETIONS}` metadata: {err}"))?;
     let mut max_ts_ns = committed_last_ts_ns.unwrap_or(0);
 
     let cutoff = now_ns.saturating_sub(config.retention_ns.max(0));
@@ -1892,19 +2180,64 @@ pub(crate) fn recover_from_log_at(
         policy_history,
         dynamic_tokens,
         quarantined_agents,
+        policy_documents,
+        roles,
+        resource_groups,
+        registry,
+        completions,
     })
 }
 
+#[cfg(test)]
 fn persist_policy_meta(
     log: &DurableLog,
     source: &str,
     generation: u64,
     last_ts_ns: i64,
     history_bytes: Option<&[u8]>,
+    documents_bytes: Option<&[u8]>,
+    registry_bytes: Option<&[u8]>,
 ) -> Result<(), String> {
+    persist_policy_meta_cas(
+        log,
+        source,
+        generation,
+        None,
+        last_ts_ns,
+        history_bytes,
+        documents_bytes,
+        registry_bytes,
+    )
+    .map_err(|err| match err {
+        BundleCommitError::GenerationConflict { expected, actual } => {
+            format!("generation conflict: expected {expected}, actual {actual}")
+        }
+        BundleCommitError::Storage(msg) => msg,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_policy_meta_cas(
+    log: &DurableLog,
+    source: &str,
+    generation: u64,
+    expected_generation: Option<u64>,
+    last_ts_ns: i64,
+    history_bytes: Option<&[u8]>,
+    documents_bytes: Option<&[u8]>,
+    registry_bytes: Option<&[u8]>,
+) -> Result<(), BundleCommitError> {
+    if let Some(expected) = expected_generation {
+        let actual = read_meta_be8(log, META_POLICY_GENERATION)
+            .map_err(BundleCommitError::Storage)?
+            .map_or(0, u64::from_be_bytes);
+        if actual != expected {
+            return Err(BundleCommitError::GenerationConflict { expected, actual });
+        }
+    }
     let generation_bytes = generation.to_be_bytes();
     let last_ts_bytes = last_ts_ns.to_be_bytes();
-    let mut writes = Vec::with_capacity(4);
+    let mut writes = Vec::with_capacity(6);
     writes.push(Write::Meta {
         key: META_POLICY_SOURCE,
         value: source.as_bytes(),
@@ -1923,9 +2256,21 @@ fn persist_policy_meta(
             value: history,
         });
     }
+    if let Some(documents) = documents_bytes {
+        writes.push(Write::Meta {
+            key: META_POLICY_DOCUMENTS,
+            value: documents,
+        });
+    }
+    if let Some(registry) = registry_bytes {
+        writes.push(Write::Meta {
+            key: META_REGISTRY,
+            value: registry,
+        });
+    }
     log.commit(&writes)
         .map(|_| ())
-        .map_err(|err| format!("failed to commit policy metadata: {err}"))
+        .map_err(|err| BundleCommitError::Storage(format!("failed to commit policy metadata: {err}")))
 }
 
 /// Derives the sibling audit `redb` path from the main PDP `db_path`.
@@ -2933,6 +3278,55 @@ impl AuditStore {
         })
     }
 
+    /// Looks up the latest persisted decision audit record matching `request_id`,
+    /// optionally scoped to `enforced_workspace`.
+    pub(crate) fn find_by_request_id(
+        &self,
+        request_id: &str,
+        enforced_workspace: Option<&str>,
+    ) -> Result<Option<DecisionAuditRecord>, ApiError> {
+        let read_txn = self.db.begin_read().map_err(|err| {
+            ApiError::new(
+                error_code::STORAGE_UNAVAILABLE,
+                format!("begin audit lookup read txn: {err}"),
+            )
+        })?;
+        let table = read_txn.open_table(AUDIT_RECORDS_TABLE).map_err(|err| {
+            ApiError::new(
+                error_code::STORAGE_UNAVAILABLE,
+                format!("open audit records table for lookup: {err}"),
+            )
+        })?;
+        let watermark = self.shared.prune_watermark.load(Ordering::Acquire);
+        let iter = table.range(watermark..).map_err(|err| {
+            ApiError::new(
+                error_code::STORAGE_UNAVAILABLE,
+                format!("scan audit records for lookup: {err}"),
+            )
+        })?;
+        for entry in iter.rev() {
+            let (k, v) = entry.map_err(|err| {
+                ApiError::new(
+                    error_code::STORAGE_ERROR,
+                    format!("read audit record entry: {err}"),
+                )
+            })?;
+            let key = k.value();
+            let rec: DecisionAuditRecord = serde_json::from_slice(v.value()).map_err(|err| {
+                ApiError::new(
+                    error_code::STORAGE_ERROR,
+                    format!("corrupt audit decision record at id {key}: {err}"),
+                )
+            })?;
+            if rec.request_id == request_id
+                && enforced_workspace.is_none_or(|ws| rec.group_id == ws)
+            {
+                return Ok(Some(rec));
+            }
+        }
+        Ok(None)
+    }
+
     /// Reads up to `max_records` persisted audit records strictly after `since_audit_id` in
     /// ascending `audit_id` order via lock-free MVCC B-tree range seek (used for SSE
     /// `Last-Event-ID` / `since_audit_id` resume). Returns `(records, truncated)`.
@@ -3038,8 +3432,9 @@ impl AuditStore {
         total.saturating_sub(expired)
     }
 
-    /// Counts denied decisions per `agent_id` since `since_ts_ns` via lock-free MVCC time-index scan.
-    pub(crate) fn deny_counts_since(&self, since_ts_ns: i64) -> HashMap<String, usize> {
+    /// Counts denied decisions per `(agent_id, group_id)` since `since_ts_ns` via lock-free MVCC
+    /// time-index scan.
+    pub(crate) fn deny_counts_since(&self, since_ts_ns: i64) -> HashMap<(String, String), usize> {
         let mut counts = HashMap::new();
         let Ok(read_txn) = self.db.begin_read() else {
             return counts;
@@ -3062,7 +3457,7 @@ impl AuditStore {
                 continue;
             };
             if rec.ts_ns >= since_ts_ns && rec.decision == DecisionKind::Deny {
-                *counts.entry(rec.agent_id).or_insert(0) += 1;
+                *counts.entry((rec.agent_id, rec.group_id)).or_insert(0) += 1;
             }
         }
         counts
@@ -3074,7 +3469,7 @@ impl AuditStore {
         &self,
         since_ts_ns: i64,
     ) -> Vec<(String, String, i64, u64)> {
-        let mut latest_by_agent: HashMap<String, (String, i64, u64)> = HashMap::new();
+        let mut latest_by_agent: HashMap<(String, String), (i64, u64)> = HashMap::new();
         let Ok(read_txn) = self.db.begin_read() else {
             return Vec::new();
         };
@@ -3097,18 +3492,18 @@ impl AuditStore {
             };
             if rec.ts_ns >= since_ts_ns {
                 latest_by_agent
-                    .entry(rec.agent_id)
+                    .entry((rec.agent_id, rec.group_id))
                     .and_modify(|existing| {
-                        if rec.ts_ns > existing.1 {
-                            *existing = (rec.group_id.clone(), rec.ts_ns, rec.generation);
+                        if rec.ts_ns > existing.0 {
+                            *existing = (rec.ts_ns, rec.generation);
                         }
                     })
-                    .or_insert((rec.group_id, rec.ts_ns, rec.generation));
+                    .or_insert((rec.ts_ns, rec.generation));
             }
         }
         latest_by_agent
             .into_iter()
-            .map(|(agent_id, (group_id, ts_ns, generation))| {
+            .map(|((agent_id, group_id), (ts_ns, generation))| {
                 (agent_id, group_id, ts_ns, generation)
             })
             .collect()
@@ -3274,7 +3669,7 @@ when temporal {
 
         {
             let log = Arc::new(DurableLog::open(&db_path).expect("open durable log"));
-            persist_policy_meta(&log, "policy-v1", 3, 50_000_000_000, None)
+            persist_policy_meta(&log, "policy-v1", 3, 50_000_000_000, None, None, None)
                 .expect("persist policy meta");
 
             let mut engine = engine(log.clone(), RetentionConfig::default());
@@ -3690,8 +4085,11 @@ when temporal {
             errors: Vec::new(),
             generation: 1,
             policy_hash: "hash".to_string(),
+            model_hash: String::new(),
             delegation: None,
             taints: None,
+            roles: Vec::new(),
+            resource_tags: Vec::new(),
         };
 
         // Insert 620 expired records (> AUDIT_PRUNE_BATCH=512) at ts=1s, plus 5 live records at ts=100s.
@@ -3764,8 +4162,11 @@ when temporal {
                 errors: Vec::new(),
                 generation: 2,
                 policy_hash: "h-legacy".to_string(),
+                model_hash: String::new(),
                 delegation: None,
                 taints: None,
+                roles: Vec::new(),
+                resource_tags: Vec::new(),
             };
             let rec25 = DecisionAuditRecord {
                 audit_id: 25,
@@ -3780,8 +4181,11 @@ when temporal {
                 errors: Vec::new(),
                 generation: 2,
                 policy_hash: "h-legacy".to_string(),
+                model_hash: String::new(),
                 delegation: None,
                 taints: None,
+                roles: Vec::new(),
+                resource_tags: Vec::new(),
             };
             let wrapped_rec15 = serde_json::json!({
                 "record": DecisionAuditRecord {
@@ -3797,8 +4201,11 @@ when temporal {
                     errors: Vec::new(),
                     generation: 2,
                     policy_hash: "h-legacy".to_string(),
+                    model_hash: String::new(),
                     delegation: None,
                     taints: None,
+                    roles: Vec::new(),
+                    resource_tags: Vec::new(),
                 }
             });
 
@@ -3846,8 +4253,11 @@ when temporal {
                     errors: Vec::new(),
                     generation: 3,
                     policy_hash: "h-new".to_string(),
+                    model_hash: String::new(),
                     delegation: None,
                     taints: None,
+                    roles: Vec::new(),
+                    resource_tags: Vec::new(),
                 },
                 None,
             )
@@ -3867,8 +4277,11 @@ when temporal {
                     errors: Vec::new(),
                     generation: 3,
                     policy_hash: "h-new".to_string(),
+                    model_hash: String::new(),
                     delegation: None,
                     taints: None,
+                    roles: Vec::new(),
+                    resource_tags: Vec::new(),
                 },
                 None,
             )
@@ -3917,8 +4330,11 @@ when temporal {
             errors: Vec::new(),
             generation: 1,
             policy_hash: "h".to_string(),
+            model_hash: String::new(),
             delegation: None,
             taints: None,
+            roles: Vec::new(),
+            resource_tags: Vec::new(),
         };
 
         // Append high timestamp followed by out-of-order lower timestamps.
@@ -3984,8 +4400,11 @@ when temporal {
                 errors: Vec::new(),
                 generation: 1,
                 policy_hash: "h-merge".to_string(),
+                model_hash: String::new(),
                 delegation: None,
                 taints: None,
+                roles: Vec::new(),
+                resource_tags: Vec::new(),
             };
 
         let same_rec_10 = make_rec(
@@ -4188,8 +4607,11 @@ when temporal {
                 errors: Vec::new(),
                 generation: 1,
                 policy_hash: "h".to_string(),
+                model_hash: String::new(),
                 delegation: None,
                 taints: None,
+                roles: Vec::new(),
+                resource_tags: Vec::new(),
             };
             let older_id_25 = DecisionAuditRecord {
                 audit_id: 25,
@@ -4204,8 +4626,11 @@ when temporal {
                 errors: Vec::new(),
                 generation: 1,
                 policy_hash: "h".to_string(),
+                model_hash: String::new(),
                 delegation: None,
                 taints: None,
+                roles: Vec::new(),
+                resource_tags: Vec::new(),
             };
             legacy_log
                 .append(&serde_json::to_vec(&newer_id_10).unwrap())
@@ -4291,8 +4716,11 @@ when temporal {
                         errors: Vec::new(),
                         generation: 1,
                         policy_hash: "h-batch".to_string(),
+                        model_hash: String::new(),
                         delegation: None,
                         taints: None,
+                        roles: Vec::new(),
+                        resource_tags: Vec::new(),
                     };
                     let committed = store.append(rec, Some(&btx)).expect("append");
                     local.push(committed);
@@ -4359,8 +4787,11 @@ when temporal {
                     errors: Vec::new(),
                     generation: 1,
                     policy_hash: "h-batch".to_string(),
+                    model_hash: String::new(),
                     delegation: None,
                     taints: None,
+                    roles: Vec::new(),
+                    resource_tags: Vec::new(),
                 },
                 Some(&btx),
             )
@@ -4401,8 +4832,11 @@ when temporal {
                     errors: Vec::new(),
                     generation: 1,
                     policy_hash: "h-batch".to_string(),
+                    model_hash: String::new(),
                     delegation: None,
                     taints: None,
+                    roles: Vec::new(),
+                    resource_tags: Vec::new(),
                 },
                 None,
             )

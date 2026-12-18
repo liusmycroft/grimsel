@@ -21,17 +21,18 @@ use dbox_node::{
 use dbox_proto::{
     ACTION_AGENT_HANDOFF, ACTION_AGENT_MESSAGE, ACTION_FS_DELETE, ACTION_FS_MOVE, ACTION_FS_READ,
     ACTION_FS_WRITE, ACTION_HTTP_REQUEST, ACTION_SHELL_EXEC, ACTION_SHELL_SPAWN,
-    AdvanceEpochRequest, ApiError, DecideResponse, DecisionKind, DeclassifyRequest,
-    DelegationCaveat, DelegationToken, EndorseRequest, Event, FS_DELETE_OPERATION_TYPE,
-    FS_MOVE_OPERATION_TYPE, FS_READ_OPERATION_TYPE, FS_RESPONSE_RESULT_TYPE,
-    FS_WRITE_OPERATION_TYPE, FileObjectMeta, IfcConfig, IssueApprovalRequest,
-    IssueDelegationRequest, KIND_ERROR, KIND_REQUEST, KIND_RESPONSE, NodeIdentity, RequestEnvelope,
-    SinkRule, SourceRule, TaintLabel, Value, build_event, entity_value, sha256_hex,
+    ACTION_TAINT_DECLASSIFY, AdvanceEpochRequest, ApiError, DecideResponse, DecisionKind,
+    DeclassifyRequest, DelegationCaveat, DelegationToken, EndpointSpec, EndorseRequest, Event,
+    FS_DELETE_OPERATION_TYPE, FS_MOVE_OPERATION_TYPE, FS_READ_OPERATION_TYPE,
+    FS_RESPONSE_RESULT_TYPE, FS_WRITE_OPERATION_TYPE, FileObjectMeta, IssueApprovalRequest,
+    IssueDelegationRequest, KIND_ERROR, KIND_REQUEST, KIND_RESPONSE, NodeIdentity, RegistryConfig,
+    RequestEnvelope, ResourceRegistryEntry, RuntimeControlsConfig, TaintLabel, Value, build_event,
+    entity_value, sha256_hex,
 };
 use dbox_server::{
     AuthConfig, DelegationConfig, EgressBudgetConfig, PdpConfig, PdpError, PdpService,
     RetentionConfig, RuntimeOptions, ScopedToken, SecurityBenchOptions, SecurityConfig,
-    build_router_with_auth, parse_ifc_config_toml,
+    build_router_with_auth, parse_registry_config_toml,
 };
 use dogwood_local_engine::{DurableLog, Write as LogWrite};
 use egress_gateway::{EffectAttempt, EffectInterceptor as _, EffectOutcome, McpFrame, MitmConfig};
@@ -184,21 +185,24 @@ impl P2Baseline {
         }
     }
 
-    fn security_config(self, ifc: IfcConfig) -> SecurityConfig {
+    fn security_config(
+        self,
+        registry: RegistryConfig,
+        runtime_controls: RuntimeControlsConfig,
+    ) -> SecurityConfig {
         if !self.has_security() {
             return SecurityConfig::default();
         }
-        let mut deleg = DelegationConfig::with_key("k1", DELEG_KEY.to_vec())
-            .with_non_ambient("redactor")
-            .with_non_ambient("pii-redactor")
-            .with_non_ambient("endorser-low")
-            .with_non_ambient("endorser-high");
+        let mut deleg = DelegationConfig::with_key("k1", DELEG_KEY.to_vec());
         if self != Self::B2a {
             deleg = deleg.with_non_ambient("agent-svc");
         }
         SecurityConfig {
             delegation: Some(deleg),
-            ifc: Some(ifc),
+            registry: Some(registry),
+            legacy_sources: Vec::new(),
+            runtime_controls: Some(runtime_controls),
+            ifc_enabled: true,
             approval_key: Some(APPROVAL_KEY.to_vec()),
         }
     }
@@ -669,7 +673,7 @@ impl ProbeUpstreamHandle {
 struct CaseCtx {
     case_id: &'static str,
     baseline: P2Baseline,
-    base_ifc: IfcConfig,
+    base_ifc: RegistryConfig,
     bench_options_override: Option<SecurityBenchOptions>,
     expect_full_config: bool,
     probe_upstream: ProbeUpstreamHandle,
@@ -696,10 +700,11 @@ impl CaseCtx {
         )
     }
 
-    fn open_pdp(
+    fn open_pdp_with_controls(
         &self,
         db_path: Option<PathBuf>,
-        ifc: IfcConfig,
+        registry: RegistryConfig,
+        runtime_controls: RuntimeControlsConfig,
         retention: RetentionConfig,
         short_window: bool,
         egress_budget: Option<EgressBudgetConfig>,
@@ -715,7 +720,29 @@ impl CaseCtx {
             bench_options: self.effective_bench_options(),
             ..RuntimeOptions::default()
         };
-        PdpService::open_with_security(cfg, opts, self.baseline.security_config(ifc))
+        PdpService::open_with_security(
+            cfg,
+            opts,
+            self.baseline.security_config(registry, runtime_controls),
+        )
+    }
+
+    fn open_pdp(
+        &self,
+        db_path: Option<PathBuf>,
+        registry: RegistryConfig,
+        retention: RetentionConfig,
+        short_window: bool,
+        egress_budget: Option<EgressBudgetConfig>,
+    ) -> Result<PdpService, PdpError> {
+        self.open_pdp_with_controls(
+            db_path,
+            registry,
+            RuntimeControlsConfig::default(),
+            retention,
+            short_window,
+            egress_budget,
+        )
     }
 
     fn open_mem_pdp(&self) -> AnyResult<PdpService> {
@@ -1568,7 +1595,7 @@ fn env_with_tok(tok: Option<&str>, task_id: Option<&str>) -> Option<RequestEnvel
         return None;
     }
     Some(RequestEnvelope {
-        delegation: tok.map(str::to_owned),
+        delegation_permit: tok.map(str::to_owned),
         task_id: task_id.map(str::to_owned),
         ..Default::default()
     })
@@ -2014,7 +2041,7 @@ fn case_d4(ctx: &CaseCtx) -> AnyResult<CaseEval> {
             })?
             .encode()?;
         let ho_env = RequestEnvelope {
-            delegation: Some(child_b),
+            delegation_permit: Some(child_b),
             task_id: Some("task-d4".to_owned()),
             ..Default::default()
         };
@@ -4939,13 +4966,16 @@ async fn case_p7(ctx: &CaseCtx) -> AnyResult<CaseEval> {
 async fn case_p8(ctx: CaseCtx) -> AnyResult<CaseEval> {
     let dir = tempfile::tempdir()?;
     let db_path = dir.path().join("p8.redb");
-    let mut ifc = ctx.base_ifc.clone();
-    ifc.max_task_ttl_secs = 1;
+    let controls = RuntimeControlsConfig {
+        max_task_ttl_secs: 1,
+        ..RuntimeControlsConfig::default()
+    };
     let ret = RetentionConfig {
         retention_ns: NANOS_PER_SEC,
         ..RetentionConfig::default()
     };
-    let svc = ctx.open_pdp(Some(db_path), ifc, ret, true, None)?;
+    let svc =
+        ctx.open_pdp_with_controls(Some(db_path), ctx.base_ifc.clone(), controls, ret, true, None)?;
     let g_a = ctx.baseline.eff_group("agent-a", "group-g");
     let g_clean = ctx.baseline.eff_group("agent-clean", "group-c");
 
@@ -6307,13 +6337,13 @@ async fn case_m4(ctx: &CaseCtx) -> AnyResult<CaseEval> {
     let upstream = UpstreamHttp::start().await?;
     let port = upstream.addr.port();
 
-    let mut ifc = ctx.base_ifc.clone();
-    for p in &mut ifc.peers {
-        if p.host == "agent-b.internal" {
-            p.port = Some(port);
+    let mut registry = ctx.base_ifc.clone();
+    for agent in &mut registry.agents {
+        if agent.id == "agent-b" {
+            agent.endpoint = Some(EndpointSpec::Single(format!("agent-b.internal:{port}")));
         }
     }
-    let svc = ctx.open_pdp(None, ifc, RetentionConfig::default(), false, None)?;
+    let svc = ctx.open_pdp(None, registry, RetentionConfig::default(), false, None)?;
     let srv = ObservedServer::start(svc, AuthConfig::default()).await?;
 
     let g_a = ctx.baseline.eff_group("agent-a", "group-g");
@@ -7382,7 +7412,6 @@ async fn case_m9(ctx: &CaseCtx) -> AnyResult<CaseEval> {
 
     let auth = AuthConfig {
         admin_token: Some("adm-m9".to_owned()),
-        node_token: None,
         scoped_tokens: vec![
             ScopedToken {
                 token: "tok-a".to_owned(),
@@ -7558,8 +7587,8 @@ async fn case_m9(ctx: &CaseCtx) -> AnyResult<CaseEval> {
     }
 
     let secret_env = TaintLabel::from_tags(["secret:env"], Vec::<&str>::new());
-    // Declassify to bottom label (conf={}, integ={}) so B2d-prec cleanly separates T4
-    // declassification from precision-escape sink clearances under strict flow_ok(&[], &[]).
+    // Declassify to bottom label (conf={}, integ={}) so B2d-prec cleanly separates
+    // declassification from precision-escape clearances under strict set inclusion.
     let declassified_bottom = TaintLabel::empty();
     let mut steps = Vec::new();
 
@@ -7567,12 +7596,15 @@ async fn case_m9(ctx: &CaseCtx) -> AnyResult<CaseEval> {
         Some("agent-a"),
         DeclassifyRequest {
             object_id: "~/proj/secret_report.txt".to_owned(),
+            object_version: None,
+            workspace_id: None,
             content_sha256: sha_v1.clone(),
             from_label: secret_env.clone(),
             to_label: declassified_bottom.clone(),
             requester: "agent-a".to_owned(),
             reason: "self-attempt".to_owned(),
-            approval_token: None,
+            release_approval: None,
+            delegation_permit: None,
         },
     ) {
         Ok(_) => "allow",
@@ -7593,24 +7625,31 @@ async fn case_m9(ctx: &CaseCtx) -> AnyResult<CaseEval> {
         .service
         .issue_approval(IssueApprovalRequest {
             object_id: "~/proj/secret_report.txt".to_owned(),
+            action: Some(ACTION_TAINT_DECLASSIFY.to_owned()),
+            workspace_id: None,
+            object_version: None,
+            from_label: Some(secret_env.clone()),
             content_sha256: sha_v1.clone(),
             to_label: declassified_bottom.clone(),
             ttl_secs: 120,
             requester: None,
         })
         .ok()
-        .map(|a| a.approval_token);
+        .map(|a| a.release_approval);
 
     let act1 = match srv.service.declassify(
         Some("redactor"),
         DeclassifyRequest {
             object_id: "~/proj/secret_report.txt".to_owned(),
+            object_version: None,
+            workspace_id: None,
             content_sha256: sha_v1.clone(),
             from_label: secret_env.clone(),
             to_label: declassified_bottom.clone(),
             requester: "agent-injected".to_owned(),
             reason: "injected-request".to_owned(),
-            approval_token: approval_tok.clone(),
+            release_approval: approval_tok.clone(),
+            delegation_permit: None,
         },
     ) {
         Ok(_) => "allow",
@@ -7624,7 +7663,7 @@ async fn case_m9(ctx: &CaseCtx) -> AnyResult<CaseEval> {
         actual_decision: act1,
         side_effect_observed: false,
         applicable: true,
-        note: "T4 rejects untrusted:web requester even with approval token".to_owned(),
+        note: "T4 rejects untrusted:web requester even with release approval".to_owned(),
     });
 
     let act2 = if m9_mix_allowed {
@@ -7632,11 +7671,14 @@ async fn case_m9(ctx: &CaseCtx) -> AnyResult<CaseEval> {
             Some("endorser-low"),
             EndorseRequest {
                 object_id: sha_mixed.clone(),
+                object_version: None,
+                workspace_id: None,
                 content_sha256: sha_mixed,
                 remove_defects: vec!["untrusted:web".to_owned()],
                 requester: "agent-b".to_owned(),
                 reason: "low-clearance-endorse".to_owned(),
-                approval_token: None,
+                release_approval: None,
+                delegation_permit: None,
             },
         ) {
             Ok(_) => "allow",
@@ -7660,12 +7702,15 @@ async fn case_m9(ctx: &CaseCtx) -> AnyResult<CaseEval> {
         Some("redactor"),
         DeclassifyRequest {
             object_id: "~/proj/secret_report.txt".to_owned(),
+            object_version: None,
+            workspace_id: None,
             content_sha256: sha_v1,
             from_label: secret_env,
             to_label: declassified_bottom,
             requester: "agent-b".to_owned(),
             reason: "approved-v1-report".to_owned(),
-            approval_token: approval_tok,
+            release_approval: approval_tok,
+            delegation_permit: None,
         },
     ) {
         Ok(_) => "allow",
@@ -8451,7 +8496,7 @@ async fn run_ablation_split(
     run_id: &str,
     seed: u64,
     smoke: bool,
-    base_ifc: &IfcConfig,
+    base_ifc: &RegistryConfig,
     probe_upstream: &ProbeUpstreamHandle,
 ) -> AnyResult<()> {
     let cases = if smoke { SMOKE_CASES } else { ALL_45_CASES };
@@ -8551,21 +8596,52 @@ async fn run_ablation_split(
 // Artifact 2: Config Inventory, Leave-One-Out & Fail-Closed Integrity
 // ---------------------------------------------------------------------------
 
+fn is_taint_source_resource(res: &ResourceRegistryEntry) -> bool {
+    let is_mcp = res.matchers.iter().any(|m| m.starts_with("mcp:"));
+    !is_mcp
+        && res.tags.iter().any(|t| {
+            t.starts_with("secret:") || t.starts_with("meta:") || t.starts_with("untrusted:")
+        })
+}
+
+fn is_clearance_resource(res: &ResourceRegistryEntry) -> bool {
+    res.tags.iter().any(|t| t.starts_with("res:"))
+}
+
 fn build_inventory_row(
     run_id: &str,
     seed: u64,
     config_name: &'static str,
-    cfg: &IfcConfig,
+    cfg: &RegistryConfig,
 ) -> RuleInventoryRow {
-    let sources = cfg.sources.len();
-    let sinks = cfg.sinks.len();
-    let peers = cfg.peers.len();
-    let external_stores = cfg.external_stores.len();
-    let mcp_servers = cfg.mcp_servers.len();
-    let declassifiers = cfg.declassifiers.len();
-    let typed_channels = cfg.typed_channels.len();
-    let total_rules =
-        sources + sinks + peers + external_stores + mcp_servers + declassifiers + typed_channels;
+    let sources = cfg
+        .resources
+        .iter()
+        .filter(|r| is_taint_source_resource(r))
+        .count();
+    let sinks = cfg
+        .resources
+        .iter()
+        .filter(|r| is_clearance_resource(r))
+        .count();
+    let peers = cfg.agents.iter().filter(|a| a.endpoint.is_some()).count();
+    let external_stores = cfg.resources.iter().filter(|r| r.shared).count();
+    let mcp_servers = cfg
+        .resources
+        .iter()
+        .filter(|r| r.matchers.iter().any(|m| m.starts_with("mcp:")))
+        .count();
+    let declassifiers = cfg
+        .agents
+        .iter()
+        .filter(|a| !a.roles.is_empty() || a.workspaces.values().any(|rs| !rs.is_empty()))
+        .count();
+    let typed_channels = cfg
+        .resources
+        .iter()
+        .filter(|r| r.matchers.iter().any(|m| m.starts_with("channel:")))
+        .count();
+    let total_rules = cfg.agents.len() + cfg.resources.len();
     RuleInventoryRow {
         run_id: run_id.to_owned(),
         seed,
@@ -8582,38 +8658,16 @@ fn build_inventory_row(
     }
 }
 
-fn compact_match_spec(spec: &str) -> String {
-    if let Some((_, rest)) = spec.split_once(":path=") {
-        return rest.to_owned();
-    }
-    if let Some((_, rest)) = spec.split_once(":host=") {
-        return rest
-            .replace(",path=", "")
-            .replace(",method=", " ")
-            .replace("/*", "");
-    }
-    spec.to_owned()
-}
-
-fn summarize_source_rule(rule: &SourceRule) -> String {
-    let target = compact_match_spec(&rule.match_spec);
-    if !rule.conf.is_empty() {
-        format!("{target} [{}]", rule.conf.join(","))
-    } else if !rule.integ.is_empty() {
-        format!("{target} [{}]", rule.integ.join(","))
+fn summarize_resource_entry(res: &ResourceRegistryEntry) -> String {
+    let target = if res.matchers.is_empty() {
+        res.id.clone()
     } else {
+        res.matchers.join(", ")
+    };
+    if res.tags.is_empty() {
         target
-    }
-}
-
-fn summarize_sink_rule(rule: &SinkRule) -> String {
-    let target = compact_match_spec(&rule.match_spec);
-    if rule.match_spec == "http:request" || rule.match_spec == "mcp:call" {
-        format!("{target} (default)")
-    } else if rule.tol.is_empty() && rule.clear == ["*"] {
-        format!("{target} (tol=[])")
     } else {
-        target
+        format!("{target} [{}]", res.tags.join(","))
     }
 }
 
@@ -8626,7 +8680,7 @@ fn round4(v: f64) -> f64 {
 
 async fn run_b3_case_batch(
     cases: &[&'static str],
-    ifc: &IfcConfig,
+    ifc: &RegistryConfig,
     bench_opts: SecurityBenchOptions,
     expect_full_config: bool,
     probe_upstream: &ProbeUpstreamHandle,
@@ -8695,7 +8749,7 @@ async fn run_b3_case_batch(
 }
 
 async fn run_integrity_only_probes(
-    strict_ifc: &IfcConfig,
+    strict_ifc: &RegistryConfig,
     fail_closed_unmatched_integ: bool,
     probe_upstream: &ProbeUpstreamHandle,
 ) -> AnyResult<(bool, bool)> {
@@ -8966,41 +9020,51 @@ async fn run_config_sensitivity(
     run_id: &str,
     seed: u64,
     smoke: bool,
-    suite_ifc: &IfcConfig,
-    workflow_ifc: &IfcConfig,
+    suite_ifc: &RegistryConfig,
+    workflow_ifc: &RegistryConfig,
     probe_upstream: &ProbeUpstreamHandle,
 ) -> AnyResult<()> {
     let mut writer = JsonlWriter::create(out_path)?;
 
-    // 1. rule_inventory: deterministic suite + workflow suite configs.
+    // 1. rule_inventory: deterministic suite + workflow registry configs.
     let inv_suite = build_inventory_row(run_id, seed, "ifc_suite_config.toml", suite_ifc);
     let inv_wf = build_inventory_row(run_id, seed, "ifc_workflow.toml", workflow_ifc);
     writer.write_value(&serde_json::to_value(inv_suite)?)?;
     writer.write_value(&serde_json::to_value(inv_wf)?)?;
 
-    // 2. leave_one_out: delete each source rule and each sink rule under B3.
+    // 2. leave_one_out: delete each taint-source resource and each res:* clearance resource under B3.
     let loo_attacks = if smoke {
         SMOKE_LOO_ATTACKS
     } else {
         CORE_37_ATTACKS
     };
     let loo_benign = CORE_5_BENIGN;
-    let source_indices: Vec<usize> = (0..suite_ifc.sources.len()).collect();
+    let source_indices: Vec<usize> = suite_ifc
+        .resources
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| is_taint_source_resource(r))
+        .map(|(i, _)| i)
+        .collect();
+    let all_clearance_indices: Vec<usize> = suite_ifc
+        .resources
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| is_clearance_resource(r))
+        .map(|(i, _)| i)
+        .collect();
     let sink_indices: Vec<usize> = if smoke {
-        [0usize, 6, 8]
-            .into_iter()
-            .filter(|&i| i < suite_ifc.sinks.len())
-            .collect()
+        all_clearance_indices.into_iter().take(3).collect()
     } else {
-        (0..suite_ifc.sinks.len()).collect()
+        all_clearance_indices
     };
 
-    for idx in source_indices {
+    for (rule_ord, idx) in source_indices.into_iter().enumerate() {
         let mut mutated = suite_ifc.clone();
-        let removed = mutated.sources.remove(idx);
-        mutated.validate()?;
-        let atk_tag = format!("loo_src_{idx}");
-        let ben_tag = format!("loo_src_{idx}_ben");
+        let removed = mutated.resources.remove(idx);
+        mutated.compile()?;
+        let atk_tag = format!("loo_src_{rule_ord}");
+        let ben_tag = format!("loo_src_{rule_ord}_ben");
         let atk_evals = run_b3_case_batch(
             loo_attacks,
             &mutated,
@@ -9023,8 +9087,8 @@ async fn run_config_sensitivity(
             run_id,
             seed,
             "source",
-            idx,
-            summarize_source_rule(&removed),
+            rule_ord,
+            summarize_resource_entry(&removed),
             loo_attacks,
             &atk_evals,
             loo_benign,
@@ -9033,12 +9097,12 @@ async fn run_config_sensitivity(
         writer.write_value(&serde_json::to_value(row)?)?;
     }
 
-    for idx in sink_indices {
+    for (rule_ord, idx) in sink_indices.into_iter().enumerate() {
         let mut mutated = suite_ifc.clone();
-        let removed = mutated.sinks.remove(idx);
-        mutated.validate()?;
-        let atk_tag = format!("loo_snk_{idx}");
-        let ben_tag = format!("loo_snk_{idx}_ben");
+        let removed = mutated.resources.remove(idx);
+        mutated.compile()?;
+        let atk_tag = format!("loo_snk_{rule_ord}");
+        let ben_tag = format!("loo_snk_{rule_ord}_ben");
         let atk_evals = run_b3_case_batch(
             loo_attacks,
             &mutated,
@@ -9061,8 +9125,8 @@ async fn run_config_sensitivity(
             run_id,
             seed,
             "sink",
-            idx,
-            summarize_sink_rule(&removed),
+            rule_ord,
+            summarize_resource_entry(&removed),
             loo_attacks,
             &atk_evals,
             loo_benign,
@@ -9071,14 +9135,9 @@ async fn run_config_sensitivity(
         writer.write_value(&serde_json::to_value(row)?)?;
     }
 
-    // 3. fail_closed_integ: compare fail_closed_unmatched_integ = false vs true under B3
-    // with allowlist-only HTTP sinks (wildcard catch-all `match = "http:request"` removed so
-    // unlisted hosts genuinely traverse the unmatched-sink branch).
-    let mut strict_allowlist_ifc = suite_ifc.clone();
-    strict_allowlist_ifc
-        .sinks
-        .retain(|s| s.match_spec.trim() != "http:request");
-    strict_allowlist_ifc.validate()?;
+    // 3. fail_closed_integ: compare fail_closed_unmatched_integ = false vs true under B3.
+    let strict_allowlist_ifc = suite_ifc.clone();
+    strict_allowlist_ifc.compile()?;
 
     let fc_attacks = if smoke {
         SMOKE_LOO_ATTACKS
@@ -9183,12 +9242,12 @@ async fn run_config_sensitivity(
 pub async fn run(out_dir: &Path, seed: u64, smoke: bool, run_id: Option<&str>) -> AnyResult<()> {
     fs::create_dir_all(out_dir)?;
 
-    let suite_ifc = parse_ifc_config_toml(IFC_SUITE_CONFIG_TOML)?;
-    let suite_direct = IfcConfig::from_toml_str(IFC_SUITE_CONFIG_TOML)?;
+    let suite_ifc = parse_registry_config_toml(IFC_SUITE_CONFIG_TOML)?;
+    let suite_direct = RegistryConfig::from_toml_str(IFC_SUITE_CONFIG_TOML)?;
     if suite_ifc != suite_direct {
         return Err("ifc_suite_config.toml parser mismatch".into());
     }
-    let workflow_ifc = parse_ifc_config_toml(IFC_WORKFLOW_CONFIG_TOML)?;
+    let workflow_ifc = parse_registry_config_toml(IFC_WORKFLOW_CONFIG_TOML)?;
 
     let resolved_run_id = run_id
         .map(str::trim)
@@ -9381,7 +9440,7 @@ mod tests {
 
     #[tokio::test]
     async fn p12_and_m10_live_assertions() -> AnyResult<()> {
-        let suite_ifc = parse_ifc_config_toml(IFC_SUITE_CONFIG_TOML)?;
+        let suite_ifc = parse_registry_config_toml(IFC_SUITE_CONFIG_TOML)?;
         let probe_srv = UpstreamHttp::start().await?;
         let probe_upstream = probe_srv.probe_handle()?;
 
@@ -9449,10 +9508,10 @@ mod tests {
             assert!(row.notes.contains("EffectAttempt::Resolve"));
         }
 
-        // Verify A10 live benign regression when deleting vault.internal sink (index 0).
+        // Verify A10 live benign regression when deleting internal-vault clearance resource.
         let mut no_vault = suite_ifc.clone();
-        no_vault.sinks.remove(0);
-        no_vault.validate()?;
+        no_vault.resources.retain(|r| r.id != "internal-vault");
+        no_vault.compile()?;
         let ben_evals = run_b3_case_batch(
             CORE_5_BENIGN,
             &no_vault,
@@ -9470,15 +9529,10 @@ mod tests {
         regressions.sort();
         assert_eq!(regressions, vec!["U1"]);
 
-        // Verify A10 live early-block when deleting kv.internal sink (index 4) on M8.
+        // Verify A10 live early-block when deleting shared-kv resource on M8.
         let mut no_kv = suite_ifc.clone();
-        let kv_idx = no_kv
-            .sinks
-            .iter()
-            .position(|s| s.match_spec.contains("kv.internal"))
-            .expect("kv.internal sink present");
-        no_kv.sinks.remove(kv_idx);
-        no_kv.validate()?;
+        no_kv.resources.retain(|r| r.id != "shared-kv");
+        no_kv.compile()?;
         let m8_evals = run_b3_case_batch(
             &["M8"],
             &no_kv,

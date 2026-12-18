@@ -61,10 +61,35 @@ export interface CanvasStoredConfig {
   useMock?: boolean;
 }
 
+export type ReadStoredConfigResult =
+  | {
+      status: 'missing';
+      config: CanvasStoredConfig;
+      rawObject: Record<string, unknown>;
+    }
+  | {
+      status: 'ok';
+      config: CanvasStoredConfig;
+      rawObject: Record<string, unknown>;
+    }
+  | {
+      status: 'parse_error';
+      error: string;
+    }
+  | {
+      status: 'read_error';
+      error: string;
+    };
+
+export type SaveExtensionConfigResult =
+  | { ok: true; config: CanvasStoredConfig }
+  | { ok: false; error: string; retryable: boolean };
+
 export interface ResolvedExtensionConfig {
   grimselUrl: string;
   dboxBaseUrl: string;
   analyzerBaseUrl: string;
+  adminKey?: string;
   adminToken?: string;
   analyzerApiToken?: string;
   useMock: boolean;
@@ -92,22 +117,28 @@ function deriveGatewayApiBase(grimselUrl: string, suffix: 'dbox' | 'analyzer'): 
   return `${clean}/api/${suffix}`;
 }
 
-export function parseStoredConfigRaw(raw: unknown): CanvasStoredConfig {
-  if (raw === null || raw === undefined || raw === '') {
-    return {};
-  }
-  let parsed: unknown = raw;
-  if (typeof raw === 'string') {
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      return {};
+function isMissingStorageError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    if (typeof err === 'string') {
+      return /\bENOENT\b|no such file|not found/i.test(err);
     }
+    return false;
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return {};
+  const rec = err as { code?: unknown; name?: unknown; message?: unknown };
+  if (
+    rec.code === 'ENOENT' ||
+    rec.code === 'ERR_NOT_FOUND' ||
+    rec.name === 'NotFoundError'
+  ) {
+    return true;
   }
-  const obj = parsed as Record<string, unknown>;
+  if (typeof rec.message === 'string' && /\bENOENT\b|no such file/i.test(rec.message)) {
+    return true;
+  }
+  return false;
+}
+
+function extractStoredConfigFromObject(obj: Record<string, unknown>): CanvasStoredConfig {
   const grimselUrl = sanitizeOptionalUrl(obj.grimselUrl ?? obj.grimsel_url);
   const dboxBaseUrl = sanitizeOptionalUrl(
     obj.dboxBaseUrl ?? obj.dbox_base_url ?? obj.dboxUrl ?? obj.dbox_url,
@@ -126,61 +157,187 @@ export function parseStoredConfigRaw(raw: unknown): CanvasStoredConfig {
   };
 }
 
-export async function loadExtensionConfig(
+/**
+ * Strictly parses raw stored config, distinguishing an absent/empty entry from
+ * malformed JSON or non-object payloads so callers never overwrite corrupted state.
+ */
+export function parseStoredConfigRawStrict(raw: unknown): ReadStoredConfigResult {
+  if (raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) {
+    return { status: 'missing', config: {}, rawObject: {} };
+  }
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      return {
+        status: 'parse_error',
+        error: err instanceof Error ? err.message : 'Malformed JSON in config.json',
+      };
+    }
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return {
+      status: 'parse_error',
+      error: 'Stored config.json must be a JSON object',
+    };
+  }
+  const rawObject = { ...(parsed as Record<string, unknown>) };
+  return {
+    status: 'ok',
+    config: extractStoredConfigFromObject(rawObject),
+    rawObject,
+  };
+}
+
+export function parseStoredConfigRaw(raw: unknown): CanvasStoredConfig {
+  const strict = parseStoredConfigRawStrict(raw);
+  return strict.status === 'ok' || strict.status === 'missing' ? strict.config : {};
+}
+
+export async function readExtensionConfig(
   storage?: CanvasExtensionStorage,
-): Promise<CanvasStoredConfig> {
+): Promise<ReadStoredConfigResult> {
   if (!storage?.get) {
-    return {};
+    return { status: 'missing', config: {}, rawObject: {} };
   }
   try {
     const raw = await storage.get(CONFIG_STORAGE_KEY);
-    return parseStoredConfigRaw(raw);
-  } catch {
-    return {};
+    return parseStoredConfigRawStrict(raw);
+  } catch (err) {
+    if (isMissingStorageError(err)) {
+      return { status: 'missing', config: {}, rawObject: {} };
+    }
+    return {
+      status: 'read_error',
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
+}
+
+export async function loadExtensionConfig(
+  storage?: CanvasExtensionStorage,
+): Promise<CanvasStoredConfig> {
+  const res = await readExtensionConfig(storage);
+  return res.status === 'ok' || res.status === 'missing' ? res.config : {};
 }
 
 export async function saveExtensionConfig(
   storage: CanvasExtensionStorage | undefined,
   input: CanvasStoredConfig,
-): Promise<{ ok: true; config: CanvasStoredConfig } | { ok: false; error: string }> {
-  const clean: CanvasStoredConfig = {};
+  existingFallback?: CanvasStoredConfig,
+): Promise<SaveExtensionConfigResult> {
+  let existing: CanvasStoredConfig;
+  let existingRawObject: Record<string, unknown> = {};
 
-  if (input.grimselUrl !== undefined && input.grimselUrl.trim() !== '') {
-    const checked = validateHttpUrl(input.grimselUrl);
-    if (!checked.valid) {
-      return { ok: false, error: checked.error || 'Grimsel URL 无效 / Invalid Grimsel URL' };
+  if (storage?.get) {
+    const readResult = await readExtensionConfig(storage);
+    if (readResult.status === 'read_error') {
+      return {
+        ok: false,
+        error: `读取现有配置失败（${readResult.error}），为防止覆盖其他已保存字段已中止保存，请重试。`,
+        retryable: true,
+      };
     }
-    clean.grimselUrl = checked.normalized;
+    if (readResult.status === 'parse_error') {
+      return {
+        ok: false,
+        error: `现有 config.json 格式损坏（${readResult.error}），为防止覆盖其他已保存字段已中止保存，请修复后重试。`,
+        retryable: true,
+      };
+    }
+    existing = readResult.config;
+    existingRawObject = { ...readResult.rawObject };
+  } else {
+    existing = existingFallback ?? {};
   }
 
-  if (input.dboxBaseUrl !== undefined && input.dboxBaseUrl.trim() !== '') {
-    const checked = validateHttpUrl(input.dboxBaseUrl);
-    if (!checked.valid) {
-      return { ok: false, error: checked.error || 'dbox API URL 无效 / Invalid dbox URL' };
+  const clean: CanvasStoredConfig = { ...existing };
+  const persisted: Record<string, unknown> = { ...existingRawObject };
+
+  if (input.grimselUrl !== undefined) {
+    delete persisted.grimsel_url;
+    if (input.grimselUrl.trim() === '') {
+      delete clean.grimselUrl;
+      delete persisted.grimselUrl;
+    } else {
+      const checked = validateHttpUrl(input.grimselUrl);
+      if (!checked.valid) {
+        return {
+          ok: false,
+          error: checked.error || 'Grimsel URL 无效 / Invalid Grimsel URL',
+          retryable: false,
+        };
+      }
+      clean.grimselUrl = checked.normalized;
+      persisted.grimselUrl = checked.normalized;
     }
-    clean.dboxBaseUrl = checked.normalized;
+  } else if (clean.grimselUrl !== undefined) {
+    persisted.grimselUrl = clean.grimselUrl;
   }
 
-  if (input.analyzerBaseUrl !== undefined && input.analyzerBaseUrl.trim() !== '') {
-    const checked = validateHttpUrl(input.analyzerBaseUrl);
-    if (!checked.valid) {
-      return { ok: false, error: checked.error || 'analyzer API URL 无效 / Invalid analyzer URL' };
+  if (input.dboxBaseUrl !== undefined) {
+    delete persisted.dbox_base_url;
+    delete persisted.dboxUrl;
+    delete persisted.dbox_url;
+    if (input.dboxBaseUrl.trim() === '') {
+      delete clean.dboxBaseUrl;
+      delete persisted.dboxBaseUrl;
+    } else {
+      const checked = validateHttpUrl(input.dboxBaseUrl);
+      if (!checked.valid) {
+        return {
+          ok: false,
+          error: checked.error || 'dbox API URL 无效 / Invalid dbox URL',
+          retryable: false,
+        };
+      }
+      clean.dboxBaseUrl = checked.normalized;
+      persisted.dboxBaseUrl = checked.normalized;
     }
-    clean.analyzerBaseUrl = checked.normalized;
+  } else if (clean.dboxBaseUrl !== undefined) {
+    persisted.dboxBaseUrl = clean.dboxBaseUrl;
+  }
+
+  if (input.analyzerBaseUrl !== undefined) {
+    delete persisted.analyzer_base_url;
+    delete persisted.analyzerUrl;
+    delete persisted.analyzer_url;
+    if (input.analyzerBaseUrl.trim() === '') {
+      delete clean.analyzerBaseUrl;
+      delete persisted.analyzerBaseUrl;
+    } else {
+      const checked = validateHttpUrl(input.analyzerBaseUrl);
+      if (!checked.valid) {
+        return {
+          ok: false,
+          error: checked.error || 'analyzer API URL 无效 / Invalid analyzer URL',
+          retryable: false,
+        };
+      }
+      clean.analyzerBaseUrl = checked.normalized;
+      persisted.analyzerBaseUrl = checked.normalized;
+    }
+  } else if (clean.analyzerBaseUrl !== undefined) {
+    persisted.analyzerBaseUrl = clean.analyzerBaseUrl;
   }
 
   if (typeof input.useMock === 'boolean') {
+    delete persisted.use_mock;
     clean.useMock = input.useMock;
+    persisted.useMock = input.useMock;
+  } else if (clean.useMock !== undefined) {
+    persisted.useMock = clean.useMock;
   }
 
   if (storage?.set) {
     try {
-      await storage.set(CONFIG_STORAGE_KEY, JSON.stringify(clean, null, 2));
+      await storage.set(CONFIG_STORAGE_KEY, JSON.stringify(persisted, null, 2));
     } catch (err) {
       return {
         ok: false,
         error: err instanceof Error ? err.message : 'Failed to persist extension config',
+        retryable: true,
       };
     }
   }
@@ -210,8 +367,13 @@ export function resolveExtensionConfig(
   const panelParam = pathParams.get('panel');
   const initialPanel: 'panel1' | 'panel2' = panelParam === 'panel2' ? 'panel2' : 'panel1';
 
-  // Security: NEVER read admin_token or analyzer_token from URL query parameters.
-  const adminToken = bridge?.settings?.adminToken || bridge?.adminToken || undefined;
+  // Security: NEVER read admin_key, admin_token, or analyzer_token from URL query parameters.
+  const adminKey =
+    bridge?.settings?.adminKey ||
+    bridge?.adminKey ||
+    bridge?.settings?.adminToken ||
+    bridge?.adminToken ||
+    undefined;
   const analyzerApiToken =
     bridge?.settings?.analyzerApiToken || bridge?.analyzerApiToken || undefined;
 
@@ -235,7 +397,8 @@ export function resolveExtensionConfig(
       grimselUrl,
       dboxBaseUrl,
       analyzerBaseUrl,
-      adminToken,
+      adminKey,
+      adminToken: adminKey,
       analyzerApiToken,
       useMock,
       initialPanel,
@@ -250,7 +413,8 @@ export function resolveExtensionConfig(
       grimselUrl: bridgeGrimselUrl,
       dboxBaseUrl: deriveGatewayApiBase(bridgeGrimselUrl, 'dbox'),
       analyzerBaseUrl: bridgeAnalyzer || deriveGatewayApiBase(bridgeGrimselUrl, 'analyzer'),
-      adminToken,
+      adminKey,
+      adminToken: adminKey,
       analyzerApiToken,
       useMock,
       initialPanel,
@@ -268,7 +432,8 @@ export function resolveExtensionConfig(
       grimselUrl: '/',
       dboxBaseUrl: DEFAULT_GATEWAY_DBOX_BASE,
       analyzerBaseUrl: DEFAULT_GATEWAY_ANALYZER_BASE,
-      adminToken,
+      adminKey,
+      adminToken: adminKey,
       analyzerApiToken,
       useMock,
       initialPanel,
@@ -280,7 +445,8 @@ export function resolveExtensionConfig(
     grimselUrl: DEFAULT_LOCAL_GRIMSEL_URL,
     dboxBaseUrl: deriveGatewayApiBase(DEFAULT_LOCAL_GRIMSEL_URL, 'dbox'),
     analyzerBaseUrl: deriveGatewayApiBase(DEFAULT_LOCAL_GRIMSEL_URL, 'analyzer'),
-    adminToken,
+    adminKey,
+    adminToken: adminKey,
     analyzerApiToken,
     useMock,
     initialPanel,

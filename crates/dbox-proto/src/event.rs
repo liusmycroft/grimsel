@@ -14,10 +14,14 @@ use dogwood_language::{Event, Value};
 pub const ACTION_NAMESPACE: &[&str] = &["Box", "Action"];
 /// Dogwood principal entity type (`Box::Agent`).
 pub const PRINCIPAL_TYPE: &str = "Box::Agent";
+/// Dogwood role entity type (`Box::Role`).
+pub const ROLE_TYPE: &str = "Box::Role";
 /// Dogwood resource entity type (`Box::Resource`).
 pub const RESOURCE_TYPE: &str = "Box::Resource";
-/// Default group/resource scope used when no non-empty group ID is provided.
+/// Default workspace/group resource scope used when no non-empty workspace ID is provided.
 pub const DEFAULT_GROUP_ID: &str = "default";
+/// Default task identifier used when no explicit `task_id` is supplied.
+pub const DEFAULT_TASK_ID: &str = "default";
 
 // ---------------------------------------------------------------------------
 // Event kind constants
@@ -64,6 +68,8 @@ pub const ACTION_AGENT_MESSAGE: &str = "agent:message";
 pub const ACTION_TAINT_DECLASSIFY: &str = "taint:declassify";
 /// Controlled data object integrity endorsement action (`taint:endorse`).
 pub const ACTION_TAINT_ENDORSE: &str = "taint:endorse";
+/// File completion review status update action (`operation:review_status`).
+pub const ACTION_OPERATION_REVIEW_STATUS: &str = "operation:review_status";
 
 // ---------------------------------------------------------------------------
 // Filesystem operation and response entity types

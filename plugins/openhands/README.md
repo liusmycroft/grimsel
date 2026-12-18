@@ -47,7 +47,7 @@ Configure the control-plane endpoint using the in-page **Endpoint Settings** bar
 
 - Set `"grimselUrl": "/"` (or `"dboxBaseUrl": "/api/dbox"`) when OpenHands and Grimsel share a unified gateway proxy.
 - Set `"grimselUrl": "http://127.0.0.1:8000"` (or your paired Grimsel gateway URL) for direct local or daemon pairing.
-- Admin tokens are never accepted from URL query parameters and are not persisted in `config.json`.
+- Admin Keys are never accepted from URL query parameters and are not persisted in `config.json`.
 
 ## Local Development & Testing
 

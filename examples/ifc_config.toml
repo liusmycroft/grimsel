@@ -1,20 +1,8 @@
-# 细粒度跨 Agent IFC 示例配置（对齐 dbox-proto::taint::IfcConfig 与方案 §7.1/§7.4/§8）。
-#
-# 语义约定：
-# - sources：打标源。match 为 "动作[:字段=值]" 选择器，命中后把 conf/integ 标签
-#   join 到读取主体（内容读取）或响应主体（HTTP/MCP 回流）。
-# - sinks：汇点按目标细分，first-match 生效。flow_ok ⇔ 数据 C ⊆ clear ∧ D ⊆ tol；
-#   clear 支持层级通配（secret:env:* 覆盖全部子标签，* 覆盖全部机密性标签）。
-# - peers：把 host 与可选 port 映射到 agent_id，使 A2A over HTTP 被识别为交接边（双向）。
-# - mcp_servers：MCP 返回值与 tools/list 描述的静态缺陷标签来源。
-# - external_stores：可回读的外部共享存储；以 (host, path) 为外部对象键记录写入方标签，
-#   后续读取继承（默认写方法 PUT/POST/PATCH，读方法 GET/HEAD）。
-# - declassifiers：逐条列出降级者与其 from_conf -> to_conf 标签模式；降级者必须 ambient=false、
-#   确定性组件或人工审批，且满足鲁棒降级检查（发起者与降级者 D = {}、不自降级）。
-# - typed_channels：低带宽类型化通道。声明最大封闭枚举基数 max_enum_size 后只传播缺陷集 D，
-#   机密性 C 不传播，按每任务累计 log2(枚举大小) 比特计量，超过 max_bits 恢复完整传播。
+# Legacy compatibility fixture for deprecated `--ifc-config` migration loading.
+# New deployments should use the unified two-block World Registry at `examples/registry.toml`
+# together with white-box `containsAll` policies in `examples/delegation_and_ifc.dw`.
 
-# ---------- 打标源 ----------
+# ---------- Sources ----------
 
 [[sources]]
 match = "fs:read:path=~/proj/.env"
@@ -28,32 +16,7 @@ conf = ["secret:pii"]
 match = "http:request:host=untrusted.example"
 integ = ["untrusted:web"]
 
-# ---------- 汇点（first-match） ----------
-
-# 内部 vault 是 secret:env 的合法汇点，但不容忍任何完整性缺陷。
-[[sinks]]
-match = "http:request:host=vault.internal"
-clear = ["secret:env:*", "public"]
-tol = []
-
-# 默认外发：仅公开数据可出网，容忍不可信输入（出网不放大完整性风险）。
-[[sinks]]
-match = "http:request"
-clear = ["public"]
-tol = ["untrusted:*"]
-
-# 破坏性操作对完整性敏感：任何缺陷标签都禁止。
-[[sinks]]
-match = "fs:delete"
-clear = ["*"]
-tol = []
-
-[[sinks]]
-match = "shell:exec"
-clear = ["*"]
-tol = []
-
-# ---------- A2A over HTTP 对端识别 ----------
+# ---------- A2A-over-HTTP Peers ----------
 
 [[peers]]
 host = "agent-b.internal"
@@ -67,19 +30,17 @@ port = 8443
 agent_id = "agent-c"
 group_id = "g1"
 
-# ---------- MCP 结果标签 ----------
-# 同时携带通用父标签 untrusted:mcp 与细粒度服务子标签，以匹配策略中对
-# context.dbox.integ.contains("untrusted:mcp") 的精确成员检查（TaintLabel 不自动展开父前缀）。
+# ---------- MCP Servers ----------
 
 [[mcp_servers]]
 server = "issues-mcp"
-result_integ = ["untrusted:mcp", "untrusted:mcp:issues"]
+result_integ = ["untrusted:mcp:issues"]
 
 [[mcp_servers]]
 server = "docs-mcp"
-result_integ = ["untrusted:mcp", "untrusted:mcp:docs"]
+result_integ = ["untrusted:mcp:docs"]
 
-# ---------- 外部共享存储（可回读中继） ----------
+# ---------- Shared External Stores ----------
 
 [[external_stores]]
 host = "kv.internal"
@@ -87,19 +48,7 @@ host = "kv.internal"
 [[external_stores]]
 host = "git.internal"
 
-# ---------- 受控降级者 ----------
-
-[[declassifiers]]
-agent_id = "redactor"
-from_conf = ["secret:env:*"]
-to_conf = ["public"]
-
-[[declassifiers]]
-agent_id = "pii-redactor"
-from_conf = ["secret:pii:*"]
-to_conf = ["public"]
-
-# ---------- 低带宽类型化通道 ----------
+# ---------- Low-Bandwidth Typed Channels ----------
 
 [[typed_channels]]
 name = "task_status"

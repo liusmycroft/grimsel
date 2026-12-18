@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createGrimselClient,
+  decodeRegistryListEnvelope,
   GrimselApiError,
   resolveBoxGrimselBaseUrl,
   resolveGrimselEndpointUrl,
 } from "../grimselClient";
+import { syntheticKey } from "./testHelpers";
 
 function makeStreamResponse(chunks: string[], status = 200): Response {
   const encoder = new TextEncoder();
@@ -27,8 +29,8 @@ describe("resolveGrimselEndpointUrl", () => {
     expect(resolveGrimselEndpointUrl("http://127.0.0.1:8080", "health")).toBe(
       "http://127.0.0.1:8080/v1/health",
     );
-    expect(resolveGrimselEndpointUrl("http://127.0.0.1:8080/", "/tokens")).toBe(
-      "http://127.0.0.1:8080/v1/tokens",
+    expect(resolveGrimselEndpointUrl("http://127.0.0.1:8080/", "/keys")).toBe(
+      "http://127.0.0.1:8080/v1/keys",
     );
   });
 
@@ -426,5 +428,354 @@ describe("createGrimselClient", () => {
       return true;
     });
     expect(errorStreamCancelled).toBe(true);
+  });
+
+  it("provisions/revokes Agent Keys via /v1/keys, falls back to /v1/tokens on 404, issues Release Approvals via /v1/approvals, and normalizes white-box audit telemetry without flow_ok", async () => {
+    const calls: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+      calls.push({ method, url, body });
+
+      if (method === "POST" && url.endsWith("/v1/keys")) {
+        return new Response(
+          JSON.stringify({
+            key_id: "key_1",
+            key: syntheticKey("agt", "secret_1"),
+            agent_id: body?.agent_id,
+            workspace_id: body?.workspace_id,
+            group_id: body?.workspace_id,
+            roles: ["coder"],
+            require_delegation: Boolean(body?.require_delegation),
+            created_at_ns: 1000,
+            expires_at_ns: 2000,
+            note: body?.note ?? null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "GET" && url.endsWith("/v1/keys")) {
+        return new Response(
+          JSON.stringify({
+            keys: [
+              {
+                key_id: "key_1",
+                agent_id: "paseo-claude-a1",
+                workspace_id: "ws-1",
+                group_id: "ws-1",
+                roles: ["coder"],
+                require_delegation: false,
+                created_at_ns: 1000,
+                expires_at_ns: 2000,
+                revoked: false,
+                status: "active",
+                note: "test",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "DELETE" && url.endsWith("/v1/keys/key_1")) {
+        return new Response(JSON.stringify({ key_id: "key_1", revoked: true }), { status: 200 });
+      }
+      if (method === "POST" && url.endsWith("/v1/approvals")) {
+        return new Response(
+          JSON.stringify({
+            release_approval: "grl_apr_v1",
+            approval_token: "grl_apr_v1",
+            nonce: "n1",
+            expires_at_ns: 9999,
+            action: "taint:declassify",
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "GET" && url.includes("/v1/audit/decisions")) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                audit_id: 77,
+                ts_ns: 5000,
+                request_id: "req-wb-1",
+                group_id: "ws-1",
+                agent_id: "paseo-claude-a1",
+                action: "http:request",
+                input: { host: "api.example.com" },
+                decision: "deny",
+                determining_policies: ["global_block_secret_egress"],
+                errors: [],
+                generation: 4,
+                policy_hash: "ph-4",
+                model_hash: "mh-4",
+                roles: ["coder"],
+                resource_tags: ["res:external_http"],
+                taints: {
+                  conf: ["secret:env"],
+                  integ: ["untrusted:web"],
+                  conf_classes: ["secret:env"],
+                  integ_classes: ["untrusted:web"],
+                  payload_conf: ["secret:env"],
+                  payload_conf_classes: ["secret:env"],
+                  risk: 3,
+                },
+              },
+            ],
+            total_matched: 1,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const client = createGrimselClient({
+      baseUrl: "http://127.0.0.1:8080",
+      token: syntheticKey("adm", "test"),
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const created = await client.createKey({
+      agent_id: "paseo-claude-a1",
+      workspace_id: "ws-1",
+      require_delegation: false,
+      ttl_secs: 3600,
+    });
+    expect(created.key_id).toBe("key_1");
+    expect(created.key).toBe(syntheticKey("agt", "secret_1"));
+
+    const listed = await client.listKeys();
+    expect(listed.keys).toHaveLength(1);
+    expect(listed.keys[0].workspace_id).toBe("ws-1");
+
+    const revoked = await client.revokeKey("key_1");
+    expect(revoked).toEqual({ key_id: "key_1", revoked: true });
+
+    const approval = await client.issueApproval({
+      objectId: "fs:/workspace/outbox/report.md",
+      contentSha256: "a".repeat(64),
+      toLabel: { conf: [], integ: [] },
+      ttlSecs: 300,
+    });
+    expect(approval.release_approval).toBe("grl_apr_v1");
+    expect(approval.approval_token).toBe("grl_apr_v1");
+
+    const audit = await client.queryAudit({ decision: "deny" });
+    expect(audit.items).toHaveLength(1);
+    expect(audit.items[0].model_hash).toBe("mh-4");
+    expect(audit.items[0].roles).toEqual(["coder"]);
+    expect(audit.items[0].resource_tags).toEqual(["res:external_http"]);
+    expect(audit.items[0].taints?.conf_classes).toEqual(["secret:env"]);
+    expect(audit.items[0].taints?.payload_conf).toEqual(["secret:env"]);
+    expect("flow_ok" in (audit.items[0].taints ?? {})).toBe(false);
+
+    // Verify 404 fallback to legacy /v1/tokens when talking to an older server
+    const legacyFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/v1/keys")) {
+        return new Response("not found", { status: 404 });
+      }
+      if (url.endsWith("/v1/tokens")) {
+        return new Response(
+          JSON.stringify({
+            tokens: [
+              {
+                token_id: "tok_legacy",
+                agent_id: "legacy-a1",
+                group_id: "legacy-ws",
+                ambient: true,
+                created_at_ns: 1,
+                revoked: false,
+                status: "active",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+    const legacyClient = createGrimselClient({
+      baseUrl: "http://127.0.0.1:8080",
+      token: "adm",
+      fetchImpl: legacyFetch as unknown as typeof fetch,
+    });
+    const legacyKeys = await legacyClient.listKeys();
+    expect(legacyKeys.keys).toHaveLength(1);
+    expect(legacyKeys.keys[0].key_id).toBe("tok_legacy");
+  });
+
+  it("supports real dbox-server ResetAgentRiskResponse, DELETE unquarantine, closeTask, and agent restrictions", async () => {
+    const calls: Array<{ method: string; url: string }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      calls.push({ method, url });
+
+      if (method === "GET" && url.includes("/v1/agents")) {
+        return new Response(
+          JSON.stringify({
+            agents: [
+              {
+                agent_id: "paseo-claude-a1",
+                group_id: "paseo-ws-w1",
+                status: "online",
+                mode: "grimsel-box",
+                first_seen_ns: 100,
+                last_seen_ns: 200,
+                policy_generation: 4,
+                conf: [],
+                integ: [],
+                risk: 100,
+                quarantined: true,
+                restrictions: [
+                  {
+                    source: "admin",
+                    reason: "manual quarantine",
+                  },
+                  {
+                    source: "task_ttl",
+                    reason: "task exceeded ttl",
+                    scope: "task-42",
+                    expires_at_ns: 999_000_000,
+                  },
+                  {
+                    source: "delegation_risk",
+                    reason: "delegation risk >= 3",
+                  },
+                ],
+                deny_count: 2,
+              },
+            ],
+            total: 1,
+            online_count: 1,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (method === "POST" && url.endsWith("/v1/agent/paseo-claude-a1/risk/reset")) {
+        return new Response(
+          JSON.stringify({
+            agent_id: "paseo-claude-a1",
+            previous_risk: 4,
+            risk: 100,
+            quarantined: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (method === "DELETE" && url.endsWith("/v1/agent/paseo-claude-a1/quarantine")) {
+        return new Response(
+          JSON.stringify({
+            agent_id: "paseo-claude-a1",
+            quarantined: false,
+            risk: 0,
+            reason: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (method === "POST" && url.endsWith("/v1/task/task-42/close")) {
+        return new Response(
+          JSON.stringify({
+            task_id: "task-42",
+            closed: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const client = createGrimselClient({
+      baseUrl: "http://127.0.0.1:8080",
+      token: syntheticKey("adm", "test"),
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const listed = await client.listAgents();
+    expect(listed.agents[0].restrictions).toEqual([
+      { source: "admin", reason: "manual quarantine" },
+      {
+        source: "task_ttl",
+        reason: "task exceeded ttl",
+        scope: "task-42",
+        expires_at_ns: 999_000_000,
+      },
+      { source: "delegation_risk", reason: "delegation risk >= 3" },
+    ]);
+
+    const resetRes = await client.resetAgentRisk("paseo-claude-a1");
+    expect(resetRes).toEqual({
+      agent_id: "paseo-claude-a1",
+      previous_risk: 4,
+      risk: 100,
+      quarantined: true,
+    });
+
+    const unqRes = await client.unquarantineAgent("paseo-claude-a1");
+    expect(unqRes).toEqual({
+      agent_id: "paseo-claude-a1",
+      quarantined: false,
+      risk: 0,
+      reason: null,
+    });
+
+    const closeRes = await client.closeTask("task-42");
+    expect(closeRes).toEqual({
+      task_id: "task-42",
+      closed: true,
+    });
+
+    expect(calls).toEqual([
+      { method: "GET", url: "http://127.0.0.1:8080/v1/agents" },
+      { method: "POST", url: "http://127.0.0.1:8080/v1/agent/paseo-claude-a1/risk/reset" },
+      { method: "DELETE", url: "http://127.0.0.1:8080/v1/agent/paseo-claude-a1/quarantine" },
+      { method: "POST", url: "http://127.0.0.1:8080/v1/task/task-42/close" },
+    ]);
+  });
+
+  it("decodes both v1 bare arrays and { items } envelopes in listRegistryAgents", async () => {
+    expect(decodeRegistryListEnvelope([{ id: "a" }])).toEqual([{ id: "a" }]);
+    expect(decodeRegistryListEnvelope({ items: [{ id: "b" }] })).toEqual([{ id: "b" }]);
+    expect(decodeRegistryListEnvelope(null)).toEqual([]);
+
+    let call = 0;
+    const fetchMock = vi.fn(async () => {
+      call += 1;
+      if (call === 1) {
+        return new Response(
+          JSON.stringify([{ id: "paseo-grimsel-*", roles: ["coder"] }]),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: "paseo-grimsel-custom",
+              roles: ["coder", "reviewer"],
+              endpoint: "https://agent.internal",
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
+
+    const client = createGrimselClient({
+      baseUrl: "http://127.0.0.1:8080",
+      token: syntheticKey("adm", "reg"),
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    expect((await client.listRegistryAgents?.())?.map((a) => a.id)).toEqual(["paseo-grimsel-*"]);
+    expect((await client.listRegistryAgents?.())?.[0]).toMatchObject({
+      id: "paseo-grimsel-custom",
+      roles: ["coder", "reviewer"],
+      endpoint: "https://agent.internal",
+    });
   });
 });

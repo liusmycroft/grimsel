@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use dbox_proto::{
     ACTION_AGENT_HANDOFF, ACTION_AGENT_MESSAGE, AdvanceEpochRequest, AdvanceEpochResponse,
-    ApiError, CloseTaskResponse, DEFAULT_GROUP_ID, DecideRequest, DecideResponse, DecisionKind,
+    ApiError, CloseTaskResponse, DEFAULT_TASK_ID, DecideRequest, DecideResponse, DecisionKind,
     DeclassifyRequest, DeclassifyResponse, EndorseRequest, EndorseResponse, EventsQuery,
     EventsResponse, GetPoliciesResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse,
     IssueApprovalRequest, IssueApprovalResponse, IssueDelegationRequest, IssueDelegationResponse,
@@ -56,7 +56,7 @@ pub struct PdpClientConfig {
 }
 
 impl PdpClientConfig {
-    /// Creates a [`PdpClientConfig`] with a 5-second timeout, non-strict recording, and no auth token.
+    /// Creates a [`PdpClientConfig`] with a 5-second timeout, non-strict recording, and no auth key.
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
@@ -64,6 +64,12 @@ impl PdpClientConfig {
             strict_record: false,
             auth_token: None,
         }
+    }
+
+    /// Configures the Bearer Agent Key (or Admin Key) attached to PDP requests.
+    pub fn with_agent_key(mut self, key: impl Into<String>) -> Self {
+        self.auth_token = Some(key.into());
+        self
     }
 }
 
@@ -115,7 +121,7 @@ impl Drop for DoneGuard {
 
 #[derive(Default)]
 struct DefaultEnvelope {
-    delegation: Option<String>,
+    delegation_permit: Option<String>,
     task_id: Option<String>,
 }
 
@@ -394,28 +400,38 @@ impl PdpClient {
         })
     }
 
-    /// Sets or clears the default chained-HMAC delegation token attached to decisions and records.
+    /// Sets or clears the default chained-HMAC Delegation Permit attached to decisions and records.
     ///
     /// Shared across all clones of this [`PdpClient`]. Per-call envelopes passed to
     /// [`Self::decide_with_envelope_sync`] or [`Self::record_with_envelope_sync`] take precedence
-    /// over this default when they specify their own `delegation` field.
-    pub fn set_delegation_token(&self, token: Option<String>) {
+    /// over this default when they specify their own `delegation_permit` field.
+    pub fn set_delegation_permit(&self, permit: Option<String>) {
         let mut guard = self
             .inner
             .default_envelope
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        guard.delegation = token;
+        guard.delegation_permit = permit;
     }
 
-    /// Returns the currently configured default delegation token, if any.
-    pub fn delegation_token(&self) -> Option<String> {
+    /// Returns the currently configured default Delegation Permit, if any.
+    pub fn delegation_permit(&self) -> Option<String> {
         self.inner
             .default_envelope
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .delegation
+            .delegation_permit
             .clone()
+    }
+
+    /// Compatibility alias for [`Self::set_delegation_permit`].
+    pub fn set_delegation_token(&self, token: Option<String>) {
+        self.set_delegation_permit(token);
+    }
+
+    /// Compatibility alias for [`Self::delegation_permit`].
+    pub fn delegation_token(&self) -> Option<String> {
+        self.delegation_permit()
     }
 
     /// Sets or clears the default task identifier attached to decisions and records.
@@ -448,8 +464,8 @@ impl PdpClient {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let mut merged = per_call.unwrap_or_default();
-        if merged.delegation.is_none() {
-            merged.delegation = defaults.delegation.clone();
+        if merged.delegation_permit.is_none() {
+            merged.delegation_permit = defaults.delegation_permit.clone();
         }
         if merged.task_id.is_none() {
             merged.task_id = defaults.task_id.clone();
@@ -685,13 +701,13 @@ impl PdpClient {
         )
     }
 
-    /// Issues a single-use human approval token for declassification or endorsement via
-    /// `POST /v1/taint/approval`.
+    /// Issues a single-use signed Release Approval for declassification or endorsement via
+    /// `POST /v1/approvals`.
     pub fn issue_approval(
         &self,
         req: &IssueApprovalRequest,
     ) -> Result<IssueApprovalResponse, ClientError> {
-        let url = self.url("/v1/taint/approval");
+        let url = self.url("/v1/approvals");
         post_json(
             &self.inner.agent,
             &url,
@@ -776,7 +792,7 @@ impl PdpClient {
             inputs.push(("content_sha256", Value::String(digest.clone())));
         }
         let envelope = RequestEnvelope {
-            delegation: child_delegation_token,
+            delegation_permit: child_delegation_token,
             task_id: Some(task_id.to_string()),
             content_sha256,
             ..Default::default()
@@ -833,9 +849,11 @@ impl PdpClient {
     /// Authorizes and records an orchestrator `agent:message` edge from `from` to `(to_agent, to_group)`.
     ///
     /// Supports optional named `channel`, content hash binding (`content_sha256`), and
-    /// low-bandwidth closed-enum typing (`typed_enum_size`). Calls
-    /// [`Self::decide_with_envelope_sync`] first, and when allowed, records the matching
-    /// `agent:message::response` event via [`Self::record_with_envelope_sync`] before returning.
+    /// low-bandwidth open-channel enum cardinality (`typed_enum_size`). For closed-enum typed
+    /// channels declaring `enum_values` (such as `task-status`), use
+    /// [`Self::send_typed_message_value`]. Calls [`Self::decide_with_envelope_sync`] first, and
+    /// when allowed, records the matching `agent:message::response` event via
+    /// [`Self::record_with_envelope_sync`] with the identical envelope before returning.
     #[allow(clippy::too_many_arguments)]
     pub fn send_agent_message(
         &self,
@@ -846,6 +864,69 @@ impl PdpClient {
         channel: Option<&str>,
         content_sha256: Option<String>,
         typed_enum_size: Option<u32>,
+    ) -> Result<DecideResponse, ClientError> {
+        self.send_agent_message_inner(
+            from,
+            to_agent,
+            to_group,
+            task_id,
+            channel,
+            content_sha256,
+            typed_enum_size,
+            None,
+        )
+    }
+
+    /// Authorizes and records an `agent:message` over a closed-enum typed channel, sending both
+    /// `typed_enum_value` and optional `typed_enum_size` on the identical [`RequestEnvelope`]
+    /// for both `/v1/decide` and `/v1/record`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_typed_message_value(
+        &self,
+        from: &NodeIdentity,
+        to_agent: &str,
+        to_group: &str,
+        task_id: &str,
+        channel: &str,
+        enum_value: &str,
+        typed_enum_size: Option<u32>,
+        content_sha256: Option<String>,
+    ) -> Result<DecideResponse, ClientError> {
+        let ch = channel.trim();
+        if ch.is_empty() {
+            return Err(ClientError::InvalidConfig(
+                "typed_channel must not be empty".to_string(),
+            ));
+        }
+        let val = enum_value.trim();
+        if val.is_empty() {
+            return Err(ClientError::InvalidConfig(
+                "typed_enum_value must not be empty".to_string(),
+            ));
+        }
+        self.send_agent_message_inner(
+            from,
+            to_agent,
+            to_group,
+            task_id,
+            Some(ch),
+            content_sha256,
+            typed_enum_size,
+            Some(val.to_string()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_agent_message_inner(
+        &self,
+        from: &NodeIdentity,
+        to_agent: &str,
+        to_group: &str,
+        task_id: &str,
+        channel: Option<&str>,
+        content_sha256: Option<String>,
+        typed_enum_size: Option<u32>,
+        typed_enum_value: Option<String>,
     ) -> Result<DecideResponse, ClientError> {
         let request_id = self.next_request_id(&from.agent_id);
         let mut inputs = vec![
@@ -867,6 +948,7 @@ impl PdpClient {
             content_sha256,
             typed_channel: channel.map(str::to_string),
             typed_enum_size,
+            typed_enum_value,
             ..Default::default()
         };
         let req_event = build_event(
@@ -909,7 +991,7 @@ impl PdpClient {
             .filter(|id| !id.is_empty())
             .map(str::to_string)
             .or_else(|| self.task_id().filter(|id| !id.is_empty()))
-            .unwrap_or_else(|| DEFAULT_GROUP_ID.to_string());
+            .unwrap_or_else(|| DEFAULT_TASK_ID.to_string());
         let sha = compute_payload_sha256(payload);
         let resp = self.send_agent_message(
             from,
@@ -1506,6 +1588,7 @@ pub(crate) mod tests {
             request_id: "req-1".to_string(),
             generation: 1,
             policy_hash: "abc".to_string(),
+            model_hash: String::new(),
             determining_policies: Vec::new(),
             errors: Vec::new(),
             taint_version: None,
@@ -1937,6 +2020,7 @@ pub(crate) mod tests {
             status: "ok".to_string(),
             generation: 1,
             policy_hash: "h".to_string(),
+            model_hash: String::new(),
             retained_events: 0,
             retention_secs: 60,
             poisoned: false,
@@ -1946,14 +2030,19 @@ pub(crate) mod tests {
             source: String::new(),
             generation: 1,
             policy_hash: "h".to_string(),
+            model_hash: String::new(),
+            assembled_source: String::new(),
+            document_spans: Vec::new(),
             rule_count: 0,
             stable_ids: true,
             rules: Vec::new(),
+            documents: Vec::new(),
         })
         .unwrap();
         let put_body = serde_json::to_string(&PutPoliciesResponse {
             generation: 2,
             policy_hash: "h2".to_string(),
+            model_hash: String::new(),
             rule_count: 0,
             stable_ids: true,
             replayed_events: 0,
@@ -1966,6 +2055,7 @@ pub(crate) mod tests {
             request_id: "req-1".to_string(),
             generation: 2,
             policy_hash: "h2".to_string(),
+            model_hash: String::new(),
             determining_policies: Vec::new(),
             errors: Vec::new(),
             taint_version: None,
@@ -2124,10 +2214,10 @@ pub(crate) mod tests {
         cloned.decide_sync(&sample_event(KIND_REQUEST)).unwrap();
         cloned.record_sync(&sample_event(KIND_RESPONSE)).unwrap();
 
-        // 3. Per-call envelope overrides `delegation` and attaches `file_meta`,
+        // 3. Per-call envelope overrides `delegation_permit` and attaches `file_meta`,
         // while inheriting default `task_id`.
         let per_call = RequestEnvelope {
-            delegation: Some("override-tok".to_string()),
+            delegation_permit: Some("override-tok".to_string()),
             file_meta: Some(FileObjectMeta::new(7, 99, 3)),
             move_id: Some("mv-1".to_string()),
             ..Default::default()
@@ -2147,19 +2237,25 @@ pub(crate) mod tests {
 
         let req2: DecideRequest = serde_json::from_str(&captured[1].1).unwrap();
         let env2 = req2.envelope.expect("default envelope should be attached");
-        assert_eq!(env2.delegation.as_deref(), Some("default-deleg-tok"));
+        assert_eq!(
+            env2.delegation_permit.as_deref(),
+            Some("default-deleg-tok")
+        );
         assert_eq!(env2.task_id.as_deref(), Some("task-42"));
 
         let rec3: RecordRequest = serde_json::from_str(&captured[2].1).unwrap();
         let env3 = rec3
             .envelope
             .expect("record should inherit default envelope");
-        assert_eq!(env3.delegation.as_deref(), Some("default-deleg-tok"));
+        assert_eq!(
+            env3.delegation_permit.as_deref(),
+            Some("default-deleg-tok")
+        );
         assert_eq!(env3.task_id.as_deref(), Some("task-42"));
 
         let req4: DecideRequest = serde_json::from_str(&captured[3].1).unwrap();
         let env4 = req4.envelope.expect("merged envelope should be attached");
-        assert_eq!(env4.delegation.as_deref(), Some("override-tok"));
+        assert_eq!(env4.delegation_permit.as_deref(), Some("override-tok"));
         assert_eq!(env4.task_id.as_deref(), Some("task-42"));
         assert_eq!(env4.file_meta, Some(FileObjectMeta::new(7, 99, 3)));
         assert_eq!(env4.move_id.as_deref(), Some("mv-1"));
@@ -2168,6 +2264,7 @@ pub(crate) mod tests {
     #[test]
     fn management_endpoints_use_expected_paths_auth_and_payloads() {
         let issue_resp = IssueDelegationResponse {
+            delegation_permit: "root-tok".to_string(),
             token: "root-tok".to_string(),
             task_id: "task-1".to_string(),
             nonce: "00112233".to_string(),
@@ -2183,19 +2280,29 @@ pub(crate) mod tests {
             epoch: 2,
         };
         let approval_resp = IssueApprovalResponse {
+            release_approval: "appr-tok".to_string(),
             approval_token: "appr-tok".to_string(),
             nonce: "aabbccdd".to_string(),
             expires_at_ns: 888_000,
+            action: Some("taint:declassify".to_string()),
+            workspace_id: Some("group-g".to_string()),
+            object_version: Some(1),
         };
         let declass_resp = DeclassifyResponse {
             object_id: "obj-1".to_string(),
+            object_ref: "obj-1".to_string(),
             version: 3,
-            label: TaintLabel::from_tags(["public"], Vec::<&str>::new()),
+            object_version: 3,
+            label: TaintLabel::empty(),
+            model_hash: "mhash".to_string(),
         };
         let endorse_resp = EndorseResponse {
             object_id: "obj-2".to_string(),
+            object_ref: "obj-2".to_string(),
             version: 4,
+            object_version: 4,
             label: TaintLabel::empty(),
+            model_hash: "mhash".to_string(),
         };
         let state_resp = TaintStateResponse {
             principal_count: 2,
@@ -2203,6 +2310,7 @@ pub(crate) mod tests {
             object_count: 5,
             taint_spread: 0.5,
             alerts: vec!["alert-1".to_string()],
+            structured_alerts: Vec::new(),
             principals: vec![PrincipalTaintSummary {
                 agent_id: "agent-a".to_string(),
                 task_id: "task-1".to_string(),
@@ -2261,8 +2369,12 @@ pub(crate) mod tests {
 
         let approval_req = IssueApprovalRequest {
             object_id: "obj-1".to_string(),
+            action: Some("taint:declassify".to_string()),
+            workspace_id: Some("group-g".to_string()),
+            object_version: Some(1),
+            from_label: Some(TaintLabel::from_tags(["secret:pii"], Vec::<&str>::new())),
             content_sha256: "deadbeef".to_string(),
-            to_label: TaintLabel::from_tags(["public"], Vec::<&str>::new()),
+            to_label: TaintLabel::empty(),
             ttl_secs: 120,
             requester: None,
         };
@@ -2270,22 +2382,28 @@ pub(crate) mod tests {
 
         let declass_req = DeclassifyRequest {
             object_id: "obj-1".to_string(),
+            object_version: Some(1),
+            workspace_id: Some("group-g".to_string()),
             content_sha256: "deadbeef".to_string(),
             from_label: TaintLabel::from_tags(["secret:pii"], Vec::<&str>::new()),
-            to_label: TaintLabel::from_tags(["public"], Vec::<&str>::new()),
+            to_label: TaintLabel::empty(),
             requester: "agent-a".to_string(),
             reason: "redacted".to_string(),
-            approval_token: Some("appr-tok".to_string()),
+            release_approval: Some("appr-tok".to_string()),
+            delegation_permit: None,
         };
         assert_eq!(client.declassify(&declass_req).unwrap(), declass_resp);
 
         let endorse_req = EndorseRequest {
             object_id: "obj-2".to_string(),
+            object_version: Some(2),
+            workspace_id: Some("group-g".to_string()),
             content_sha256: "cafebabe".to_string(),
             remove_defects: vec!["untrusted:web".to_string()],
             requester: "agent-b".to_string(),
             reason: "verified".to_string(),
-            approval_token: None,
+            release_approval: None,
+            delegation_permit: None,
         };
         assert_eq!(client.endorse(&endorse_req).unwrap(), endorse_resp);
         assert_eq!(client.taint_state().unwrap(), state_resp);
@@ -2296,7 +2414,7 @@ pub(crate) mod tests {
             "POST /v1/delegate/root ",
             "POST /v1/task/task%2F1/close ",
             "POST /v1/agent/agent-a/epoch ",
-            "POST /v1/taint/approval ",
+            "POST /v1/approvals ",
             "POST /v1/taint/declassify ",
             "POST /v1/taint/endorse ",
             "GET /v1/taint/state ",
@@ -2381,7 +2499,7 @@ pub(crate) mod tests {
 
         let handoff_req: DecideRequest = serde_json::from_str(&captured[0].1).unwrap();
         let handoff_env = handoff_req.envelope.expect("handoff envelope");
-        assert_eq!(handoff_env.delegation.as_deref(), Some("child-tok"));
+        assert_eq!(handoff_env.delegation_permit.as_deref(), Some("child-tok"));
         assert_eq!(handoff_env.task_id.as_deref(), Some("task-9"));
         assert_eq!(
             handoff_env.content_sha256.as_deref(),
@@ -2468,7 +2586,7 @@ pub(crate) mod tests {
 
         // Indeterminate queue + retry on transient 503 must also preserve envelope.
         let indet_env = RequestEnvelope {
-            delegation: Some("tok-indet".to_string()),
+            delegation_permit: Some("tok-indet".to_string()),
             task_id: Some("task-indet".to_string()),
             file_meta: Some(FileObjectMeta::new(4, 5, 6)),
             ..Default::default()
@@ -2487,7 +2605,10 @@ pub(crate) mod tests {
 
         let replayed: RecordRequest = serde_json::from_str(&captured[1].1).unwrap();
         let replayed_env = replayed.envelope.expect("replayed record envelope");
-        assert_eq!(replayed_env.delegation.as_deref(), Some("tok-initial"));
+        assert_eq!(
+            replayed_env.delegation_permit.as_deref(),
+            Some("tok-initial")
+        );
         assert_eq!(replayed_env.task_id.as_deref(), Some("task-77"));
         assert_eq!(
             replayed_env.file_meta,
@@ -2501,7 +2622,7 @@ pub(crate) mod tests {
         let indet_env_out = indet_replayed
             .envelope
             .expect("indeterminate replayed envelope");
-        assert_eq!(indet_env_out.delegation.as_deref(), Some("tok-indet"));
+        assert_eq!(indet_env_out.delegation_permit.as_deref(), Some("tok-indet"));
         assert_eq!(indet_env_out.task_id.as_deref(), Some("task-indet"));
         assert_eq!(indet_env_out.file_meta, Some(FileObjectMeta::new(4, 5, 6)));
     }
@@ -2514,6 +2635,7 @@ pub(crate) mod tests {
             object_count: 2,
             taint_spread: 1.0,
             alerts: Vec::new(),
+            structured_alerts: Vec::new(),
             principals: Vec::new(),
         };
         let body = serde_json::to_string(&state_resp).unwrap();
@@ -2739,7 +2861,7 @@ pub(crate) mod tests {
         let m3_ev = dbox_proto::event_from_json(&m3_decide.event, 3).unwrap();
         assert_eq!(
             m3_ev.field("input", "task_id"),
-            Some(&Value::String(DEFAULT_GROUP_ID.to_string()))
+            Some(&Value::String(DEFAULT_TASK_ID.to_string()))
         );
         assert_eq!(
             m3_decide
@@ -2748,5 +2870,82 @@ pub(crate) mod tests {
                 .and_then(|e| e.content_sha256.as_deref()),
             Some(m3_sha.as_str())
         );
+    }
+
+    #[test]
+    fn send_typed_message_value_propagates_enum_value_and_size_on_decide_and_record() {
+        let (base_url, handle) = spawn_mock_server_capture(vec![
+            (200, ALLOW.into()),
+            (200, RECORDED.into()),
+            (200, ALLOW.into()),
+            (200, RECORDED.into()),
+            (200, ALLOW.into()),
+            (200, RECORDED.into()),
+        ]);
+        let client = PdpClient::new(PdpClientConfig::new(base_url)).unwrap();
+        let from = NodeIdentity::new("agent-coder", "prod-service");
+
+        assert!(matches!(
+            client.send_typed_message_value(
+                &from,
+                "agent-reviewer",
+                "prod-service",
+                "task-enum",
+                "   ",
+                "pending",
+                Some(3),
+                None,
+            ),
+            Err(ClientError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            client.send_typed_message_value(
+                &from,
+                "agent-reviewer",
+                "prod-service",
+                "task-enum",
+                "task-status",
+                "",
+                Some(3),
+                None,
+            ),
+            Err(ClientError::InvalidConfig(_))
+        ));
+
+        for (idx, val) in ["pending", "success", "failed"].into_iter().enumerate() {
+            let size = if idx == 2 { None } else { Some(3) };
+            let resp = client
+                .send_typed_message_value(
+                    &from,
+                    "agent-reviewer",
+                    "prod-service",
+                    "task-enum",
+                    "task-status",
+                    val,
+                    size,
+                    Some(format!("sha-{val}")),
+                )
+                .unwrap();
+            assert_eq!(resp.decision, DecisionKind::Allow);
+        }
+
+        let captured = handle.join().unwrap();
+        assert_eq!(captured.len(), 6);
+        for (idx, val) in ["pending", "success", "failed"].into_iter().enumerate() {
+            let decide_req: DecideRequest = serde_json::from_str(&captured[idx * 2].1).unwrap();
+            let rec_req: RecordRequest = serde_json::from_str(&captured[idx * 2 + 1].1).unwrap();
+            let decide_env = decide_req.envelope.expect("decide envelope");
+            assert_eq!(decide_env.typed_channel.as_deref(), Some("task-status"));
+            assert_eq!(decide_env.typed_enum_value.as_deref(), Some(val));
+            assert_eq!(
+                decide_env.typed_enum_size,
+                if idx == 2 { None } else { Some(3) }
+            );
+            assert_eq!(
+                decide_env.content_sha256.as_deref(),
+                Some(format!("sha-{val}").as_str())
+            );
+            assert_eq!(rec_req.envelope, Some(decide_env));
+        }
     }
 }

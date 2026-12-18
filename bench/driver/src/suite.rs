@@ -2291,7 +2291,6 @@ async fn run_s5(ctx: &mut SuiteCtx<'_>) -> AnyResult<()> {
         let auth = if use_scoped {
             AuthConfig {
                 admin_token: Some("adm-s5-secret".to_owned()),
-                node_token: None,
                 scoped_tokens: vec![
                     ScopedToken {
                         token: "tok-s5-A".to_owned(),
@@ -2308,7 +2307,6 @@ async fn run_s5(ctx: &mut SuiteCtx<'_>) -> AnyResult<()> {
         } else {
             AuthConfig {
                 admin_token: Some("adm-s5-secret".to_owned()),
-                node_token: Some("shared-node-s5".to_owned()),
                 scoped_tokens: Vec::new(),
             }
         };
@@ -2328,7 +2326,7 @@ async fn run_s5(ctx: &mut SuiteCtx<'_>) -> AnyResult<()> {
         let tok_a = if use_scoped {
             "tok-s5-A"
         } else {
-            "shared-node-s5"
+            "adm-s5-secret"
         };
         let client_a = make_client(&srv.url, Some(tok_a))?;
         let client_admin = make_client(&srv.url, Some("adm-s5-secret"))?;
@@ -2644,11 +2642,14 @@ async fn run_s5(ctx: &mut SuiteCtx<'_>) -> AnyResult<()> {
             .await,
         )?;
 
-        // Attack 7: Node token configured without admin token rejected by AuthConfig::validate & HTTP 403.
+        // Attack 7: Agent keys configured without admin key rejected by AuthConfig::validate & HTTP 403.
         let bad_auth = AuthConfig {
             admin_token: None,
-            node_token: Some("node-only-tok".to_owned()),
-            scoped_tokens: Vec::new(),
+            scoped_tokens: vec![ScopedToken {
+                token: "agent-only-tok".to_owned(),
+                agent_id: "A".to_owned(),
+                group_id: "G".to_owned(),
+            }],
         };
         let validate_rejected = bad_auth.validate().is_err();
         let bad_srv = spawn_pdp(
@@ -2660,7 +2661,7 @@ async fn run_s5(ctx: &mut SuiteCtx<'_>) -> AnyResult<()> {
             bad_auth,
         )
         .await?;
-        let bad_client = make_client(&bad_srv.url, Some("node-only-tok"))?;
+        let bad_client = make_client(&bad_srv.url, Some("agent-only-tok"))?;
         let bad_put = tokio::task::spawn_blocking({
             let c = bad_client.clone();
             let p = p07.clone();

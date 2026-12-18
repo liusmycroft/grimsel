@@ -1,0 +1,39 @@
+// Layer 1 (role): Delivery permissions for principals holding the "deliverer" role.
+
+@id("role_deliverer_outbox_read")
+@description("Allow deliverer principals to read redacted files from /workspace/outbox/* or ~/proj/outbox/*.")
+permit (
+    principal in Box::Role::"deliverer",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/outbox" ||
+    context.input.path like "/workspace/outbox/*" ||
+    context.input.path == "~/proj/outbox" ||
+    context.input.path like "~/proj/outbox/*"
+};
+
+@id("role_deliverer_outbound_net")
+@description("Allow deliverer principals to open outbound L4 connections for artifact delivery; global confidentiality egress guardrails and workspace network restrictions remain enforced.")
+permit (
+    principal in Box::Role::"deliverer",
+    action == Box::Action::"net:connect",
+    resource
+);
+
+@id("role_deliverer_outbound_http")
+@description("Allow deliverer principals to deliver cleared artifacts via HTTP; global confidentiality egress guardrails and workspace network restrictions remain enforced.")
+permit (
+    principal in Box::Role::"deliverer",
+    action == Box::Action::"http:request",
+    resource
+);
+
+@id("role_deliverer_agent_message")
+@description("Allow deliverer principals to send delivery status updates over mediated agent channels.")
+permit (
+    principal in Box::Role::"deliverer",
+    action == Box::Action::"agent:message",
+    resource
+);

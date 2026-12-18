@@ -7,6 +7,7 @@ export interface PaseoPairingData {
   readonly schemaVersion: 1;
   readonly dboxUrl: string | null;
   readonly webConsoleUrl: string | null;
+  readonly adminKey: string | null;
   readonly adminToken: string | null;
   readonly runtimeManifestPath: string | null;
   readonly wrapperPath: string | null;
@@ -199,10 +200,14 @@ export function readPaseoPairingFile(options: DiscoveryOptions = {}): PaseoPairi
     typeof parsed.webConsoleUrl === "string" && isValidHttpUrl(parsed.webConsoleUrl)
       ? parsed.webConsoleUrl.trim()
       : null;
-  const rawAdminToken =
-    typeof parsed.adminToken === "string" ? parsed.adminToken.trim() : "";
-  const adminToken =
-    rawAdminToken.length > 0 && isValidTokenSecretFormat(rawAdminToken) ? rawAdminToken : null;
+  const rawAdminKey =
+    typeof parsed.adminKey === "string" && parsed.adminKey.trim().length > 0
+      ? parsed.adminKey.trim()
+      : typeof parsed.adminToken === "string"
+        ? parsed.adminToken.trim()
+        : "";
+  const adminKey =
+    rawAdminKey.length > 0 && isValidTokenSecretFormat(rawAdminKey) ? rawAdminKey : null;
   const runtimeManifestPath = readOptionalAbsolutePath(parsed.runtimeManifestPath, baseDir);
   const wrapperPath = readOptionalAbsolutePath(parsed.wrapperPath, baseDir);
 
@@ -213,7 +218,8 @@ export function readPaseoPairingFile(options: DiscoveryOptions = {}): PaseoPairi
       schemaVersion: 1,
       dboxUrl,
       webConsoleUrl,
-      adminToken,
+      adminKey,
+      adminToken: adminKey,
       runtimeManifestPath,
       wrapperPath,
     },

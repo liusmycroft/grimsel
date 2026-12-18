@@ -11,21 +11,33 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use dbox_proto::{
-    AdvanceEpochRequest, AdvanceEpochResponse, AgentsQuery, AgentsResponse, ApiError,
-    AuditDecisionsQuery, AuditDecisionsResponse, AuditStreamQuery, CloseTaskResponse,
-    CreateTokenRequest, CreateTokenResponse, DecideRequest, DecideResponse, DecisionKind,
-    DeclassifyRequest, DeclassifyResponse, ERR_FORBIDDEN, ERR_PAYLOAD_TOO_LARGE, ERR_UNAUTHORIZED,
+    AdvanceEpochRequest, AdvanceEpochResponse, AgentRegistryEntry, AgentRolesResponse, AgentsQuery,
+    AgentsResponse, ApiError, AuditDecisionsQuery, AuditDecisionsResponse, AuditStreamQuery,
+    CloseTaskResponse, CompletionsQuery, CompletionsResponse, CompletionsStreamQuery,
+    CreateKeyRequest, CreateKeyResponse, CreateTokenRequest, CreateTokenResponse, DecideRequest,
+    DecideResponse, DecisionKind, DeclassifyRequest, DeclassifyResponse,
+    DeletePolicyDocumentResponse, DeleteRegistryItemResponse, DeleteResourceGroupResponse,
+    DeleteRoleResponse, ERR_FORBIDDEN, ERR_PAYLOAD_TOO_LARGE, ERR_UNAUTHORIZED,
     ERR_UNSUPPORTED_MEDIA_TYPE, EndorseRequest, EndorseResponse, EventsQuery, EventsResponse,
-    GetPoliciesResponse, GroupsResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse,
-    IssueApprovalRequest, IssueApprovalResponse, IssueDelegationRequest, IssueDelegationResponse,
-    ListTokensResponse, MetricsResponse, NodeIdentity, PolicyHistoryResponse,
-    PolicyHistoryVersionResponse, PutPoliciesRequest, PutPoliciesResponse, QuarantineAgentRequest,
-    QuarantineAgentResponse, RecordRequest, RecordResponse, RevokeTokenResponse,
-    RollbackPolicyRequest, RollbackPolicyResponse, SchemaResponse, TaintStateQuery,
-    TaintStateResponse, ValidatePolicyRequest, ValidatePolicyResponse, error_code,
+    FileCompletionRecord, GetPoliciesResponse, GetRegistryResponse, GroupsResponse, HealthResponse,
+    HeartbeatRequest, HeartbeatResponse, IssueApprovalRequest, IssueApprovalResponse,
+    IssueDelegationRequest, IssueDelegationResponse, LaggedEvent, ListKeysResponse,
+    ListPolicyDocumentsResponse, ListResourceGroupsResponse, ListRolesResponse, ListTokensResponse,
+    MetricsResponse, NodeIdentity, OperationTraceResponse, PatchCompletionStatusRequest,
+    PolicyDocumentDetail, PolicyHistoryResponse, PolicyHistoryVersionResponse, PutPoliciesRequest,
+    PutPoliciesResponse, PutPolicyDocumentResponse, PutRegistryRequest, PutRegistryResponse,
+    PutRegistryRoleResponse, QuarantineAgentRequest,
+    QuarantineAgentResponse, RecordRequest, RecordResponse, RegistryDeleteQuery,
+    ResetAgentRiskResponse, ResourceGroup, ResourceRegistryEntry, RevokeKeyResponse,
+    RevokeTokenResponse, RoleSummary, RollbackPolicyRequest, RollbackPolicyResponse,
+    SchemaResponse, SetAgentRolesRequest, TaintStateQuery, TaintStateResponse,
+    TogglePolicyDocumentRequest, UpsertPolicyDocumentRequest, UpsertRegistryAgentRequest,
+    UpsertRegistryResourceRequest, UpsertRegistryRoleRequest, UpsertResourceGroupRequest,
+    UpsertRoleRequest, ValidatePolicyDocumentRequest, ValidatePolicyRequest,
+    ValidatePolicyResponse, VerificationBundleResponse, error_code,
 };
 use futures_util::stream::{self, Stream};
 use tokio::sync::broadcast;
@@ -49,14 +61,13 @@ pub struct ScopedToken {
     pub group_id: String,
 }
 
-/// Optional Bearer token authentication configuration for the HTTP API.
+/// Optional Bearer authentication configuration (`Admin Key` + static per-agent `Agent Key`s).
 #[derive(Debug, Clone, Default)]
 pub struct AuthConfig {
-    /// Bearer token required for `PUT /v1/policies`; also accepted on node-scoped routes.
+    /// Bearer `Admin Key` required for administrative routes (`PUT /v1/policies`, `/v1/registry*`,
+    /// `/v1/keys*`, `/v1/approvals`, `/v1/verification/bundle`); also accepted on agent routes.
     pub admin_token: Option<String>,
-    /// Shared Bearer token for node endpoints (only for mutually trusted nodes; falls back to `admin_token` when `None`).
-    pub node_token: Option<String>,
-    /// Per-node scoped Bearer tokens bound to a fixed `(agent_id, group_id)` identity.
+    /// Static per-agent `Agent Key` entries bound to a fixed `(agent_id, workspace_id)` identity.
     pub scoped_tokens: Vec<ScopedToken>,
 }
 
@@ -85,90 +96,115 @@ impl HttpOptions {
 
 #[derive(Debug, Clone)]
 enum CallerIdentity {
-    Unrestricted,
+    Unauthenticated,
+    Admin,
     Scoped {
         identity: NodeIdentity,
-        ambient: bool,
+        require_delegation: bool,
+        roles: Vec<String>,
     },
 }
 
 impl CallerIdentity {
     fn into_bound(self) -> Option<NodeIdentity> {
         match self {
-            Self::Unrestricted => None,
+            Self::Unauthenticated | Self::Admin => None,
             Self::Scoped { identity, .. } => Some(identity),
         }
     }
 
-    fn is_scoped(&self) -> bool {
-        matches!(self, Self::Scoped { .. })
+    fn into_bound_and_roles(self) -> (Option<NodeIdentity>, Option<Vec<String>>) {
+        match self {
+            Self::Unauthenticated | Self::Admin => (None, None),
+            Self::Scoped {
+                identity, roles, ..
+            } => {
+                let bound_roles = (!roles.is_empty()).then_some(roles);
+                (Some(identity), bound_roles)
+            }
+        }
     }
 
-    fn is_ambient(&self) -> bool {
+    fn is_admin(&self) -> bool {
+        matches!(self, Self::Admin)
+    }
+
+    fn requires_delegation(&self) -> bool {
         match self {
-            Self::Unrestricted => true,
-            Self::Scoped { ambient, .. } => *ambient,
+            Self::Unauthenticated | Self::Admin => false,
+            Self::Scoped {
+                require_delegation, ..
+            } => *require_delegation,
         }
+    }
+
+    /// Explicit caller authorization matrix for applying digest-bound `explicitly_declassified`
+    /// payload overrides on `agent:message` / `agent:handoff` across both `POST /v1/decide` and
+    /// `POST /v1/record`:
+    ///
+    /// | Caller | Auth Enabled? | `POST /v1/decide` | `POST /v1/record` | Notes |
+    /// |---|---|---|---|---|
+    /// | `Scoped` (Agent Key) | Yes | Allowed (own bound agent only) | Allowed (own bound agent only) | Cross-agent impersonation is rejected with `403 FORBIDDEN`. |
+    /// | `Admin` (Admin Key) | Yes | Allowed | Allowed | Trusted control-plane / proxy identity; still requires a prior T4-verified `ObjectKey::Message(content_sha256)` declassification record. |
+    /// | `Unauthenticated` | No (auth disabled) | Allowed | Allowed | Only reachable when zero admin/agent keys exist; when auth is enabled, unauthenticated callers receive `401 UNAUTHORIZED` prior to handler dispatch. |
+    ///
+    /// In every allowed mode, only confidentiality labels previously removed by a T4-verified
+    /// `POST /v1/taint/declassify` for the exact `content_sha256` are overridden; sender integrity
+    /// defect labels (`payload_integ`) are always preserved.
+    fn allows_message_declass_override(&self) -> bool {
+        matches!(
+            self,
+            Self::Unauthenticated | Self::Admin | Self::Scoped { .. }
+        )
     }
 }
 
 impl AuthConfig {
-    /// Returns `true` when any Bearer authentication token (admin, node, or scoped) is configured.
+    /// Returns `true` when any Bearer key (`Admin Key` or static `Agent Key`) is configured.
     pub fn is_enabled(&self) -> bool {
-        self.admin_token.is_some() || self.node_token.is_some() || !self.scoped_tokens.is_empty()
+        self.admin_token.is_some() || !self.scoped_tokens.is_empty()
     }
 
-    /// Validates token secrets (non-empty visible ASCII `0x21..=0x7e`), scoped identities,
-    /// token uniqueness across scopes, and that `admin_token` is set whenever `node_token`
-    /// or `scoped_tokens` is configured.
+    /// Validates key secrets (non-empty visible ASCII `0x21..=0x7e`), agent identities,
+    /// uniqueness across scopes, and that `admin_token` is set whenever `scoped_tokens` is configured.
     pub fn validate(&self) -> Result<(), String> {
-        if self.admin_token.is_none()
-            && (self.node_token.is_some() || !self.scoped_tokens.is_empty())
-        {
+        if self.admin_token.is_none() && !self.scoped_tokens.is_empty() {
             return Err(
-                "node authentication requires admin_token to be configured; \
-                 refusing to leave PUT /v1/policies unprotected"
+                "agent key authentication requires an Admin Key to be configured; \
+                 refusing to leave administrative routes unprotected"
                     .to_string(),
             );
         }
 
         if let Some(admin_token) = self.admin_token.as_deref() {
-            validate_token_secret(admin_token, "admin_token")?;
-        }
-        if let Some(node_token) = self.node_token.as_deref() {
-            validate_token_secret(node_token, "node_token")?;
+            validate_token_secret(admin_token, "admin_key")?;
         }
 
         let mut seen_scoped: HashSet<&str> = HashSet::with_capacity(self.scoped_tokens.len());
         for (idx, scoped) in self.scoped_tokens.iter().enumerate() {
-            validate_token_secret(&scoped.token, &format!("scoped_tokens[{idx}].token"))?;
-            validate_identity_field(&scoped.agent_id, &format!("scoped_tokens[{idx}].agent_id"))?;
-            validate_identity_field(&scoped.group_id, &format!("scoped_tokens[{idx}].group_id"))?;
+            validate_token_secret(&scoped.token, &format!("agent_keys[{idx}].token"))?;
+            validate_identity_field(&scoped.agent_id, &format!("agent_keys[{idx}].agent_id"))?;
+            validate_identity_field(&scoped.group_id, &format!("agent_keys[{idx}].workspace_id"))?;
 
             if self.admin_token.as_deref() == Some(scoped.token.as_str()) {
                 return Err(format!(
-                    "scoped_tokens[{idx}] token must not collide with admin_token"
-                ));
-            }
-            if self.node_token.as_deref() == Some(scoped.token.as_str()) {
-                return Err(format!(
-                    "scoped_tokens[{idx}] token must not collide with node_token"
+                    "agent_keys[{idx}] secret must not collide with admin_key"
                 ));
             }
             if !seen_scoped.insert(scoped.token.as_str()) {
-                return Err(format!("duplicate scoped token at scoped_tokens[{idx}]"));
+                return Err(format!("duplicate agent key at agent_keys[{idx}]"));
             }
         }
 
         Ok(())
     }
 
-    fn authorize_admin(&self, headers: &HeaderMap) -> Result<(), HttpError> {
+    fn authorize_admin(&self, headers: &HeaderMap, service: &PdpService) -> Result<(), HttpError> {
         let Some(expected) = self.admin_token.as_deref() else {
-            if self.node_token.is_some() || !self.scoped_tokens.is_empty() {
+            if !self.scoped_tokens.is_empty() || service.has_dynamic_tokens() {
                 return Err(HttpError(ApiError::new(
                     ERR_FORBIDDEN,
-                    "admin endpoint disabled: node authentication is configured without an admin token",
+                    "admin endpoint disabled: agent keys are configured without an admin key",
                 )));
             }
             return Ok(());
@@ -184,7 +220,7 @@ impl AuthConfig {
         } else {
             Err(HttpError(ApiError::new(
                 ERR_FORBIDDEN,
-                "invalid admin token",
+                "invalid admin key",
             )))
         }
     }
@@ -194,10 +230,10 @@ impl AuthConfig {
         headers: &HeaderMap,
         service: &PdpService,
     ) -> Result<CallerIdentity, HttpError> {
-        let static_enabled = self.is_enabled();
+        let auth_enabled = self.is_enabled() || service.has_dynamic_tokens();
         let has_auth_header = headers.contains_key(AUTHORIZATION);
-        if !static_enabled && !has_auth_header {
-            return Ok(CallerIdentity::Unrestricted);
+        if !auth_enabled && !has_auth_header {
+            return Ok(CallerIdentity::Unauthenticated);
         }
         let token = extract_bearer_token(headers).ok_or_else(|| {
             HttpError(ApiError::new(
@@ -210,10 +246,6 @@ impl AuthConfig {
             .admin_token
             .as_deref()
             .is_some_and(|admin| constant_time_eq(token_bytes, admin.as_bytes()));
-        let matches_node = self
-            .node_token
-            .as_deref()
-            .is_some_and(|node| constant_time_eq(token_bytes, node.as_bytes()));
 
         let mut matched_scoped_idx = None;
         for (idx, scoped) in self.scoped_tokens.iter().enumerate() {
@@ -223,25 +255,32 @@ impl AuthConfig {
             }
         }
 
-        if matches_admin || matches_node {
-            Ok(CallerIdentity::Unrestricted)
+        if matches_admin {
+            Ok(CallerIdentity::Admin)
         } else if let Some(idx) = matched_scoped_idx {
             let scoped = &self.scoped_tokens[idx];
             Ok(CallerIdentity::Scoped {
                 identity: NodeIdentity::new(&scoped.agent_id, &scoped.group_id),
-                ambient: true,
+                require_delegation: false,
+                roles: Vec::new(),
             })
         } else {
             match service.authenticate_dynamic_token(token) {
-                DynamicTokenAuth::Valid { identity, ambient } => {
-                    Ok(CallerIdentity::Scoped { identity, ambient })
-                }
+                DynamicTokenAuth::Valid {
+                    identity,
+                    require_delegation,
+                    roles,
+                } => Ok(CallerIdentity::Scoped {
+                    identity,
+                    require_delegation,
+                    roles,
+                }),
                 DynamicTokenAuth::RevokedOrExpired(reason) => {
                     Err(HttpError(ApiError::new(ERR_UNAUTHORIZED, reason)))
                 }
                 DynamicTokenAuth::NotFound => Err(HttpError(ApiError::new(
                     ERR_FORBIDDEN,
-                    "invalid node or admin token",
+                    "invalid agent or admin key",
                 ))),
             }
         }
@@ -286,7 +325,7 @@ impl FromRequestParts<AppState> for AdminAuth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        state.auth.authorize_admin(&parts.headers)?;
+        state.auth.authorize_admin(&parts.headers, &state.service)?;
         Ok(Self)
     }
 }
@@ -328,6 +367,67 @@ pub fn build_router_with_options(
         .route("/v1/metrics", get(metrics_handler))
         .route("/v1/schema", get(schema_handler))
         .route(
+            "/v1/verification/bundle",
+            get(verification_bundle_handler),
+        )
+        .route(
+            "/v1/registry",
+            get(get_registry_handler)
+                .put(put_registry_handler)
+                .layer(DefaultBodyLimit::max(POLICY_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/registry/agents",
+            get(list_registry_agents_handler)
+                .post(post_registry_agent_handler)
+                .layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/registry/agents/{id}",
+            put(put_registry_agent_handler)
+                .delete(delete_registry_agent_handler)
+                .layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/registry/resources",
+            get(list_registry_resources_handler)
+                .post(post_registry_resource_handler)
+                .layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/registry/resources/{id}",
+            put(put_registry_resource_handler)
+                .delete(delete_registry_resource_handler)
+                .layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route("/v1/registry/roles", get(list_roles_handler))
+        .route(
+            "/v1/registry/roles/{id}",
+            put(put_registry_role_handler)
+                .delete(delete_registry_role_handler)
+                .layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/registry/rollback",
+            post(rollback_registry_handler).layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/operations/completions",
+            get(list_completions_handler),
+        )
+        .route(
+            "/v1/operations/completions/stream",
+            get(completions_stream_handler),
+        )
+        .route(
+            "/v1/operations/completions/{completion_id}/status",
+            patch(patch_completion_status_handler).layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/operations/{request_id}",
+            get(operation_trace_handler),
+        )
+        .route(
             "/v1/policies",
             get(get_policies_handler)
                 .put(put_policies_handler)
@@ -345,6 +445,43 @@ pub fn build_router_with_options(
         .route(
             "/v1/policies/rollback",
             post(rollback_policies_handler).layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route("/v1/policies/documents", get(list_policy_documents_handler))
+        .route(
+            "/v1/policies/documents/validate",
+            post(validate_policy_document_handler).layer(DefaultBodyLimit::max(POLICY_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/policies/documents/{doc_id}",
+            get(get_policy_document_handler)
+                .put(upsert_policy_document_handler)
+                .delete(delete_policy_document_handler)
+                .layer(DefaultBodyLimit::max(POLICY_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/policies/documents/{doc_id}/enabled",
+            patch(toggle_policy_document_handler).layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route("/v1/roles", get(list_roles_handler))
+        .route(
+            "/v1/roles/{role_id}",
+            put(upsert_role_handler)
+                .delete(delete_role_handler)
+                .layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/agents/{agent_id}/roles",
+            get(get_agent_roles_handler)
+                .put(set_agent_roles_handler)
+                .layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route("/v1/resources/groups", get(list_resource_groups_handler))
+        .route(
+            "/v1/resources/groups/{group_id}",
+            get(get_resource_group_handler)
+                .put(upsert_resource_group_handler)
+                .delete(delete_resource_group_handler)
+                .layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
         )
         .route(
             "/v1/decide",
@@ -364,12 +501,21 @@ pub fn build_router_with_options(
         .route("/v1/agents", get(list_agents_handler))
         .route("/v1/groups", get(list_groups_handler))
         .route(
+            "/v1/keys",
+            get(list_keys_handler)
+                .post(create_key_handler)
+                .layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route("/v1/keys/{key_id}", delete(revoke_key_handler))
+        .route("/v1/keys/{key_id}/revoke", post(revoke_key_handler))
+        .route(
             "/v1/tokens",
             get(list_tokens_handler)
                 .post(create_token_handler)
                 .layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
         )
         .route("/v1/tokens/{token_id}", delete(revoke_token_handler))
+        .route("/v1/tokens/{token_id}/revoke", post(revoke_token_handler))
         .route(
             "/v1/delegate/root",
             post(issue_delegation_root_handler).layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
@@ -384,11 +530,17 @@ pub fn build_router_with_options(
         )
         .route(
             "/v1/agent/{agent_id}/quarantine",
-            post(quarantine_agent_handler).layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+            post(quarantine_agent_handler)
+                .delete(unquarantine_agent_handler)
+                .layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
         )
         .route(
             "/v1/agent/{agent_id}/risk/reset",
             post(reset_agent_risk_handler).layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/approvals",
+            post(issue_approval_handler).layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
         )
         .route(
             "/v1/taint/approval",
@@ -649,6 +801,227 @@ async fn rollback_policies_handler(
     Ok(Json(resp))
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+struct DeletePolicyDocumentQuery {
+    #[serde(default)]
+    expected_generation: Option<u64>,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    comment: Option<String>,
+}
+
+async fn list_policy_documents_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<ListPolicyDocumentsResponse>, HttpError> {
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || Ok(service.list_policy_documents())).await?;
+    Ok(Json(resp))
+}
+
+async fn get_policy_document_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<PolicyDocumentDetail>, HttpError> {
+    let doc_id = extract_path_string(path, "doc_id")?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.get_policy_document(&doc_id)).await?;
+    Ok(Json(resp))
+}
+
+async fn upsert_policy_document_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<UpsertPolicyDocumentRequest>, JsonRejection>,
+) -> Result<Json<PutPolicyDocumentResponse>, HttpError> {
+    let doc_id = extract_path_string(path, "doc_id")?;
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::POLICY_PARSE_ERROR,
+            "policy document request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.upsert_policy_document(&doc_id, req)).await?;
+    Ok(Json(resp))
+}
+
+async fn toggle_policy_document_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<TogglePolicyDocumentRequest>, JsonRejection>,
+) -> Result<Json<PutPolicyDocumentResponse>, HttpError> {
+    let doc_id = extract_path_string(path, "doc_id")?;
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::INVALID_EVENT_PAYLOAD,
+            "toggle policy document request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.toggle_policy_document(&doc_id, req)).await?;
+    Ok(Json(resp))
+}
+
+async fn delete_policy_document_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<DeletePolicyDocumentQuery>, QueryRejection>,
+) -> Result<Json<DeletePolicyDocumentResponse>, HttpError> {
+    let doc_id = extract_path_string(path, "doc_id")?;
+    let Query(q) = query.map_err(|err| {
+        HttpError(ApiError::new(
+            error_code::INVALID_QUERY,
+            format!("invalid delete policy document query: {err}"),
+        ))
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || {
+        service.delete_policy_document(&doc_id, q.expected_generation, q.author, q.comment)
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+async fn validate_policy_document_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    payload: Result<Json<ValidatePolicyDocumentRequest>, JsonRejection>,
+) -> Result<Json<ValidatePolicyResponse>, HttpError> {
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::POLICY_PARSE_ERROR,
+            "policy document validate request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.validate_policy_document(req)).await?;
+    Ok(Json(resp))
+}
+
+async fn list_roles_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<ListRolesResponse>, HttpError> {
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || Ok(service.list_roles())).await?;
+    Ok(Json(resp))
+}
+
+async fn upsert_role_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<UpsertRoleRequest>, JsonRejection>,
+) -> Result<Json<RoleSummary>, HttpError> {
+    let role_id = extract_path_string(path, "role_id")?;
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(err, error_code::INVALID_EVENT_PAYLOAD, "role upsert request")
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.upsert_role(&role_id, req)).await?;
+    Ok(Json(resp))
+}
+
+async fn delete_role_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<DeleteRoleResponse>, HttpError> {
+    let role_id = extract_path_string(path, "role_id")?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.delete_role(&role_id)).await?;
+    Ok(Json(resp))
+}
+
+async fn get_agent_roles_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<AgentRolesResponse>, HttpError> {
+    let agent_id = extract_path_string(path, "agent_id")?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.get_agent_roles(&agent_id)).await?;
+    Ok(Json(resp))
+}
+
+async fn set_agent_roles_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<SetAgentRolesRequest>, JsonRejection>,
+) -> Result<Json<AgentRolesResponse>, HttpError> {
+    let agent_id = extract_path_string(path, "agent_id")?;
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::INVALID_EVENT_PAYLOAD,
+            "agent roles update request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.set_agent_roles(&agent_id, req)).await?;
+    Ok(Json(resp))
+}
+
+async fn list_resource_groups_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<ListResourceGroupsResponse>, HttpError> {
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || Ok(service.list_resource_groups())).await?;
+    Ok(Json(resp))
+}
+
+async fn get_resource_group_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<ResourceGroup>, HttpError> {
+    let group_id = extract_path_string(path, "group_id")?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.get_resource_group(&group_id)).await?;
+    Ok(Json(resp))
+}
+
+async fn upsert_resource_group_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<UpsertResourceGroupRequest>, JsonRejection>,
+) -> Result<Json<ResourceGroup>, HttpError> {
+    let group_id = extract_path_string(path, "group_id")?;
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::INVALID_EVENT_PAYLOAD,
+            "resource group upsert request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.upsert_resource_group(&group_id, req)).await?;
+    Ok(Json(resp))
+}
+
+async fn delete_resource_group_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<DeleteResourceGroupResponse>, HttpError> {
+    let group_id = extract_path_string(path, "group_id")?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.delete_resource_group(&group_id)).await?;
+    Ok(Json(resp))
+}
+
 async fn decide_handler(
     NodeAuth(caller): NodeAuth,
     State(state): State<AppState>,
@@ -658,15 +1031,16 @@ async fn decide_handler(
         map_json_rejection(err, error_code::INVALID_EVENT_PAYLOAD, "decide request")
     })?;
     let service = Arc::clone(&state.service);
-    let allow_message_declass_override = !state.auth.is_enabled() || caller.is_scoped();
-    let force_non_ambient = !caller.is_ambient();
-    let bound = caller.into_bound();
+    let allow_message_declass_override = caller.allows_message_declass_override();
+    let force_non_ambient = caller.requires_delegation();
+    let (bound, token_roles) = caller.into_bound_and_roles();
     let resp = run_blocking(move || {
         service.decide_as_with_caller_options(
             req,
             bound.as_ref(),
             allow_message_declass_override,
             force_non_ambient,
+            token_roles.as_deref(),
         )
     })
     .await?;
@@ -682,10 +1056,16 @@ async fn record_handler(
         map_json_rejection(err, error_code::INVALID_EVENT_PAYLOAD, "record request")
     })?;
     let service = Arc::clone(&state.service);
-    let allow_message_declass_override = !state.auth.is_enabled() || caller.is_scoped();
+    let allow_message_declass_override = caller.allows_message_declass_override();
+    let force_non_ambient = caller.requires_delegation();
     let bound = caller.into_bound();
     let resp = run_blocking(move || {
-        service.record_as_with_options(req, bound.as_ref(), allow_message_declass_override)
+        service.record_as_with_caller_options(
+            req,
+            bound.as_ref(),
+            allow_message_declass_override,
+            force_non_ambient,
+        )
     })
     .await?;
     Ok(Json(resp))
@@ -711,7 +1091,7 @@ async fn events_handler(
             return Err(HttpError(ApiError::new(
                 ERR_FORBIDDEN,
                 format!(
-                    "scoped token for group `{}` cannot query events for group `{requested}`",
+                    "Agent Key for workspace `{}` cannot query events for workspace `{requested}`",
                     bound.group_id
                 ),
             )));
@@ -742,7 +1122,7 @@ async fn audit_decisions_handler(
             return Err(HttpError(ApiError::new(
                 ERR_FORBIDDEN,
                 format!(
-                    "scoped token for group `{}` cannot query audit decisions for group `{requested}`",
+                    "Agent Key for workspace `{}` cannot query audit decisions for workspace `{requested}`",
                     bound.group_id
                 ),
             )));
@@ -785,7 +1165,7 @@ async fn audit_stream_handler(
             return Err(HttpError(ApiError::new(
                 ERR_FORBIDDEN,
                 format!(
-                    "scoped token for group `{}` cannot stream audit decisions for group `{requested}`",
+                    "Agent Key for workspace `{}` cannot stream audit decisions for workspace `{requested}`",
                     bound.group_id
                 ),
             )));
@@ -959,7 +1339,7 @@ async fn list_agents_handler(
             return Err(HttpError(ApiError::new(
                 ERR_FORBIDDEN,
                 format!(
-                    "scoped token for group `{}` cannot query agents for group `{requested}`",
+                    "Agent Key for workspace `{}` cannot query agents for workspace `{requested}`",
                     bound.group_id
                 ),
             )));
@@ -1012,11 +1392,71 @@ async fn quarantine_agent_handler(
     Ok(Json(resp))
 }
 
+async fn unquarantine_agent_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<QuarantineAgentResponse>, HttpError> {
+    let agent_id = extract_path_string(path, "agent_id")?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.unquarantine_agent(&agent_id)).await?;
+    Ok(Json(resp))
+}
+
+async fn create_key_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    payload: Result<Json<CreateKeyRequest>, JsonRejection>,
+) -> Result<Json<CreateKeyResponse>, HttpError> {
+    if state.auth.admin_token.is_none() {
+        return Err(HttpError(ApiError::new(
+            ERR_FORBIDDEN,
+            "creating Agent Keys requires an Admin Key (--admin-key / GRIMSEL_ADMIN_KEY) to be configured",
+        )));
+    }
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::INVALID_EVENT_PAYLOAD,
+            "create key request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.create_key(req)).await?;
+    Ok(Json(resp))
+}
+
+async fn list_keys_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<ListKeysResponse>, HttpError> {
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || Ok(service.list_keys())).await?;
+    Ok(Json(resp))
+}
+
+async fn revoke_key_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<RevokeKeyResponse>, HttpError> {
+    let key_id = extract_path_string(path, "key_id")?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.revoke_key(&key_id)).await?;
+    Ok(Json(resp))
+}
+
 async fn create_token_handler(
     _auth: AdminAuth,
     State(state): State<AppState>,
     payload: Result<Json<CreateTokenRequest>, JsonRejection>,
 ) -> Result<Json<CreateTokenResponse>, HttpError> {
+    if state.auth.admin_token.is_none() {
+        return Err(HttpError(ApiError::new(
+            ERR_FORBIDDEN,
+            "creating Agent Keys requires an Admin Key (--admin-key / GRIMSEL_ADMIN_KEY) to be configured",
+        )));
+    }
     let Json(req) = payload.map_err(|err| {
         map_json_rejection(
             err,
@@ -1049,32 +1489,12 @@ async fn revoke_token_handler(
     Ok(Json(resp))
 }
 
-#[derive(serde::Serialize)]
-struct MetricsHttpResponse {
-    #[serde(flatten)]
-    base: MetricsResponse,
-    security_fastpath_decisions: u64,
-    security_mutating_decisions: u64,
-    audit_commit_txns: u64,
-    audit_committed_records: u64,
-}
-
 async fn metrics_handler(
     _auth: AdminAuth,
     State(state): State<AppState>,
-) -> Result<Json<MetricsHttpResponse>, HttpError> {
+) -> Result<Json<MetricsResponse>, HttpError> {
     let service = Arc::clone(&state.service);
-    let resp = run_blocking(move || {
-        let (base, m) = service.metrics_response_with_counters();
-        Ok(MetricsHttpResponse {
-            base,
-            security_fastpath_decisions: m.security_fastpath_decisions,
-            security_mutating_decisions: m.security_mutating_decisions,
-            audit_commit_txns: m.audit_commit_txns,
-            audit_committed_records: m.audit_committed_records,
-        })
-    })
-    .await?;
+    let resp = run_blocking(move || Ok(service.metrics_response())).await?;
     Ok(Json(resp))
 }
 
@@ -1138,15 +1558,11 @@ async fn reset_agent_risk_handler(
     _auth: AdminAuth,
     State(state): State<AppState>,
     path: Result<Path<String>, PathRejection>,
-) -> Result<Json<serde_json::Value>, HttpError> {
+) -> Result<Json<ResetAgentRiskResponse>, HttpError> {
     let agent_id = extract_path_string(path, "agent_id")?;
     let service = Arc::clone(&state.service);
-    let agent_id_ret = agent_id.clone();
-    let reset = run_blocking(move || service.reset_agent_risk(&agent_id)).await?;
-    Ok(Json(serde_json::json!({
-        "agent_id": agent_id_ret,
-        "reset": reset,
-    })))
+    let resp = run_blocking(move || service.reset_agent_risk_score_only(&agent_id)).await?;
+    Ok(Json(resp))
 }
 
 async fn issue_approval_handler(
@@ -1171,8 +1587,24 @@ async fn declassify_handler(
         map_json_rejection(err, error_code::INVALID_EVENT_PAYLOAD, "declassify request")
     })?;
     let service = Arc::clone(&state.service);
-    let caller_agent = caller.into_bound().map(|b| b.agent_id);
-    let resp = run_blocking(move || service.declassify(caller_agent.as_deref(), req)).await?;
+    let is_admin_caller = caller.is_admin();
+    let caller_requires_delegation = caller.requires_delegation();
+    let (bound, key_roles) = caller.into_bound_and_roles();
+    let (caller_agent, caller_ws) = match bound {
+        Some(id) => (Some(id.agent_id), Some(id.group_id)),
+        None => (None, None),
+    };
+    let resp = run_blocking(move || {
+        service.declassify_with_caller_options(
+            caller_agent.as_deref(),
+            caller_ws.as_deref(),
+            key_roles.as_deref(),
+            caller_requires_delegation,
+            is_admin_caller,
+            req,
+        )
+    })
+    .await?;
     Ok(Json(resp))
 }
 
@@ -1185,9 +1617,526 @@ async fn endorse_handler(
         map_json_rejection(err, error_code::INVALID_EVENT_PAYLOAD, "endorse request")
     })?;
     let service = Arc::clone(&state.service);
-    let caller_agent = caller.into_bound().map(|b| b.agent_id);
-    let resp = run_blocking(move || service.endorse(caller_agent.as_deref(), req)).await?;
+    let is_admin_caller = caller.is_admin();
+    let caller_requires_delegation = caller.requires_delegation();
+    let (bound, key_roles) = caller.into_bound_and_roles();
+    let (caller_agent, caller_ws) = match bound {
+        Some(id) => (Some(id.agent_id), Some(id.group_id)),
+        None => (None, None),
+    };
+    let resp = run_blocking(move || {
+        service.endorse_with_caller_options(
+            caller_agent.as_deref(),
+            caller_ws.as_deref(),
+            key_roles.as_deref(),
+            caller_requires_delegation,
+            is_admin_caller,
+            req,
+        )
+    })
+    .await?;
     Ok(Json(resp))
+}
+
+async fn verification_bundle_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<VerificationBundleResponse>, HttpError> {
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || Ok(service.verification_bundle())).await?;
+    Ok(Json(resp))
+}
+
+async fn get_registry_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<GetRegistryResponse>, HttpError> {
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || Ok(service.get_registry())).await?;
+    Ok(Json(resp))
+}
+
+async fn put_registry_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    payload: Result<Json<PutRegistryRequest>, JsonRejection>,
+) -> Result<Json<PutRegistryResponse>, HttpError> {
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::REGISTRY_VALIDATION_ERROR,
+            "registry update request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.put_registry(req)).await?;
+    Ok(Json(resp))
+}
+
+/// `GET /v1/registry/agents` (v1 wire contract: returns a bare JSON array `AgentRegistryEntry[]`
+/// for backward compatibility across existing CLI, plugin, and console consumers).
+async fn list_registry_agents_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<AgentRegistryEntry>>, HttpError> {
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || Ok(service.list_registry_agents())).await?;
+    Ok(Json(resp))
+}
+
+async fn post_registry_agent_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    payload: Result<Json<UpsertRegistryAgentRequest>, JsonRejection>,
+) -> Result<Json<PutRegistryResponse>, HttpError> {
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::REGISTRY_VALIDATION_ERROR,
+            "registry agent request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.upsert_registry_agent(None, req)).await?;
+    Ok(Json(resp))
+}
+
+async fn put_registry_agent_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<UpsertRegistryAgentRequest>, JsonRejection>,
+) -> Result<Json<PutRegistryResponse>, HttpError> {
+    let id = extract_path_string(path, "agent id")?;
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::REGISTRY_VALIDATION_ERROR,
+            "registry agent request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.upsert_registry_agent(Some(&id), req)).await?;
+    Ok(Json(resp))
+}
+
+async fn delete_registry_agent_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<RegistryDeleteQuery>, QueryRejection>,
+) -> Result<Json<DeleteRegistryItemResponse>, HttpError> {
+    let id = extract_path_string(path, "agent id")?;
+    let Query(opts) = query.map_err(|err| {
+        HttpError(ApiError::new(
+            error_code::INVALID_QUERY,
+            format!("invalid registry delete query: {err}"),
+        ))
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.delete_registry_agent_with_options(&id, opts)).await?;
+    Ok(Json(resp))
+}
+
+/// `GET /v1/registry/resources` (v1 wire contract: returns a bare JSON array
+/// `ResourceRegistryEntry[]` for backward compatibility across existing consumers).
+async fn list_registry_resources_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ResourceRegistryEntry>>, HttpError> {
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || Ok(service.list_registry_resources())).await?;
+    Ok(Json(resp))
+}
+
+async fn post_registry_resource_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    payload: Result<Json<UpsertRegistryResourceRequest>, JsonRejection>,
+) -> Result<Json<PutRegistryResponse>, HttpError> {
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::REGISTRY_VALIDATION_ERROR,
+            "registry resource request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.upsert_registry_resource(None, req)).await?;
+    Ok(Json(resp))
+}
+
+async fn put_registry_resource_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<UpsertRegistryResourceRequest>, JsonRejection>,
+) -> Result<Json<PutRegistryResponse>, HttpError> {
+    let id = extract_path_string(path, "resource id")?;
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::REGISTRY_VALIDATION_ERROR,
+            "registry resource request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.upsert_registry_resource(Some(&id), req)).await?;
+    Ok(Json(resp))
+}
+
+async fn delete_registry_resource_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<RegistryDeleteQuery>, QueryRejection>,
+) -> Result<Json<DeleteRegistryItemResponse>, HttpError> {
+    let id = extract_path_string(path, "resource id")?;
+    let Query(opts) = query.map_err(|err| {
+        HttpError(ApiError::new(
+            error_code::INVALID_QUERY,
+            format!("invalid registry delete query: {err}"),
+        ))
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp =
+        run_blocking(move || service.delete_registry_resource_with_options(&id, opts)).await?;
+    Ok(Json(resp))
+}
+
+async fn put_registry_role_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<UpsertRegistryRoleRequest>, JsonRejection>,
+) -> Result<Json<PutRegistryRoleResponse>, HttpError> {
+    let id = extract_path_string(path, "role id")?;
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::REGISTRY_VALIDATION_ERROR,
+            "registry role request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let (role, bundle) = run_blocking(move || service.upsert_registry_role(&id, req)).await?;
+    Ok(Json(PutRegistryRoleResponse { role, bundle }))
+}
+
+async fn delete_registry_role_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<RegistryDeleteQuery>, QueryRejection>,
+) -> Result<Json<DeleteRegistryItemResponse>, HttpError> {
+    let id = extract_path_string(path, "role id")?;
+    let Query(opts) = query.map_err(|err| {
+        HttpError(ApiError::new(
+            error_code::INVALID_QUERY,
+            format!("invalid registry delete query: {err}"),
+        ))
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.delete_registry_role_with_options(&id, opts)).await?;
+    Ok(Json(resp))
+}
+
+async fn rollback_registry_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    payload: Result<Json<RollbackPolicyRequest>, JsonRejection>,
+) -> Result<Json<RollbackPolicyResponse>, HttpError> {
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::INVALID_EVENT_PAYLOAD,
+            "registry rollback request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.rollback_registry(req)).await?;
+    Ok(Json(resp))
+}
+
+async fn list_completions_handler(
+    NodeAuth(caller): NodeAuth,
+    State(state): State<AppState>,
+    query: Result<Query<CompletionsQuery>, QueryRejection>,
+) -> Result<Json<CompletionsResponse>, HttpError> {
+    let Query(q) = query.map_err(|err| {
+        HttpError(ApiError::new(
+            error_code::INVALID_QUERY,
+            format!("invalid completions query: {err}"),
+        ))
+    })?;
+    let enforced_ws = caller.into_bound().map(|b| b.group_id);
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.query_completions(&q, enforced_ws.as_deref())).await?;
+    Ok(Json(resp))
+}
+
+async fn completions_stream_handler(
+    NodeAuth(caller): NodeAuth,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<CompletionsStreamQuery>, QueryRejection>,
+) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, HttpError> {
+    let Query(q) = query.map_err(|err| {
+        HttpError(ApiError::new(
+            error_code::INVALID_QUERY,
+            format!("invalid completions stream query: {err}"),
+        ))
+    })?;
+    let enforced_ws = caller.into_bound().map(|b| b.group_id);
+    let effective_ws = match (enforced_ws.as_deref(), q.workspace_id.as_deref()) {
+        (Some(bound), Some(req_ws)) if req_ws != bound => {
+            return Err(HttpError(ApiError::new(
+                ERR_FORBIDDEN,
+                format!(
+                    "caller in workspace `{bound}` cannot stream completions for workspace `{req_ws}`"
+                ),
+            )));
+        }
+        (Some(bound), _) => Some(bound.to_string()),
+        (None, req_ws) => req_ws.map(ToString::to_string),
+    };
+
+    let header_last_seq = parse_last_event_id(&headers)?;
+    let resume_after_seq = match (header_last_seq, q.since_seq) {
+        (Some(h), Some(q_seq)) => Some(h.max(q_seq)),
+        (Some(h), None) => Some(h),
+        (None, Some(q_seq)) => Some(q_seq),
+        (None, None) => None,
+    };
+    let resume_after_id = q.since_id;
+
+    // Subscribe BEFORE reading persisted backfill so no completion or status transition is ever
+    // missed; deduplicate live records using monotonic `updated_seq`.
+    let rx = state.service.subscribe_completions();
+    let (backlog, backfill_truncated, initial_last_seq) =
+        if resume_after_seq.is_some() || resume_after_id.is_some() {
+            let service = Arc::clone(&state.service);
+            let ws_for_q = effective_ws.clone();
+            let (records, truncated) = run_blocking(move || {
+                service.query_completions_stream_backfill(
+                    ws_for_q.as_deref(),
+                    resume_after_seq,
+                    resume_after_id,
+                    MAX_SSE_BACKFILL_RECORDS,
+                )
+            })
+            .await?;
+            (
+                VecDeque::from(records),
+                truncated,
+                resume_after_seq.unwrap_or(0),
+            )
+        } else {
+            (VecDeque::new(), false, 0)
+        };
+
+    let service_for_lag = Arc::clone(&state.service);
+    let stream = stream::unfold(
+        (false, backlog, backfill_truncated, rx, initial_last_seq),
+        move |(
+            mut sent_preamble,
+            mut backlog,
+            mut backfill_truncated,
+            mut rx,
+            mut last_sent_seq,
+        )| {
+            let ws_filter = effective_ws.clone();
+            let svc = Arc::clone(&service_for_lag);
+            async move {
+                if !sent_preamble {
+                    sent_preamble = true;
+                    return Some((
+                        Ok::<SseEvent, Infallible>(SseEvent::default().comment("connected")),
+                        (
+                            sent_preamble,
+                            backlog,
+                            backfill_truncated,
+                            rx,
+                            last_sent_seq,
+                        ),
+                    ));
+                }
+                loop {
+                    if let Some(rec) = backlog.pop_front() {
+                        last_sent_seq = last_sent_seq.max(rec.updated_seq);
+                        if let Ok(ev) = SseEvent::default()
+                            .event("completion")
+                            .id(rec.updated_seq.to_string())
+                            .json_data(&rec)
+                        {
+                            return Some((
+                                Ok::<SseEvent, Infallible>(ev),
+                                (
+                                    sent_preamble,
+                                    backlog,
+                                    backfill_truncated,
+                                    rx,
+                                    last_sent_seq,
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
+                    if backfill_truncated {
+                        backfill_truncated = false;
+                        let payload = serde_json::json!({
+                            "skipped": 0,
+                            "resync_required": true,
+                            "latest_completion_id": svc.latest_completion_id_for_workspace(ws_filter.as_deref()),
+                            "last_updated_seq": last_sent_seq,
+                        });
+                        if let Ok(ev) = SseEvent::default().event("lagged").json_data(&payload) {
+                            return Some((
+                                Ok::<SseEvent, Infallible>(ev),
+                                (
+                                    sent_preamble,
+                                    backlog,
+                                    backfill_truncated,
+                                    rx,
+                                    last_sent_seq,
+                                ),
+                            ));
+                        }
+                    }
+                    match rx.recv().await {
+                        Ok(rec) => {
+                            if rec.updated_seq <= last_sent_seq {
+                                continue;
+                            }
+                            if ws_filter.as_deref().is_some_and(|ws| rec.workspace_id != ws) {
+                                continue;
+                            }
+                            last_sent_seq = rec.updated_seq;
+                            if let Ok(ev) = SseEvent::default()
+                                .event("completion")
+                                .id(rec.updated_seq.to_string())
+                                .json_data(&*rec)
+                            {
+                                return Some((
+                                    Ok::<SseEvent, Infallible>(ev),
+                                    (
+                                        sent_preamble,
+                                        backlog,
+                                        backfill_truncated,
+                                        rx,
+                                        last_sent_seq,
+                                    ),
+                                ));
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            let payload = LaggedEvent {
+                                skipped,
+                                latest_completion_id: svc
+                                    .latest_completion_id_for_workspace(ws_filter.as_deref()),
+                                resync_required: true,
+                                last_updated_seq: last_sent_seq,
+                            };
+                            if let Ok(ev) = SseEvent::default().event("lagged").json_data(&payload)
+                            {
+                                return Some((
+                                    Ok::<SseEvent, Infallible>(ev),
+                                    (
+                                        sent_preamble,
+                                        backlog,
+                                        backfill_truncated,
+                                        rx,
+                                        last_sent_seq,
+                                    ),
+                                ));
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            }
+        },
+    );
+
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keep-alive"),
+    ))
+}
+
+async fn patch_completion_status_handler(
+    NodeAuth(caller): NodeAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<PatchCompletionStatusRequest>, JsonRejection>,
+) -> Result<Json<FileCompletionRecord>, HttpError> {
+    let raw_id = extract_path_string(path, "completion_id")?;
+    let completion_id = raw_id.parse::<u64>().map_err(|err| {
+        HttpError(ApiError::new(
+            error_code::INVALID_QUERY,
+            format!("invalid completion_id `{raw_id}`: expected unsigned integer ({err})"),
+        ))
+    })?;
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::INVALID_EVENT_PAYLOAD,
+            "patch completion status request",
+        )
+    })?;
+    let (bound, token_roles) = caller.into_bound_and_roles();
+    let (enforced_ws, reviewer_id) = match bound {
+        Some(b) => (Some(b.group_id), b.agent_id),
+        None => (None, "admin".to_string()),
+    };
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || {
+        service.patch_completion_status(
+            completion_id,
+            req,
+            enforced_ws.as_deref(),
+            &reviewer_id,
+            token_roles.as_deref(),
+        )
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+async fn operation_trace_handler(
+    NodeAuth(caller): NodeAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<OperationTraceResponse>, HttpError> {
+    let request_id = extract_path_string(path, "request_id")?;
+    let enforced_ws = caller.into_bound().map(|b| b.group_id);
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || {
+        service.get_operation_trace(&request_id, enforced_ws.as_deref())
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+/// Exact-token fallback parser for legacy persisted string alerts lacking structured
+/// `(agent_id, workspace_id, task_id)` attribution keys. Never matches task-only alerts across
+/// principals.
+fn legacy_alert_matches_exact_agent(message: &str, agent_id: &str) -> bool {
+    let needle = format!("agent '{agent_id}'");
+    let bytes = message.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = message[search_from..].find(&needle) {
+        let start = search_from + rel;
+        let end = start + needle.len();
+        let left_ok = start == 0 || bytes[start - 1] == b' ';
+        let right_ok = end == bytes.len() || bytes[end] == b' ';
+        if left_ok && right_ok {
+            return true;
+        }
+        search_from = start + 1;
+    }
+    false
 }
 
 async fn taint_state_handler(
@@ -1201,7 +2150,10 @@ async fn taint_state_handler(
             format!("invalid taint state query: {err}"),
         ))
     })?;
-    let is_scoped = caller.is_scoped();
+    let scoped_identity = match &caller {
+        CallerIdentity::Scoped { identity, .. } => Some(identity.clone()),
+        CallerIdentity::Unauthenticated | CallerIdentity::Admin => None,
+    };
     if let CallerIdentity::Scoped {
         identity: bound, ..
     } = caller
@@ -1211,25 +2163,41 @@ async fn taint_state_handler(
             return Err(HttpError(ApiError::new(
                 ERR_FORBIDDEN,
                 format!(
-                    "scoped token for agent `{}` cannot query taint state for agent `{requested}`",
+                    "Agent Key for agent `{}` cannot query taint state for agent `{requested}`",
                     bound.agent_id
                 ),
             )));
         }
     }
+    let requested_task_id = q.task_id.clone();
     let service = Arc::clone(&state.service);
     let mut resp =
         run_blocking(move || service.taint_state(q.agent_id.as_deref(), q.task_id.as_deref()))
             .await?;
-    if is_scoped {
-        // Prevent cross-tenant leakage of global object counts and unrelated task alerts.
-        let own_tasks: HashSet<String> = resp
-            .principals
+    if let Some(ref bound) = scoped_identity {
+        // Filter strictly on structured `(agent_id, workspace_id, task_id)` keys to prevent
+        // cross-tenant leakage even when two principals share a task ID. Fall back to exact
+        // legacy agent-token parsing only for legacy persisted records lacking structured keys.
+        resp.structured_alerts.retain(|alert| {
+            if alert.has_structured_scope() {
+                let agent_ok = alert.agent_id.as_deref() == Some(bound.agent_id.as_str());
+                let ws_ok = alert
+                    .workspace_id
+                    .as_deref()
+                    .is_none_or(|ws| ws == bound.group_id.as_str());
+                let task_ok = requested_task_id
+                    .as_deref()
+                    .is_none_or(|tid| alert.task_id.as_deref() == Some(tid));
+                agent_ok && ws_ok && task_ok
+            } else {
+                legacy_alert_matches_exact_agent(&alert.message, &bound.agent_id)
+            }
+        });
+        resp.alerts = resp
+            .structured_alerts
             .iter()
-            .map(|p| format!("'{}'", p.task_id))
+            .map(|a| a.message.clone())
             .collect();
-        resp.alerts
-            .retain(|alert| own_tasks.iter().any(|quoted| alert.contains(quoted)));
         resp.object_count = 0;
     }
     Ok(Json(resp))
@@ -1244,7 +2212,9 @@ mod tests {
     use super::*;
     use crate::engine::RetentionConfig;
     use crate::pdp::PdpConfig;
-    use crate::test_helpers::fs_read_event_json;
+    use crate::test_helpers::{
+        TEST_AGENT_KEY_PREFIX, fs_read_event_json, test_admin_key, test_agent_key, test_bearer,
+    };
     use dbox_proto::{KIND_REQUEST, KIND_RESPONSE};
 
     const ALLOW_READ_POLICY: &str = r#"
@@ -1406,11 +2376,14 @@ permit (principal, action == Box::Action::"fs:read", resource);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bearer_auth_enforces_admin_and_node_tokens_while_health_stays_open() {
+    async fn bearer_auth_enforces_admin_and_agent_keys_while_health_stays_open() {
         let auth = AuthConfig {
             admin_token: Some("adm-secret".to_string()),
-            node_token: Some("nod-secret".to_string()),
-            scoped_tokens: Vec::new(),
+            scoped_tokens: vec![ScopedToken {
+                token: "agt-secret".to_string(),
+                agent_id: "agent-a".to_string(),
+                group_id: "group-1".to_string(),
+            }],
         };
         let (addr, handle) = spawn_router(build_router_with_auth(open_test_service(), auth)).await;
 
@@ -1453,7 +2426,7 @@ permit (principal, action == Box::Action::"fs:read", resource);
             "/v1/policies",
             &[
                 ("Content-Type", "application/json"),
-                ("Authorization", "Bearer nod-secret"),
+                ("Authorization", "Bearer agt-secret"),
             ],
             &policy_body,
         )
@@ -1487,7 +2460,7 @@ permit (principal, action == Box::Action::"fs:read", resource);
         assert_eq!(status, 401);
         assert_eq!(body["error"]["code"], ERR_UNAUTHORIZED);
 
-        // Node-scoped endpoints accept both node_token and admin_token, reject missing (401) or wrong (403).
+        // Agent-scoped endpoints accept both Agent Key and Admin Key, reject missing (401) or wrong (403).
         let decide_body = serde_json::to_vec(&DecideRequest::new(fs_read_event_json(
             "agent-a",
             "group-1",
@@ -1542,12 +2515,12 @@ permit (principal, action == Box::Action::"fs:read", resource);
                 path,
                 &[
                     ("Content-Type", "application/json"),
-                    ("Authorization", "Bearer nod-secret"),
+                    ("Authorization", "Bearer agt-secret"),
                 ],
                 payload,
             )
             .await;
-            assert_eq!(status, 200, "{method} {path} with node token");
+            assert_eq!(status, 200, "{method} {path} with agent key");
 
             let (status, _) = send_http(
                 addr,
@@ -1560,7 +2533,7 @@ permit (principal, action == Box::Action::"fs:read", resource);
                 payload,
             )
             .await;
-            assert_eq!(status, 200, "{method} {path} with admin token");
+            assert_eq!(status, 200, "{method} {path} with admin key");
         }
 
         handle.abort();
@@ -1570,7 +2543,6 @@ permit (principal, action == Box::Action::"fs:read", resource);
     async fn admin_token_alone_protects_node_endpoints_while_health_stays_open() {
         let auth = AuthConfig {
             admin_token: Some("adm-only-secret".to_string()),
-            node_token: None,
             scoped_tokens: Vec::new(),
         };
         let (addr, handle) = spawn_router(build_router_with_auth(open_test_service(), auth)).await;
@@ -1653,7 +2625,6 @@ permit (principal, action == Box::Action::"fs:read", resource);
         assert!(
             AuthConfig {
                 admin_token: Some("adm-secret".to_string()),
-                node_token: Some("nod-secret".to_string()),
                 scoped_tokens: vec![
                     ScopedToken {
                         token: "tok-a".to_string(),
@@ -1672,15 +2643,9 @@ permit (principal, action == Box::Action::"fs:read", resource);
         );
 
         let invalid_configs = [
-            // B3: node_token or scoped_tokens without admin_token.
+            // Agent keys without an admin key.
             AuthConfig {
                 admin_token: None,
-                node_token: Some("nod-secret".to_string()),
-                scoped_tokens: Vec::new(),
-            },
-            AuthConfig {
-                admin_token: None,
-                node_token: None,
                 scoped_tokens: vec![ScopedToken {
                     token: "tok-a".to_string(),
                     agent_id: "agent-a".to_string(),
@@ -1690,22 +2655,14 @@ permit (principal, action == Box::Action::"fs:read", resource);
             // Empty or invalid token secrets.
             AuthConfig {
                 admin_token: Some(String::new()),
-                node_token: None,
                 scoped_tokens: Vec::new(),
             },
             AuthConfig {
                 admin_token: Some("adm secret".to_string()),
-                node_token: None,
                 scoped_tokens: Vec::new(),
             },
             AuthConfig {
                 admin_token: Some("adm-secret".to_string()),
-                node_token: Some("nod\nsecret".to_string()),
-                scoped_tokens: Vec::new(),
-            },
-            AuthConfig {
-                admin_token: Some("adm-secret".to_string()),
-                node_token: None,
                 scoped_tokens: vec![ScopedToken {
                     token: "tok\tbad".to_string(),
                     agent_id: "agent-a".to_string(),
@@ -1715,7 +2672,6 @@ permit (principal, action == Box::Action::"fs:read", resource);
             // Empty or invalid scoped identities.
             AuthConfig {
                 admin_token: Some("adm-secret".to_string()),
-                node_token: None,
                 scoped_tokens: vec![ScopedToken {
                     token: "tok-a".to_string(),
                     agent_id: "   ".to_string(),
@@ -1724,7 +2680,6 @@ permit (principal, action == Box::Action::"fs:read", resource);
             },
             AuthConfig {
                 admin_token: Some("adm-secret".to_string()),
-                node_token: None,
                 scoped_tokens: vec![ScopedToken {
                     token: "tok-a".to_string(),
                     agent_id: "agent-a".to_string(),
@@ -1733,7 +2688,6 @@ permit (principal, action == Box::Action::"fs:read", resource);
             },
             AuthConfig {
                 admin_token: Some("adm-secret".to_string()),
-                node_token: None,
                 scoped_tokens: vec![ScopedToken {
                     token: "tok-a".to_string(),
                     agent_id: "agent a".to_string(),
@@ -1742,7 +2696,6 @@ permit (principal, action == Box::Action::"fs:read", resource);
             },
             AuthConfig {
                 admin_token: Some("adm-secret".to_string()),
-                node_token: None,
                 scoped_tokens: vec![ScopedToken {
                     token: "tok-a".to_string(),
                     agent_id: "agent-a".to_string(),
@@ -1752,7 +2705,6 @@ permit (principal, action == Box::Action::"fs:read", resource);
             // Duplicate or colliding tokens.
             AuthConfig {
                 admin_token: Some("adm-secret".to_string()),
-                node_token: None,
                 scoped_tokens: vec![
                     ScopedToken {
                         token: "dup-tok".to_string(),
@@ -1768,18 +2720,8 @@ permit (principal, action == Box::Action::"fs:read", resource);
             },
             AuthConfig {
                 admin_token: Some("adm-secret".to_string()),
-                node_token: None,
                 scoped_tokens: vec![ScopedToken {
                     token: "adm-secret".to_string(),
-                    agent_id: "agent-a".to_string(),
-                    group_id: "group-a".to_string(),
-                }],
-            },
-            AuthConfig {
-                admin_token: Some("adm-secret".to_string()),
-                node_token: Some("nod-secret".to_string()),
-                scoped_tokens: vec![ScopedToken {
-                    token: "nod-secret".to_string(),
                     agent_id: "agent-a".to_string(),
                     group_id: "group-a".to_string(),
                 }],
@@ -1799,7 +2741,6 @@ permit (principal, action == Box::Action::"fs:read", resource);
         assert!(
             AuthConfig {
                 admin_token: Some("!adm~123".to_string()),
-                node_token: Some("!nod~456".to_string()),
                 scoped_tokens: vec![ScopedToken {
                     token: "!tok~789".to_string(),
                     agent_id: "agent-a".to_string(),
@@ -1813,7 +2754,6 @@ permit (principal, action == Box::Action::"fs:read", resource);
         for bad in ["tok-中文", "tok\u{00a0}", "tok-é", "tok\x7f"] {
             let bad_admin = AuthConfig {
                 admin_token: Some(bad.to_string()),
-                node_token: None,
                 scoped_tokens: Vec::new(),
             };
             assert!(
@@ -1821,19 +2761,8 @@ permit (principal, action == Box::Action::"fs:read", resource);
                 "expected admin_token {bad:?} to fail validation"
             );
 
-            let bad_node = AuthConfig {
-                admin_token: Some("adm-secret".to_string()),
-                node_token: Some(bad.to_string()),
-                scoped_tokens: Vec::new(),
-            };
-            assert!(
-                bad_node.validate().is_err(),
-                "expected node_token {bad:?} to fail validation"
-            );
-
             let bad_scoped = AuthConfig {
                 admin_token: Some("adm-secret".to_string()),
-                node_token: None,
                 scoped_tokens: vec![ScopedToken {
                     token: bad.to_string(),
                     agent_id: "agent-a".to_string(),
@@ -1875,75 +2804,56 @@ permit (principal, action == Box::Action::"fs:read", resource);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn put_policies_returns_403_when_node_or_scoped_tokens_configured_without_admin() {
+    async fn put_policies_returns_403_when_scoped_tokens_configured_without_admin() {
         let policy_body = serde_json::to_vec(&PutPoliciesRequest::new(
             "@id(\"allow_all\") permit (principal, action, resource);",
         ))
         .expect("serialize policy req");
 
-        let cases = [
-            (
-                AuthConfig {
-                    admin_token: None,
-                    node_token: Some("nod-only-secret".to_string()),
-                    scoped_tokens: Vec::new(),
-                },
-                "nod-only-secret",
-            ),
-            (
-                AuthConfig {
-                    admin_token: None,
-                    node_token: None,
-                    scoped_tokens: vec![ScopedToken {
-                        token: "scoped-only-secret".to_string(),
-                        agent_id: "agent-a".to_string(),
-                        group_id: "group-a".to_string(),
-                    }],
-                },
-                "scoped-only-secret",
-            ),
-        ];
+        let auth = AuthConfig {
+            admin_token: None,
+            scoped_tokens: vec![ScopedToken {
+                token: "scoped-only-secret".to_string(),
+                agent_id: "agent-a".to_string(),
+                group_id: "group-a".to_string(),
+            }],
+        };
+        assert!(auth.validate().is_err());
+        let (addr, handle) =
+            spawn_router(build_router_with_auth(open_test_service(), auth)).await;
 
-        for (auth, token) in cases {
-            assert!(auth.validate().is_err());
-            let (addr, handle) =
-                spawn_router(build_router_with_auth(open_test_service(), auth)).await;
+        let (status, body) = send_http(
+            addr,
+            "PUT",
+            "/v1/policies",
+            &[("Content-Type", "application/json")],
+            &policy_body,
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(body["error"]["code"], ERR_FORBIDDEN);
 
-            let (status, body) = send_http(
-                addr,
-                "PUT",
-                "/v1/policies",
-                &[("Content-Type", "application/json")],
-                &policy_body,
-            )
-            .await;
-            assert_eq!(status, 403);
-            assert_eq!(body["error"]["code"], ERR_FORBIDDEN);
+        let (status, body) = send_http(
+            addr,
+            "PUT",
+            "/v1/policies",
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", "Bearer scoped-only-secret"),
+            ],
+            &policy_body,
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(body["error"]["code"], ERR_FORBIDDEN);
 
-            let auth_header = format!("Bearer {token}");
-            let (status, body) = send_http(
-                addr,
-                "PUT",
-                "/v1/policies",
-                &[
-                    ("Content-Type", "application/json"),
-                    ("Authorization", auth_header.as_str()),
-                ],
-                &policy_body,
-            )
-            .await;
-            assert_eq!(status, 403);
-            assert_eq!(body["error"]["code"], ERR_FORBIDDEN);
-
-            handle.abort();
-        }
+        handle.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn scoped_tokens_bind_identity_on_decide_record_events_and_deny_admin() {
         let auth = AuthConfig {
             admin_token: Some("adm-secret".to_string()),
-            node_token: None,
             scoped_tokens: vec![
                 ScopedToken {
                     token: "tok-agent-a".to_string(),
@@ -2187,9 +3097,10 @@ permit (principal, action == Box::Action::"fs:read", resource);
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn security_management_endpoints_enforce_auth_and_scoping() {
-        let ifc_cfg =
-            crate::pdp::parse_ifc_config_toml(include_str!("../../../examples/ifc_config.toml"))
-                .expect("parse example ifc config");
+        let reg_cfg = crate::pdp::parse_registry_config_toml(include_str!(
+            "../../../deploy/dbox-server/registry.toml"
+        ))
+        .expect("parse deploy registry config");
         let deleg_cfg = crate::deleg::DelegationConfig::with_key(
             "k1",
             b"http-test-deleg-key-0123456789".to_vec(),
@@ -2200,7 +3111,7 @@ permit (principal, action == Box::Action::"fs:read", resource);
                 PdpConfig {
                     db_path: None,
                     initial_policy: Some(
-                        include_str!("../../../examples/delegation_and_ifc.dw").to_string(),
+                        include_str!("../../../examples/standalone-policy.dw").to_string(),
                     ),
                     override_policy: false,
                     retention: RetentionConfig::default(),
@@ -2209,8 +3120,9 @@ permit (principal, action == Box::Action::"fs:read", resource);
                 crate::pdp::RuntimeOptions::default(),
                 crate::pdp::SecurityConfig {
                     delegation: Some(deleg_cfg),
-                    ifc: Some(ifc_cfg),
-                    approval_key: None,
+                    registry: Some(reg_cfg),
+                    ifc_enabled: true,
+                    ..crate::pdp::SecurityConfig::default()
                 },
             )
             .expect("open security PDP"),
@@ -2218,7 +3130,6 @@ permit (principal, action == Box::Action::"fs:read", resource);
 
         let auth = AuthConfig {
             admin_token: Some("adm-sec".to_string()),
-            node_token: Some("nod-sec".to_string()),
             scoped_tokens: vec![
                 ScopedToken {
                     token: "tok-a".to_string(),
@@ -2256,7 +3167,7 @@ permit (principal, action == Box::Action::"fs:read", resource);
         })
         .unwrap();
 
-        // Admin-only routes reject node/scoped tokens with 403 and accept admin token.
+        // Admin-only routes reject scoped keys with 403 and accept admin key.
         let (status, _) = send_http(
             addr,
             "POST",
@@ -2282,13 +3193,16 @@ permit (principal, action == Box::Action::"fs:read", resource);
         )
         .await;
         assert_eq!(status, 200);
-        let root_token = root_json["token"].as_str().unwrap().to_string();
+        let root_token = root_json["delegation_permit"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         // Decide with envelope over HTTP returns taint_version & delegation_task_id.
         let decide_body = serde_json::to_vec(&DecideRequest::with_envelope(
             fs_read_event_json("agent-a", "g1", KIND_REQUEST, "h-1", "~/proj/.env"),
             dbox_proto::RequestEnvelope {
-                delegation: Some(root_token),
+                delegation_permit: Some(root_token),
                 task_id: Some("task-http-1".to_string()),
                 ..Default::default()
             },
@@ -2334,15 +3248,18 @@ permit (principal, action == Box::Action::"fs:read", resource);
         assert_eq!(state_a["principal_count"], 1);
         assert_eq!(state_a["principals"][0]["agent_id"], "agent-a");
 
-        // POST /v1/taint/declassify: scoped redactor succeeds; self-declassify by agent-a rejected.
+        // POST /v1/taint/declassify: direct env-redactor succeeds; self-declassify by agent-a rejected.
         let declass_body = serde_json::to_vec(&DeclassifyRequest {
             object_id: "obj-http".to_string(),
+            object_version: None,
+            workspace_id: None,
             content_sha256: "0123456789abcdef".to_string(),
-            from_label: dbox_proto::TaintLabel::from_tags(["secret:env"], Vec::<&str>::new()),
-            to_label: dbox_proto::TaintLabel::from_tags(["public"], Vec::<&str>::new()),
+            from_label: dbox_proto::TaintLabel::from_tags(["secret:env:prod"], Vec::<&str>::new()),
+            to_label: dbox_proto::TaintLabel::empty(),
             requester: "agent-a".to_string(),
             reason: "redacted".to_string(),
-            approval_token: None,
+            release_approval: None,
+            delegation_permit: None,
         })
         .unwrap();
         let (status, body) = send_http(
@@ -2359,7 +3276,8 @@ permit (principal, action == Box::Action::"fs:read", resource);
         assert_eq!(status, 403);
         assert_eq!(body["error"]["code"], error_code::DECLASSIFY_FORBIDDEN);
 
-        let (status, dec_ok) = send_http(
+        // Non-ambient `redactor` without a delegation permit MUST fail closed with 403 DELEGATION_INVALID.
+        let (status, dec_missing_deleg) = send_http(
             addr,
             "POST",
             "/v1/taint/declassify",
@@ -2370,12 +3288,80 @@ permit (principal, action == Box::Action::"fs:read", resource);
             &declass_body,
         )
         .await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            dec_missing_deleg["error"]["code"],
+            error_code::DELEGATION_INVALID
+        );
+
+        // Issue a delegation permit for `redactor` covering `taint:declassify` and retry.
+        let red_root_body = serde_json::to_vec(&IssueDelegationRequest {
+            origin: "redactor".to_string(),
+            origin_group: Some("sys".to_string()),
+            task_id: "task-red-declass".to_string(),
+            to_agent: "redactor".to_string(),
+            to_group: "sys".to_string(),
+            scopes: vec!["taint:declassify".to_string()],
+            max_hops: 1,
+            max_fanout: 1,
+            max_total: 2,
+            ttl_secs: 600,
+            redelegate: false,
+            cross_group_allowed: false,
+            clearance: vec!["secret:env:*".to_string()],
+        })
+        .unwrap();
+        let (status, red_root_json) = send_http(
+            addr,
+            "POST",
+            "/v1/delegate/root",
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", "Bearer adm-sec"),
+            ],
+            &red_root_body,
+        )
+        .await;
         assert_eq!(status, 200);
+        let red_permit = red_root_json["delegation_permit"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let declass_with_permit = serde_json::to_vec(&DeclassifyRequest {
+            object_id: "obj-http".to_string(),
+            object_version: None,
+            workspace_id: None,
+            content_sha256: "0123456789abcdef".to_string(),
+            from_label: dbox_proto::TaintLabel::from_tags(["secret:env:prod"], Vec::<&str>::new()),
+            to_label: dbox_proto::TaintLabel::empty(),
+            requester: "agent-a".to_string(),
+            reason: "redacted".to_string(),
+            release_approval: None,
+            delegation_permit: Some(red_permit),
+        })
+        .unwrap();
+        let (status, dec_ok) = send_http(
+            addr,
+            "POST",
+            "/v1/taint/declassify",
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", "Bearer tok-red"),
+            ],
+            &declass_with_permit,
+        )
+        .await;
+        assert_eq!(status, 200, "env-redactor declassify failed: {dec_ok}");
         assert_eq!(dec_ok["object_id"], "obj-http");
 
-        // POST /v1/taint/approval (AdminAuth) + POST /v1/taint/endorse (NodeAuth).
+        // POST /v1/approvals (AdminAuth) + compat POST /v1/taint/approval + POST /v1/taint/endorse.
         let appr_body = serde_json::to_vec(&IssueApprovalRequest {
             object_id: "obj-end".to_string(),
+            action: Some(dbox_proto::ACTION_TAINT_ENDORSE.to_string()),
+            workspace_id: None,
+            object_version: None,
+            from_label: None,
             content_sha256: "fedcba9876543210".to_string(),
             to_label: dbox_proto::TaintLabel::empty(),
             requester: None,
@@ -2385,7 +3371,7 @@ permit (principal, action == Box::Action::"fs:read", resource);
         let (status, _) = send_http(
             addr,
             "POST",
-            "/v1/taint/approval",
+            "/v1/approvals",
             &[
                 ("Content-Type", "application/json"),
                 ("Authorization", "Bearer tok-red"),
@@ -2407,14 +3393,24 @@ permit (principal, action == Box::Action::"fs:read", resource);
         )
         .await;
         assert_eq!(status, 200);
+        assert!(appr_json["release_approval"].is_string());
+        assert_eq!(appr_json["release_approval"], appr_json["approval_token"]);
 
         let endorse_body = serde_json::to_vec(&EndorseRequest {
             object_id: "obj-end".to_string(),
+            object_version: None,
+            workspace_id: None,
             content_sha256: "fedcba9876543210".to_string(),
             remove_defects: vec!["untrusted:web".to_string()],
             requester: "agent-b".to_string(),
             reason: "human verified".to_string(),
-            approval_token: Some(appr_json["approval_token"].as_str().unwrap().to_string()),
+            release_approval: Some(
+                appr_json["release_approval"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            ),
+            delegation_permit: None,
         })
         .unwrap();
         let (status, end_json) = send_http(
@@ -2428,7 +3424,7 @@ permit (principal, action == Box::Action::"fs:read", resource);
             &endorse_body,
         )
         .await;
-        assert_eq!(status, 200);
+        assert_eq!(status, 200, "endorse failed: {end_json}");
         assert_eq!(end_json["object_id"], "obj-end");
 
         // POST /v1/agent/{agent_id}/epoch and POST /v1/task/{task_id}/close (AdminAuth).
@@ -2467,7 +3463,7 @@ permit (principal, action == Box::Action::"fs:read", resource);
             addr,
             "POST",
             "/v1/task/task-http-1/close",
-            &[("Authorization", "Bearer nod-sec")],
+            &[("Authorization", "Bearer tok-a")],
             b"{}",
         )
         .await;
@@ -2488,27 +3484,36 @@ permit (principal, action == Box::Action::"fs:read", resource);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn http_unrestricted_node_token_cannot_use_message_declass_override() {
+    async fn http_message_declass_override_caller_matrix_across_decide_and_record() {
         let policy = r#"
 @id("allow_fs")
 permit (principal, action == Box::Action::"fs:read", resource);
 @id("allow_msg")
 permit (principal, action == Box::Action::"agent:message", resource);
+@id("forbid_conf_msg")
+forbid (principal, action == Box::Action::"agent:message", resource)
+when {
+    context has dbox &&
+    !context.dbox.payload_conf_classes.isEmpty()
+};
+@id("allow_declass_approval")
+permit (principal, action == Box::Action::"taint:declassify", resource)
+when {
+    context has dbox &&
+    context.dbox has transition &&
+    context.dbox.transition.provenance_clean &&
+    context.dbox.transition.approval_verified
+};
 "#;
-        let ifc = dbox_proto::IfcConfig {
-            sources: vec![dbox_proto::SourceRule {
-                match_spec: "fs:read:path=**/.env".to_string(),
-                conf: vec!["secret:env".to_string()],
-                integ: vec![],
-                meta_conf: vec![],
-            }],
-            sinks: vec![dbox_proto::SinkRule {
-                match_spec: "agent:message".to_string(),
-                clear: vec!["public".to_string()],
-                tol: vec![],
-            }],
-            ..dbox_proto::IfcConfig::default()
-        };
+        let reg = dbox_proto::RegistryConfig::from_toml_str(
+            r#"
+[[resources]]
+id = "env-files"
+match = ["fs:**/.env"]
+tags = ["secret:env:prod"]
+"#,
+        )
+        .expect("parse test registry");
         let svc = Arc::new(
             PdpService::open_with_security(
                 PdpConfig {
@@ -2518,24 +3523,32 @@ permit (principal, action == Box::Action::"agent:message", resource);
                 crate::pdp::RuntimeOptions::default(),
                 crate::pdp::SecurityConfig {
                     delegation: None,
-                    ifc: Some(ifc),
-                    approval_key: Some(b"http-f09-approval-key".to_vec()),
+                    registry: Some(reg),
+                    ifc_enabled: true,
+                    approval_key: Some(b"http-msg-approval-key".to_vec()),
+                    ..crate::pdp::SecurityConfig::default()
                 },
             )
             .expect("open service"),
         );
         let auth = AuthConfig {
-            admin_token: Some("adm-f09".to_string()),
-            node_token: Some("nod-f09".to_string()),
-            scoped_tokens: vec![ScopedToken {
-                token: "tok-a".to_string(),
-                agent_id: "agent-a".to_string(),
-                group_id: "g1".to_string(),
-            }],
+            admin_token: Some("adm-msg".to_string()),
+            scoped_tokens: vec![
+                ScopedToken {
+                    token: "tok-a".to_string(),
+                    agent_id: "agent-a".to_string(),
+                    group_id: "g1".to_string(),
+                },
+                ScopedToken {
+                    token: "tok-other".to_string(),
+                    agent_id: "agent-other".to_string(),
+                    group_id: "g1".to_string(),
+                },
+            ],
         };
         let (addr, handle) = spawn_router(build_router_with_auth(Arc::clone(&svc), auth)).await;
 
-        // Taint agent-a with secret:env.
+        // Taint agent-a with secret:env:prod.
         let read_body = serde_json::to_vec(&DecideRequest::new(fs_read_event_json(
             "agent-a",
             "g1",
@@ -2557,13 +3570,17 @@ permit (principal, action == Box::Action::"agent:message", resource);
         .await;
         assert_eq!(status, 200);
 
-        // Admin approves message declassification to public.
+        // Admin approves message declassification to empty conf.
         let msg_sha = dbox_proto::sha256_hex(b"approved-public-msg");
         let appr = svc
             .issue_approval(IssueApprovalRequest {
-                object_id: "msg-http-f09".to_string(),
+                object_id: "msg-http-1".to_string(),
+                action: Some(dbox_proto::ACTION_TAINT_DECLASSIFY.to_string()),
+                workspace_id: None,
+                object_version: None,
+                from_label: None,
                 content_sha256: msg_sha.clone(),
-                to_label: dbox_proto::TaintLabel::from_tags(["public"], std::iter::empty::<&str>()),
+                to_label: dbox_proto::TaintLabel::empty(),
                 requester: Some("agent-a".to_string()),
                 ttl_secs: 60,
             })
@@ -2571,98 +3588,385 @@ permit (principal, action == Box::Action::"agent:message", resource);
         svc.declassify(
             None,
             DeclassifyRequest {
-                object_id: "msg-http-f09".to_string(),
+                object_id: "msg-http-1".to_string(),
+                object_version: None,
+                workspace_id: None,
                 content_sha256: msg_sha.clone(),
                 from_label: dbox_proto::TaintLabel::from_tags(
-                    ["secret:env"],
+                    ["secret:env:prod"],
                     std::iter::empty::<&str>(),
                 ),
-                to_label: dbox_proto::TaintLabel::from_tags(["public"], std::iter::empty::<&str>()),
+                to_label: dbox_proto::TaintLabel::empty(),
                 requester: "agent-a".to_string(),
                 reason: "approved".to_string(),
-                approval_token: Some(appr.approval_token),
+                release_approval: Some(appr.release_approval),
+                delegation_permit: None,
             },
         )
         .unwrap();
 
-        let msg_ev = dbox_proto::build_event(
-            &NodeIdentity::new("agent-a", "g1"),
-            dbox_proto::ACTION_AGENT_MESSAGE,
-            KIND_REQUEST,
-            "m-f09",
-            &[
-                (
-                    "from_agent",
-                    dogwood_language::Value::String("agent-a".to_string()),
-                ),
-                (
-                    "to_agent",
-                    dogwood_language::Value::String("agent-b".to_string()),
-                ),
-                (
-                    "to_group",
-                    dogwood_language::Value::String("g1".to_string()),
-                ),
-                (
-                    "task_id",
-                    dogwood_language::Value::String("default".to_string()),
-                ),
-                (
-                    "message_id",
-                    dogwood_language::Value::String("msg-http-f09".to_string()),
-                ),
-                (
-                    "content_sha256",
-                    dogwood_language::Value::String(msg_sha.clone()),
-                ),
-            ],
-            None,
-        );
+        let build_msg_event = |kind: &str, req_id: &str, to_agent: &str, sha: &str| {
+            dbox_proto::build_event(
+                &NodeIdentity::new("agent-a", "g1"),
+                dbox_proto::ACTION_AGENT_MESSAGE,
+                kind,
+                req_id,
+                &[
+                    (
+                        "from_agent",
+                        dogwood_language::Value::String("agent-a".to_string()),
+                    ),
+                    (
+                        "to_agent",
+                        dogwood_language::Value::String(to_agent.to_string()),
+                    ),
+                    (
+                        "to_group",
+                        dogwood_language::Value::String("g1".to_string()),
+                    ),
+                    (
+                        "task_id",
+                        dogwood_language::Value::String("default".to_string()),
+                    ),
+                    (
+                        "message_id",
+                        dogwood_language::Value::String("msg-http-1".to_string()),
+                    ),
+                    (
+                        "content_sha256",
+                        dogwood_language::Value::String(sha.to_string()),
+                    ),
+                ],
+                None,
+            )
+        };
+        let msg_ev = build_msg_event(KIND_REQUEST, "m-msg-1", "agent-b", &msg_sha);
         let msg_req = DecideRequest::with_envelope(
             dbox_proto::event_to_json(&msg_ev),
             dbox_proto::RequestEnvelope {
-                content_sha256: Some(msg_sha),
+                content_sha256: Some(msg_sha.clone()),
                 ..Default::default()
             },
         );
         let msg_body = serde_json::to_vec(&msg_req).unwrap();
 
-        // 1. Shared node_token (Unrestricted while auth enabled) MUST NOT get message declass conf override!
-        let (status, resp_unrestricted) = send_http(
+        let admin_hdrs = [
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer adm-msg"),
+        ];
+        let scoped_a_hdrs = [
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer tok-a"),
+        ];
+        let scoped_other_hdrs = [
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer tok-other"),
+        ];
+        let unauth_hdrs = [("Content-Type", "application/json")];
+
+        // 1. Unauthenticated caller against auth-enabled router is rejected 401 on decide & record.
+        let (st, _) = send_http(addr, "POST", "/v1/decide", &unauth_hdrs, &msg_body).await;
+        assert_eq!(st, 401);
+        let rec_approved_admin = serde_json::to_vec(&RecordRequest::with_envelope(
+            dbox_proto::event_to_json(&build_msg_event(
+                KIND_RESPONSE,
+                "m-rec-admin",
+                "agent-b",
+                &msg_sha,
+            )),
+            dbox_proto::RequestEnvelope {
+                content_sha256: Some(msg_sha.clone()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let (st, _) = send_http(addr, "POST", "/v1/record", &unauth_hdrs, &rec_approved_admin).await;
+        assert_eq!(st, 401);
+
+        // 2. Admin Key applies approved digest override on BOTH /v1/decide and /v1/record,
+        //    leaving recipient `agent-b` clean of removed `secret:env:prod`.
+        let (status, resp_admin) =
+            send_http(addr, "POST", "/v1/decide", &admin_hdrs, &msg_body).await;
+        assert_eq!(status, 200);
+        assert_eq!(resp_admin["decision"], "allow");
+        let (status, _) =
+            send_http(addr, "POST", "/v1/record", &admin_hdrs, &rec_approved_admin).await;
+        assert_eq!(status, 200);
+        let state_b = svc.taint_state(Some("agent-b"), None).unwrap();
+        assert!(
+            state_b
+                .principals
+                .iter()
+                .all(|p| !p.label.conf.contains("secret:env:prod")),
+            "Admin /v1/record of approved message must not taint recipient with removed conf"
+        );
+
+        // 3. Scoped key for `agent-a` applies approved digest override on BOTH /v1/decide and
+        //    /v1/record, leaving recipient `agent-c` clean; impersonation by `agent-other` is 403.
+        let (status, resp_scoped) =
+            send_http(addr, "POST", "/v1/decide", &scoped_a_hdrs, &msg_body).await;
+        assert_eq!(status, 200);
+        assert_eq!(resp_scoped["decision"], "allow");
+        let rec_approved_scoped = serde_json::to_vec(&RecordRequest::with_envelope(
+            dbox_proto::event_to_json(&build_msg_event(
+                KIND_RESPONSE,
+                "m-rec-scoped",
+                "agent-c",
+                &msg_sha,
+            )),
+            dbox_proto::RequestEnvelope {
+                content_sha256: Some(msg_sha.clone()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let (status, _) = send_http(
             addr,
             "POST",
-            "/v1/decide",
-            &[
-                ("Content-Type", "application/json"),
-                ("Authorization", "Bearer nod-f09"),
-            ],
-            &msg_body,
+            "/v1/record",
+            &scoped_a_hdrs,
+            &rec_approved_scoped,
         )
         .await;
         assert_eq!(status, 200);
-        assert_eq!(
-            resp_unrestricted["decision"], "deny",
-            "shared node_token must not apply message declassification conf override"
+        let state_c = svc.taint_state(Some("agent-c"), None).unwrap();
+        assert!(
+            state_c
+                .principals
+                .iter()
+                .all(|p| !p.label.conf.contains("secret:env:prod")),
+            "Scoped /v1/record of approved message must not taint recipient with removed conf"
         );
 
-        // 2. Scoped token for agent-a IS permitted to apply the approved message declassification.
-        let (status, resp_scoped) = send_http(
+        let (st_imp_dec, _) =
+            send_http(addr, "POST", "/v1/decide", &scoped_other_hdrs, &msg_body).await;
+        assert_eq!(st_imp_dec, 403);
+        let (st_imp_rec, _) = send_http(
             addr,
             "POST",
-            "/v1/decide",
-            &[
-                ("Content-Type", "application/json"),
-                ("Authorization", "Bearer tok-a"),
-            ],
-            &msg_body,
+            "/v1/record",
+            &scoped_other_hdrs,
+            &rec_approved_scoped,
         )
         .await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            resp_scoped["decision"], "allow",
-            "scoped caller must still be allowed to send approved declassified A2A message"
+        assert_eq!(st_imp_rec, 403);
+
+        // 4. Unapproved digest is denied on /v1/decide for BOTH Admin and Scoped callers.
+        let unapproved_sha = dbox_proto::sha256_hex(b"unapproved-secret-msg");
+        let unapproved_dec = serde_json::to_vec(&DecideRequest::with_envelope(
+            dbox_proto::event_to_json(&build_msg_event(
+                KIND_REQUEST,
+                "m-unappr-dec",
+                "agent-d",
+                &unapproved_sha,
+            )),
+            dbox_proto::RequestEnvelope {
+                content_sha256: Some(unapproved_sha.clone()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let (st, unappr_admin) =
+            send_http(addr, "POST", "/v1/decide", &admin_hdrs, &unapproved_dec).await;
+        assert_eq!(st, 200);
+        assert_eq!(unappr_admin["decision"], "deny");
+        let (st, unappr_scoped) =
+            send_http(addr, "POST", "/v1/decide", &scoped_a_hdrs, &unapproved_dec).await;
+        assert_eq!(st, 200);
+        assert_eq!(unappr_scoped["decision"], "deny");
+
+        // 5. Auth-disabled router (`CallerIdentity::Unauthenticated`) allows approved override on
+        //    both /v1/decide and /v1/record without tainting recipient `agent-e`.
+        let (open_addr, open_handle) = spawn_router(build_router(Arc::clone(&svc))).await;
+        let (st, open_dec) =
+            send_http(open_addr, "POST", "/v1/decide", &unauth_hdrs, &msg_body).await;
+        assert_eq!(st, 200);
+        assert_eq!(open_dec["decision"], "allow");
+        let open_rec = serde_json::to_vec(&RecordRequest::with_envelope(
+            dbox_proto::event_to_json(&build_msg_event(
+                KIND_RESPONSE,
+                "m-rec-open",
+                "agent-e",
+                &msg_sha,
+            )),
+            dbox_proto::RequestEnvelope {
+                content_sha256: Some(msg_sha.clone()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let (st, _) = send_http(open_addr, "POST", "/v1/record", &unauth_hdrs, &open_rec).await;
+        assert_eq!(st, 200);
+        let state_e = svc.taint_state(Some("agent-e"), None).unwrap();
+        assert!(
+            state_e
+                .principals
+                .iter()
+                .all(|p| !p.label.conf.contains("secret:env:prod")),
+            "auth-disabled /v1/record of approved message must preserve override semantics"
         );
 
+        // 6. Exercise `/v1/record` propagation directly (`defer_taint_to_record_only = true`) across
+        //    Admin, Scoped, and Unauthenticated callers: approved digest stays clean while
+        //    unapproved digest propagates sender confidentiality to recipient on `/v1/record`.
+        let rec_svc = Arc::new(
+            PdpService::open_with_security(
+                PdpConfig {
+                    initial_policy: Some(policy.to_string()),
+                    ..PdpConfig::default()
+                },
+                crate::pdp::RuntimeOptions {
+                    bench_options: crate::pdp::SecurityBenchOptions {
+                        defer_taint_to_record_only: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                crate::pdp::SecurityConfig {
+                    delegation: None,
+                    registry: Some(
+                        dbox_proto::RegistryConfig::from_toml_str(
+                            r#"
+[[resources]]
+id = "env-files"
+match = ["fs:**/.env"]
+tags = ["secret:env:prod"]
+"#,
+                        )
+                        .unwrap(),
+                    ),
+                    ifc_enabled: true,
+                    approval_key: Some(b"http-msg-approval-key".to_vec()),
+                    ..crate::pdp::SecurityConfig::default()
+                },
+            )
+            .expect("open record-mode service"),
+        );
+        let rec_auth = AuthConfig {
+            admin_token: Some("adm-msg".to_string()),
+            scoped_tokens: vec![ScopedToken {
+                token: "tok-a".to_string(),
+                agent_id: "agent-a".to_string(),
+                group_id: "g1".to_string(),
+            }],
+        };
+        let (rec_addr, rec_handle) =
+            spawn_router(build_router_with_auth(Arc::clone(&rec_svc), rec_auth)).await;
+        let (rec_open_addr, rec_open_handle) = spawn_router(build_router(Arc::clone(&rec_svc))).await;
+
+        let read_resp = serde_json::to_vec(&RecordRequest::new(fs_read_event_json(
+            "agent-a",
+            "g1",
+            KIND_RESPONSE,
+            "r-env-rec",
+            "/proj/.env",
+        )))
+        .unwrap();
+        assert_eq!(
+            send_http(rec_addr, "POST", "/v1/record", &scoped_a_hdrs, &read_resp)
+                .await
+                .0,
+            200
+        );
+        let rec_appr = rec_svc
+            .issue_approval(IssueApprovalRequest {
+                object_id: "msg-http-1".to_string(),
+                action: Some(dbox_proto::ACTION_TAINT_DECLASSIFY.to_string()),
+                workspace_id: None,
+                object_version: None,
+                from_label: None,
+                content_sha256: msg_sha.clone(),
+                to_label: dbox_proto::TaintLabel::empty(),
+                requester: Some("agent-a".to_string()),
+                ttl_secs: 60,
+            })
+            .unwrap();
+        rec_svc
+            .declassify(
+                None,
+                DeclassifyRequest {
+                    object_id: "msg-http-1".to_string(),
+                    object_version: None,
+                    workspace_id: None,
+                    content_sha256: msg_sha.clone(),
+                    from_label: dbox_proto::TaintLabel::from_tags(
+                        ["secret:env:prod"],
+                        std::iter::empty::<&str>(),
+                    ),
+                    to_label: dbox_proto::TaintLabel::empty(),
+                    requester: "agent-a".to_string(),
+                    reason: "approved-rec-mode".to_string(),
+                    release_approval: Some(rec_appr.release_approval),
+                    delegation_permit: None,
+                },
+            )
+            .unwrap();
+
+        for (target_addr, hdrs, req_id, recipient) in [
+            (rec_addr, admin_hdrs.as_slice(), "rm-admin", "rec-admin"),
+            (rec_addr, scoped_a_hdrs.as_slice(), "rm-scoped", "rec-scoped"),
+            (rec_open_addr, unauth_hdrs.as_slice(), "rm-open", "rec-open"),
+        ] {
+            let body = serde_json::to_vec(&RecordRequest::with_envelope(
+                dbox_proto::event_to_json(&build_msg_event(
+                    KIND_RESPONSE,
+                    req_id,
+                    recipient,
+                    &msg_sha,
+                )),
+                dbox_proto::RequestEnvelope {
+                    content_sha256: Some(msg_sha.clone()),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                send_http(target_addr, "POST", "/v1/record", hdrs, &body)
+                    .await
+                    .0,
+                200
+            );
+            let st_rec = rec_svc.taint_state(Some(recipient), None).unwrap();
+            assert!(
+                st_rec
+                    .principals
+                    .iter()
+                    .all(|p| !p.label.conf.contains("secret:env:prod")),
+                "approved digest on /v1/record must keep {recipient} free of removed conf"
+            );
+        }
+
+        let unapproved_rec = serde_json::to_vec(&RecordRequest::with_envelope(
+            dbox_proto::event_to_json(&build_msg_event(
+                KIND_RESPONSE,
+                "rm-unappr",
+                "rec-unappr",
+                &unapproved_sha,
+            )),
+            dbox_proto::RequestEnvelope {
+                content_sha256: Some(unapproved_sha),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            send_http(rec_addr, "POST", "/v1/record", &scoped_a_hdrs, &unapproved_rec)
+                .await
+                .0,
+            200
+        );
+        let state_unappr = rec_svc.taint_state(Some("rec-unappr"), None).unwrap();
+        assert!(
+            state_unappr
+                .principals
+                .iter()
+                .any(|p| p.label.conf.contains("secret:env:prod")),
+            "unapproved digest must still taint recipient on /v1/record"
+        );
+
+        rec_open_handle.abort();
+        rec_handle.abort();
+        open_handle.abort();
         handle.abort();
     }
 
@@ -2690,17 +3994,15 @@ permit (principal, action == Box::Action::"http:request", resource);
                 crate::pdp::RuntimeOptions::default(),
                 crate::pdp::SecurityConfig {
                     delegation: Some(deleg_cfg),
-                    ifc: None,
-                    approval_key: None,
+                    ..crate::pdp::SecurityConfig::default()
                 },
             )
             .unwrap(),
         );
         let auth = AuthConfig {
-            admin_token: Some("adm-f11".to_string()),
-            node_token: Some("nod-f11".to_string()),
+            admin_token: Some("adm-risk".to_string()),
             scoped_tokens: vec![ScopedToken {
-                token: "tok-f11".to_string(),
+                token: "tok-risk".to_string(),
                 agent_id: "agent-r".to_string(),
                 group_id: "g1".to_string(),
             }],
@@ -2739,58 +4041,57 @@ permit (principal, action == Box::Action::"http:request", resource);
             dec.errors
         );
 
-        // Node token and scoped token MUST receive 403 on admin risk reset endpoint.
-        for tok in ["nod-f11", "tok-f11"] {
-            let (status, _) = send_http(
-                addr,
-                "POST",
-                "/v1/agent/agent-r/risk/reset",
-                &[("Authorization", &format!("Bearer {tok}"))],
-                b"",
-            )
-            .await;
-            assert_eq!(status, 403, "non-admin token {tok} must be forbidden");
-        }
+        // Scoped agent key MUST receive 403 on admin risk reset endpoint.
+        let (status, _) = send_http(
+            addr,
+            "POST",
+            "/v1/agent/agent-r/risk/reset",
+            &[("Authorization", "Bearer tok-risk")],
+            b"",
+        )
+        .await;
+        assert_eq!(status, 403, "non-admin key must be forbidden");
 
-        // Admin token clears the accumulated risk score and returns reset=true, then reset=false.
+        // Admin key clears the accumulated risk score and returns previous_risk=1 -> 0.
         let (status, body1) = send_http(
             addr,
             "POST",
             "/v1/agent/agent-r/risk/reset",
-            &[("Authorization", "Bearer adm-f11")],
+            &[("Authorization", "Bearer adm-risk")],
             b"",
         )
         .await;
         assert_eq!(status, 200);
         assert_eq!(body1["agent_id"], "agent-r");
-        assert_eq!(body1["reset"], true);
+        assert_eq!(body1["previous_risk"], 1);
+        assert_eq!(body1["risk"], 0);
 
         let (status, body2) = send_http(
             addr,
             "POST",
             "/v1/agent/agent-r/risk/reset",
-            &[("Authorization", "Bearer adm-f11")],
+            &[("Authorization", "Bearer adm-risk")],
             b"",
         )
         .await;
         assert_eq!(status, 200);
-        assert_eq!(body2["reset"], false);
+        assert_eq!(body2["previous_risk"], 0);
+        assert_eq!(body2["risk"], 0);
 
         handle.abort();
     }
 
     #[tokio::test]
     async fn metrics_endpoint_exposes_security_fastpath_and_mutating_counters_with_admin_auth() {
-        let ifc = dbox_proto::IfcConfig {
-            sources: vec![dbox_proto::SourceRule {
-                match_spec: "fs:read:path=**/.env".to_string(),
-                conf: vec!["secret:env".to_string()],
-                integ: vec![],
-                meta_conf: vec![],
-            }],
-            sinks: vec![],
-            ..dbox_proto::IfcConfig::default()
-        };
+        let reg = dbox_proto::RegistryConfig::from_toml_str(
+            r#"
+[[resources]]
+id = "env-files"
+match = ["fs:**/.env"]
+tags = ["secret:env:prod"]
+"#,
+        )
+        .expect("parse test registry");
         let service = Arc::new(
             PdpService::open_with_security(
                 PdpConfig {
@@ -2804,27 +4105,31 @@ permit (principal, action == Box::Action::"http:request", resource);
                 crate::RuntimeOptions::default(),
                 crate::SecurityConfig {
                     delegation: None,
-                    ifc: Some(ifc),
-                    approval_key: None,
+                    registry: Some(reg),
+                    ifc_enabled: true,
+                    ..crate::SecurityConfig::default()
                 },
             )
             .unwrap(),
         );
         let auth = AuthConfig {
             admin_token: Some("adm-metrics".to_string()),
-            node_token: Some("nod-metrics".to_string()),
-            scoped_tokens: Vec::new(),
+            scoped_tokens: vec![ScopedToken {
+                token: "agt-metrics".to_string(),
+                agent_id: "agent-m".to_string(),
+                group_id: "g1".to_string(),
+            }],
         };
         let (addr, handle) = spawn_router(build_router_with_auth(Arc::clone(&service), auth)).await;
 
-        // Unauthenticated -> 401; node token -> 403; admin token -> 200.
+        // Unauthenticated -> 401; agent key -> 403; admin key -> 200.
         let (st_unauth, _) = send_http(addr, "GET", "/v1/metrics", &[], b"").await;
         assert_eq!(st_unauth, 401);
         let (st_node, _) = send_http(
             addr,
             "GET",
             "/v1/metrics",
-            &[("Authorization", "Bearer nod-metrics")],
+            &[("Authorization", "Bearer agt-metrics")],
             b"",
         )
         .await;
@@ -2844,7 +4149,7 @@ permit (principal, action == Box::Action::"http:request", resource);
             "POST",
             "/v1/decide",
             &[
-                ("Authorization", "Bearer nod-metrics"),
+                ("Authorization", "Bearer agt-metrics"),
                 ("Content-Type", "application/json"),
             ],
             &clean_body,
@@ -2865,7 +4170,7 @@ permit (principal, action == Box::Action::"http:request", resource);
             "POST",
             "/v1/decide",
             &[
-                ("Authorization", "Bearer nod-metrics"),
+                ("Authorization", "Bearer agt-metrics"),
                 ("Content-Type", "application/json"),
             ],
             &secret_body,
@@ -2934,7 +4239,6 @@ when {
         );
         let auth = AuthConfig {
             admin_token: Some("adm-path-canon".into()),
-            node_token: None,
             scoped_tokens: vec![ScopedToken {
                 token: "nod-path-canon".into(),
                 agent_id: "agent-http".into(),
@@ -3023,6 +4327,1947 @@ when {
         .await;
         assert_eq!(st_rec, 400);
         assert_eq!(err_rec["error"]["code"], error_code::INVALID_EVENT_PAYLOAD);
+
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn layered_policy_roles_and_resource_group_routes_enforce_admin_auth_and_token_roles() {
+        let auth = AuthConfig {
+            admin_token: Some("adm-layered".to_string()),
+            scoped_tokens: vec![ScopedToken {
+                token: "agt-layered".to_string(),
+                agent_id: "agent-a".to_string(),
+                group_id: "g1".to_string(),
+            }],
+        };
+        let service = open_test_service();
+        let (addr, handle) =
+            spawn_router(build_router_with_auth(Arc::clone(&service), auth)).await;
+
+        // Every admin endpoint must reject unauthenticated (401) and agent-key (403) callers.
+        for (method, path) in [
+            ("GET", "/v1/policies/documents"),
+            ("GET", "/v1/policies/documents/default"),
+            ("GET", "/v1/roles"),
+            ("GET", "/v1/agents/agent-1/roles"),
+            ("GET", "/v1/resources/groups"),
+            ("GET", "/v1/resources/groups/missing"),
+            ("GET", "/v1/registry"),
+            ("GET", "/v1/verification/bundle"),
+        ] {
+            let (st_no_auth, body_no_auth) = send_http(addr, method, path, &[], b"").await;
+            assert_eq!(st_no_auth, 401, "{method} {path} without auth");
+            assert_eq!(body_no_auth["error"]["code"], ERR_UNAUTHORIZED);
+
+            let (st_node, body_node) = send_http(
+                addr,
+                method,
+                path,
+                &[("Authorization", "Bearer agt-layered")],
+                b"",
+            )
+            .await;
+            assert_eq!(st_node, 403, "{method} {path} with agent key");
+            assert_eq!(body_node["error"]["code"], ERR_FORBIDDEN);
+        }
+
+        let admin_json_headers = [
+            ("Authorization", "Bearer adm-layered"),
+            ("Content-Type", "application/json"),
+        ];
+
+        // Create role hierarchy: coder -> readonly (each bumps bundle generation).
+        let (st, _) = send_http(
+            addr,
+            "PUT",
+            "/v1/roles/readonly",
+            &admin_json_headers,
+            br#"{"description":"Read only","parent_roles":[]}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let (st, _) = send_http(
+            addr,
+            "PUT",
+            "/v1/roles/coder",
+            &admin_json_headers,
+            br#"{"description":"Coder","parent_roles":["readonly"]}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        // Assign `coder` to `agent-a` globally (generation = 3).
+        let (st, roles_resp) = send_http(
+            addr,
+            "PUT",
+            "/v1/agents/agent-a/roles",
+            &admin_json_headers,
+            br#"{"roles":["coder"],"group_id":null}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(roles_resp["global_roles"], serde_json::json!(["coder"]));
+
+        // Upsert role policy document requiring `Box::Role::"coder"` for shell:exec.
+        let doc_payload = serde_json::to_vec(&serde_json::json!({
+            "layer": "role",
+            "description": "Coder shell",
+            "enabled": true,
+            "priority": 10,
+            "source": "@id(\"coder_shell\")\npermit (principal in Box::Role::\"coder\", action == Box::Action::\"shell:exec\", resource);\n",
+            "expected_generation": 3
+        }))
+        .unwrap();
+        let (st, put_doc) = send_http(
+            addr,
+            "PUT",
+            "/v1/policies/documents/role-coder",
+            &admin_json_headers,
+            &doc_payload,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(put_doc["generation"], 4);
+        assert_eq!(put_doc["document"]["id"], "role-coder");
+
+        // Validate disabling the doc via POST /v1/policies/documents/validate.
+        let val_payload = serde_json::to_vec(&serde_json::json!({
+            "document_id": "role-coder",
+            "layer": "role",
+            "enabled": false,
+            "priority": 10,
+            "source": "@id(\"coder_shell\")\npermit (principal in Box::Role::\"coder\", action == Box::Action::\"shell:exec\", resource);\n"
+        }))
+        .unwrap();
+        let (st, val_resp) = send_http(
+            addr,
+            "POST",
+            "/v1/policies/documents/validate",
+            &admin_json_headers,
+            &val_payload,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(val_resp["valid"], true);
+        assert_eq!(val_resp["rule_count"], 1);
+
+        // Issue a dynamic Bearer token for `agent-a@g1` restricted to `roles: ["readonly"]`.
+        let tok_payload = serde_json::to_vec(&serde_json::json!({
+            "agent_id": "agent-a",
+            "group_id": "g1",
+            "ambient": true,
+            "roles": ["readonly"]
+        }))
+        .unwrap();
+        let (st, tok_resp) = send_http(
+            addr,
+            "POST",
+            "/v1/tokens",
+            &admin_json_headers,
+            &tok_payload,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(tok_resp["roles"], serde_json::json!(["readonly"]));
+        let narrow_token = tok_resp["token"].as_str().unwrap().to_string();
+
+        // With the full agent key, `agent-a` uses Registry (`coder`) -> shell:exec Allowed.
+        let shell_req = serde_json::to_vec(&DecideRequest::new(
+            crate::test_helpers::shell_exec_event_json("agent-a", "g1", "sh-1"),
+        ))
+        .unwrap();
+        let (st, allow_res) = send_http(
+            addr,
+            "POST",
+            "/v1/decide",
+            &[
+                ("Authorization", "Bearer agt-layered"),
+                ("Content-Type", "application/json"),
+            ],
+            &shell_req,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(allow_res["decision"], "allow");
+
+        // With the role-narrowed dynamic token (`readonly`), `agent-a` is DENIED shell:exec.
+        let shell_req_narrow = serde_json::to_vec(&DecideRequest::new(
+            crate::test_helpers::shell_exec_event_json("agent-a", "g1", "sh-2"),
+        ))
+        .unwrap();
+        let bearer = format!("Bearer {narrow_token}");
+        let (st, deny_res) = send_http(
+            addr,
+            "POST",
+            "/v1/decide",
+            &[
+                ("Authorization", bearer.as_str()),
+                ("Content-Type", "application/json"),
+            ],
+            &shell_req_narrow,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(deny_res["decision"], "deny");
+
+        // PATCH /v1/policies/documents/role-coder/enabled -> false, then DELETE.
+        let (st, patch_res) = send_http(
+            addr,
+            "PATCH",
+            "/v1/policies/documents/role-coder/enabled",
+            &admin_json_headers,
+            br#"{"enabled":false,"expected_generation":4}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(patch_res["document"]["enabled"], false);
+        assert_eq!(patch_res["generation"], 5);
+
+        let (st, del_res) = send_http(
+            addr,
+            "DELETE",
+            "/v1/policies/documents/role-coder?expected_generation=5",
+            &[("Authorization", "Bearer adm-layered")],
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(del_res["deleted_id"], "role-coder");
+        assert_eq!(del_res["generation"], 6);
+
+        // Resource group CRUD over HTTP.
+        let rg_payload = serde_json::to_vec(&serde_json::json!({
+            "description": "Protected configs",
+            "enabled": true,
+            "tags": ["res:config"],
+            "matchers": [{ "kind": "fs_path", "pattern": "/workspace/config/*" }]
+        }))
+        .unwrap();
+        let (st, rg_put) = send_http(
+            addr,
+            "PUT",
+            "/v1/resources/groups/configs",
+            &admin_json_headers,
+            &rg_payload,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(rg_put["id"], "configs");
+        let (st, rg_del) = send_http(
+            addr,
+            "DELETE",
+            "/v1/resources/groups/configs",
+            &[("Authorization", "Bearer adm-layered")],
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(rg_del["deleted"], true);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn completions_lifecycle_sse_stream_operation_trace_and_workspace_isolation() {
+        let reg = dbox_proto::RegistryConfig::from_toml_str(
+            r#"
+[[agents]]
+id = "agent-coder"
+roles = ["coder"]
+workspace = "ws-a"
+
+[[agents]]
+id = "env-redactor"
+roles = ["env-redactor"]
+workspace = "ws-a"
+
+[[agents]]
+id = "agent-other"
+roles = ["coder"]
+workspace = "ws-b"
+
+[[resources]]
+id = "env-secrets"
+match = ["fs:/workspace/.env"]
+tags = ["secret:env:prod"]
+"#,
+        )
+        .unwrap();
+
+        let policy = r#"
+@id("allow_fs")
+permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", Box::Action::"fs:move"], resource);
+
+@id("allow_redactor_declassify")
+permit (principal, action == Box::Action::"taint:declassify", resource)
+when {
+    context has dbox &&
+    context.dbox has transition &&
+    context.dbox.transition.provenance_clean &&
+    context.dbox.direct_roles.contains("env-redactor")
+};
+
+@id("allow_redactor_review_status")
+permit (principal, action == Box::Action::"operation:review_status", resource)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("env-redactor")
+};
+"#;
+        let service = Arc::new(
+            PdpService::open_with_security(
+                PdpConfig {
+                    initial_policy: Some(policy.to_string()),
+                    ..Default::default()
+                },
+                crate::RuntimeOptions::default(),
+                crate::SecurityConfig {
+                    registry: Some(reg),
+                    ifc_enabled: true,
+                    approval_key: Some(b"http-comp-key-0123456789".to_vec()),
+                    ..crate::SecurityConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let adm_comp = test_admin_key("comp");
+        let agt_coder_a = test_agent_key("coder_a");
+        let agt_redactor_a = test_agent_key("redactor_a");
+        let agt_other_b = test_agent_key("other_b");
+        let auth = AuthConfig {
+            admin_token: Some(adm_comp.clone()),
+            scoped_tokens: vec![
+                ScopedToken {
+                    token: agt_coder_a.clone(),
+                    agent_id: "agent-coder".to_string(),
+                    group_id: "ws-a".to_string(),
+                },
+                ScopedToken {
+                    token: agt_redactor_a.clone(),
+                    agent_id: "env-redactor".to_string(),
+                    group_id: "ws-a".to_string(),
+                },
+                ScopedToken {
+                    token: agt_other_b.clone(),
+                    agent_id: "agent-other".to_string(),
+                    group_id: "ws-b".to_string(),
+                },
+            ],
+        };
+        let (addr, handle) = spawn_router(build_router_with_auth(Arc::clone(&service), auth)).await;
+
+        let coder_bearer = test_bearer(&agt_coder_a);
+        let redactor_bearer = test_bearer(&agt_redactor_a);
+        let other_bearer = test_bearer(&agt_other_b);
+        let admin_bearer = test_bearer(&adm_comp);
+        let coder_hdrs = [
+            ("Authorization", coder_bearer.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        let redactor_hdrs = [
+            ("Authorization", redactor_bearer.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        let other_hdrs = [
+            ("Authorization", other_bearer.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        let admin_hdrs = [
+            ("Authorization", admin_bearer.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+
+        // Taint `agent-coder` by reading `/workspace/.env`.
+        let read_env = serde_json::to_vec(&DecideRequest::new(fs_read_event_json(
+            "agent-coder",
+            "ws-a",
+            KIND_REQUEST,
+            "comp-read-env",
+            "/workspace/.env",
+        )))
+        .unwrap();
+        let (st, _) = send_http(addr, "POST", "/v1/decide", &coder_hdrs, &read_env).await;
+        assert_eq!(st, 200);
+
+        let meta = dbox_proto::FileObjectMeta::new(7, 701, 1);
+        let sha1 = dbox_proto::sha256_hex(b"outbox-file-v1");
+        let write_req_ev = |req_id: &str| {
+            dbox_proto::event_to_json(&dbox_proto::build_event(
+                &dbox_proto::NodeIdentity::new("agent-coder", "ws-a"),
+                dbox_proto::ACTION_FS_WRITE,
+                KIND_REQUEST,
+                req_id,
+                &[
+                    (
+                        "path",
+                        dogwood_language::Value::String("/workspace/outbox/a.txt".to_string()),
+                    ),
+                    (
+                        "operation",
+                        dbox_proto::entity_value(
+                            dbox_proto::FS_WRITE_OPERATION_TYPE,
+                            "write_content",
+                        ),
+                    ),
+                ],
+                None,
+            ))
+        };
+        let write_resp_ev = |req_id: &str, result: &str| {
+            dbox_proto::event_to_json(&dbox_proto::build_event(
+                &dbox_proto::NodeIdentity::new("agent-coder", "ws-a"),
+                dbox_proto::ACTION_FS_WRITE,
+                KIND_RESPONSE,
+                req_id,
+                &[
+                    (
+                        "path",
+                        dogwood_language::Value::String("/workspace/outbox/a.txt".to_string()),
+                    ),
+                    (
+                        "operation",
+                        dbox_proto::entity_value(
+                            dbox_proto::FS_WRITE_OPERATION_TYPE,
+                            "write_content",
+                        ),
+                    ),
+                ],
+                Some(&[(
+                    "result",
+                    dbox_proto::entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, result),
+                )]),
+            ))
+        };
+
+        // 1. Decide + record `descriptor_issued` -> completion record stays "Pending".
+        let dec0 = serde_json::to_vec(&DecideRequest::with_envelope(
+            write_req_ev("comp-w0"),
+            dbox_proto::RequestEnvelope {
+                file_meta: Some(meta),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let (st, _) = send_http(addr, "POST", "/v1/decide", &coder_hdrs, &dec0).await;
+        assert_eq!(st, 200);
+
+        let rec0 = serde_json::to_vec(&dbox_proto::RecordRequest::with_envelope(
+            write_resp_ev("comp-w0", "descriptor_issued"),
+            dbox_proto::RequestEnvelope {
+                file_meta: Some(meta),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let (st, _) = send_http(addr, "POST", "/v1/record", &coder_hdrs, &rec0).await;
+        assert_eq!(st, 200);
+
+        let (st, pending_list) = send_http(
+            addr,
+            "GET",
+            "/v1/operations/completions?workspace_id=ws-a",
+            &redactor_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(pending_list["completions"].as_array().unwrap().len(), 1);
+        assert_eq!(pending_list["completions"][0]["review_status"], "Pending");
+
+        // Cross-workspace Agent Key MUST get 403!
+        let (st, _) = send_http(
+            addr,
+            "GET",
+            "/v1/operations/completions?workspace_id=ws-a",
+            &other_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st, 403);
+
+        // Open SSE stream BEFORE recording the completed write to capture live `event: completion`!
+        let sse_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req_str = format!(
+            "GET /v1/operations/completions/stream?workspace_id=ws-a&since_id=0 HTTP/1.1\r\nHost: localhost\r\nAuthorization: {redactor_bearer}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        let req_bytes = req_str.as_bytes();
+        let mut written = 0usize;
+        while written < req_bytes.len() {
+            sse_stream.writable().await.unwrap();
+            match sse_stream.try_write(&req_bytes[written..]) {
+                Ok(n) => written += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("sse write failed: {e}"),
+            }
+        }
+
+        // 2. Decide + record `completed` with `file_meta` + `file_content_sha256` -> "Ready"
+        //    and supersedes previous Pending record for the same `object_ref`!
+        let dec1 = serde_json::to_vec(&DecideRequest::with_envelope(
+            write_req_ev("comp-w1"),
+            dbox_proto::RequestEnvelope {
+                file_meta: Some(meta),
+                file_content_sha256: Some(sha1.clone()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let (st, _) = send_http(addr, "POST", "/v1/decide", &coder_hdrs, &dec1).await;
+        assert_eq!(st, 200);
+
+        let rec1 = serde_json::to_vec(&dbox_proto::RecordRequest::with_envelope(
+            write_resp_ev("comp-w1", "completed"),
+            dbox_proto::RequestEnvelope {
+                file_meta: Some(meta),
+                file_content_sha256: Some(sha1.clone()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let (st, _) = send_http(addr, "POST", "/v1/record", &coder_hdrs, &rec1).await;
+        assert_eq!(st, 200);
+
+        // Read SSE chunk and verify `event: completion` with `id:` and JSON payload.
+        let mut sse_buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                sse_stream.readable(),
+            )
+            .await
+            .is_err()
+            {
+                continue;
+            }
+            match sse_stream.try_read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    sse_buf.extend_from_slice(&tmp[..n]);
+                    let s = String::from_utf8_lossy(&sse_buf);
+                    if s.contains("event: completion") && s.contains("comp-w1") {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("sse read failed: {e}"),
+            }
+        }
+        let sse_text = String::from_utf8_lossy(&sse_buf);
+        assert!(
+            sse_text.contains("event: completion") && sse_text.contains("comp-w1"),
+            "SSE stream must emit event: completion for comp-w1, got: {sse_text}"
+        );
+        drop(sse_stream);
+
+        let (st, ready_list) = send_http(
+            addr,
+            "GET",
+            "/v1/operations/completions?workspace_id=ws-a",
+            &admin_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200);
+        let comps = ready_list["completions"].as_array().unwrap();
+        assert_eq!(comps.len(), 2);
+        assert_eq!(comps[0]["review_status"], "Ready");
+        assert_eq!(comps[1]["review_status"], "Superseded");
+        assert_eq!(comps[0]["content_sha256"], sha1);
+        assert_eq!(comps[0]["effective_conf_classes"], serde_json::json!(["secret:env"]));
+        let comp_id = comps[0]["completion_id"].as_u64().unwrap();
+        let obj_ver = comps[0]["object_version"].as_u64().unwrap();
+
+        // 3. PATCH status -> Scanning (200), mismatched version -> 409 Conflict, cross-ws -> 403.
+        let (st, _) = send_http(
+            addr,
+            "PATCH",
+            &format!("/v1/operations/completions/{comp_id}/status"),
+            &other_hdrs,
+            br#"{"status":"Scanning"}"#,
+        )
+        .await;
+        assert_eq!(st, 403);
+
+        let mismatch_body = serde_json::to_vec(&serde_json::json!({
+            "status": "Scanning",
+            "object_version": obj_ver + 10
+        }))
+        .unwrap();
+        let (st, _) = send_http(
+            addr,
+            "PATCH",
+            &format!("/v1/operations/completions/{comp_id}/status"),
+            &redactor_hdrs,
+            &mismatch_body,
+        )
+        .await;
+        assert_eq!(st, 409);
+
+        let scan_body = serde_json::to_vec(&serde_json::json!({
+            "status": "Scanning",
+            "object_version": obj_ver,
+            "content_sha256": sha1
+        }))
+        .unwrap();
+        let (st, scanned) = send_http(
+            addr,
+            "PATCH",
+            &format!("/v1/operations/completions/{comp_id}/status"),
+            &redactor_hdrs,
+            &scan_body,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(scanned["review_status"], "Scanning");
+
+        // 4. Direct env-redactor calls POST /v1/taint/declassify -> atomically marks Approved!
+        let decl_body = serde_json::to_vec(&serde_json::json!({
+            "object_id": "/workspace/outbox/a.txt",
+            "object_version": obj_ver,
+            "workspace_id": "ws-a",
+            "content_sha256": sha1,
+            "from_label": { "conf": ["secret:env:prod"], "integ": [] },
+            "to_label": { "conf": [], "integ": [] },
+            "requester": "agent-coder",
+            "reason": "redacted-secrets"
+        }))
+        .unwrap();
+        let (st, decl_res) = send_http(
+            addr,
+            "POST",
+            "/v1/taint/declassify",
+            &redactor_hdrs,
+            &decl_body,
+        )
+        .await;
+        assert_eq!(st, 200, "declassify failed: {decl_res}");
+        assert!(decl_res["label"]["conf"].as_array().unwrap().is_empty());
+
+        let (st, approved_list) = send_http(
+            addr,
+            "GET",
+            "/v1/operations/completions?workspace_id=ws-a&status=Approved",
+            &redactor_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(approved_list["completions"].as_array().unwrap().len(), 1);
+        assert_eq!(approved_list["completions"][0]["reviewer_id"], "env-redactor");
+
+        // 5. GET /v1/operations/{request_id} returns unified operation trace with model_hash.
+        let (st, trace) = send_http(
+            addr,
+            "GET",
+            "/v1/operations/comp-w1",
+            &admin_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(trace["request_id"], "comp-w1");
+        assert!(trace["model_hash"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(trace["completions"].as_array().unwrap().len(), 1);
+        assert!(!trace["events"].as_array().unwrap().is_empty());
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn verification_bundle_registry_crud_keys_approvals_and_quarantine_vs_risk_endpoints() {
+        let reg = dbox_proto::RegistryConfig::from_toml_str(
+            r#"
+[roles]
+coder = ["reviewer"]
+
+[[agents]]
+id = "agent-a"
+roles = ["coder"]
+workspace = "ws-1"
+
+[[resources]]
+id = "env-secrets"
+match = ["fs:/workspace/.env"]
+tags = ["secret:env"]
+"#,
+        )
+        .unwrap();
+        let policy = r#"
+@id("allow_fs")
+permit (principal, action == Box::Action::"fs:read", resource);
+
+@id("risky_read")
+@risk("true")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "/workspace/risky.txt" };
+"#;
+        let mut deleg = crate::DelegationConfig::with_key("k1", b"http-deleg-key-0123456789".to_vec());
+        deleg.risk_threshold = 1;
+        let service = Arc::new(
+            PdpService::open_with_security(
+                PdpConfig {
+                    initial_policy: Some(policy.to_string()),
+                    ..Default::default()
+                },
+                crate::RuntimeOptions::default(),
+                crate::SecurityConfig {
+                    delegation: Some(deleg),
+                    registry: Some(reg),
+                    ifc_enabled: true,
+                    approval_key: Some(b"http-appr-key-0123456789".to_vec()),
+                    ..crate::SecurityConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let adm_test = test_admin_key("test");
+        let agt_static = test_agent_key("static");
+        let auth = AuthConfig {
+            admin_token: Some(adm_test.clone()),
+            scoped_tokens: vec![ScopedToken {
+                token: agt_static.clone(),
+                agent_id: "agent-a".to_string(),
+                group_id: "ws-1".to_string(),
+            }],
+        };
+        let (addr, handle) = spawn_router(build_router_with_auth(Arc::clone(&service), auth)).await;
+        let admin_bearer = test_bearer(&adm_test);
+        let agent_bearer = test_bearer(&agt_static);
+        let admin_hdrs = [
+            ("Authorization", admin_bearer.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        let agent_hdrs = [
+            ("Authorization", agent_bearer.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+
+        // 1. GET /v1/verification/bundle: Admin 200, Agent 403.
+        let (st, _) = send_http(addr, "GET", "/v1/verification/bundle", &agent_hdrs, b"").await;
+        assert_eq!(st, 403);
+        let (st, bundle) = send_http(addr, "GET", "/v1/verification/bundle", &admin_hdrs, b"").await;
+        assert_eq!(st, 200);
+        assert_eq!(bundle["generation"], 0);
+        assert!(bundle["model_hash"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(bundle["registry_hash"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(bundle["policy_hash"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(bundle["schema_hash"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(bundle["document_spans"].is_array());
+        assert!(!bundle["schema_cedar"].as_str().unwrap().contains("flow_ok"));
+        assert!(bundle["runtime_controls"].is_object());
+
+        // 2. /v1/registry CRUD + rollback.
+        let (st, reg_get) = send_http(addr, "GET", "/v1/registry", &admin_hdrs, b"").await;
+        assert_eq!(st, 200);
+        assert!(reg_get["toml"].as_str().unwrap().contains("agent-a"));
+
+        let res_body = serde_json::to_vec(&serde_json::json!({
+            "enabled": true,
+            "description": "HR secrets",
+            "match": ["fs:/workspace/hr/**"],
+            "tags": ["secret:hr"]
+        }))
+        .unwrap();
+        let (st, res_put) = send_http(
+            addr,
+            "PUT",
+            "/v1/registry/resources/hr-secrets",
+            &admin_hdrs,
+            &res_body,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(res_put["generation"], 1);
+
+        let (st, rb_res) = send_http(
+            addr,
+            "POST",
+            "/v1/registry/rollback",
+            &admin_hdrs,
+            br#"{"target_generation":0,"comment":"rollback registry"}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(rb_res["restored_from"], 0);
+
+        // 3. Primary /v1/keys + require_delegation_effective AND legacy /v1/tokens compat.
+        let key_req = serde_json::to_vec(&serde_json::json!({
+            "agent_id": "agent-a",
+            "workspace_id": "ws-1",
+            "roles": ["coder"],
+            "require_delegation": true,
+            "ttl_secs": 300
+        }))
+        .unwrap();
+        let (st, issued) = send_http(addr, "POST", "/v1/keys", &admin_hdrs, &key_req).await;
+        assert_eq!(st, 200);
+        let key_id = issued["key_id"].as_str().unwrap().to_string();
+        let key_secret = issued["key"].as_str().unwrap().to_string();
+        assert!(key_id.starts_with("key_"));
+        assert!(key_secret.starts_with(TEST_AGENT_KEY_PREFIX));
+        assert_eq!(issued["require_delegation"], true);
+
+        // Using this key WITHOUT delegation_permit MUST fail closed (require_delegation_effective)!
+        let bearer = format!("Bearer {key_secret}");
+        let req_no_deleg = serde_json::to_vec(&DecideRequest::new(fs_read_event_json(
+            "agent-a",
+            "ws-1",
+            KIND_REQUEST,
+            "no-deleg-1",
+            "/workspace/readme.md",
+        )))
+        .unwrap();
+        let (st, err_no_deleg) = send_http(
+            addr,
+            "POST",
+            "/v1/decide",
+            &[
+                ("Authorization", bearer.as_str()),
+                ("Content-Type", "application/json"),
+            ],
+            &req_no_deleg,
+        )
+        .await;
+        assert_eq!(st, 403, "require_delegation key must reject missing permit: {err_no_deleg}");
+
+        // Issue delegation permit and verify `delegation` serde alias works in Envelope!
+        let root_req = serde_json::to_vec(&serde_json::json!({
+            "origin": "user-alice",
+            "task_id": "t-req-deleg",
+            "to_agent": "agent-a",
+            "to_group": "ws-1",
+            "scopes": ["fs:read"],
+            "max_hops": 2,
+            "max_fanout": 2,
+            "max_total": 4,
+            "ttl_secs": 300,
+            "redelegate": false,
+            "cross_group_allowed": false
+        }))
+        .unwrap();
+        let (st, deleg_res) =
+            send_http(addr, "POST", "/v1/delegate/root", &admin_hdrs, &root_req).await;
+        assert_eq!(st, 200);
+        let permit = deleg_res["delegation_permit"].as_str().unwrap().to_string();
+        assert_eq!(deleg_res["token"], permit);
+
+        let req_with_alias = serde_json::to_vec(&serde_json::json!({
+            "event": fs_read_event_json("agent-a", "ws-1", KIND_REQUEST, "with-deleg-1", "/workspace/readme.md"),
+            "envelope": {
+                "delegation": permit,
+                "task_id": "t-req-deleg"
+            }
+        }))
+        .unwrap();
+        let (st, ok_deleg) = send_http(
+            addr,
+            "POST",
+            "/v1/decide",
+            &[
+                ("Authorization", bearer.as_str()),
+                ("Content-Type", "application/json"),
+            ],
+            &req_with_alias,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(ok_deleg["decision"], "allow");
+
+        // List & revoke via /v1/keys AND compat /v1/tokens.
+        let (st, keys_list) = send_http(addr, "GET", "/v1/keys", &admin_hdrs, b"").await;
+        assert_eq!(st, 200);
+        assert_eq!(keys_list["keys"].as_array().unwrap().len(), 1);
+        let (st, legacy_tokens) = send_http(addr, "GET", "/v1/tokens", &admin_hdrs, b"").await;
+        assert_eq!(st, 200);
+        assert_eq!(legacy_tokens["tokens"].as_array().unwrap().len(), 1);
+        let (st, del_key) = send_http(
+            addr,
+            "DELETE",
+            &format!("/v1/keys/{key_id}"),
+            &admin_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(del_key["revoked"], true);
+
+        // 4. Primary POST /v1/approvals + compat POST /v1/taint/approval.
+        let appr_body = serde_json::to_vec(&serde_json::json!({
+            "action": "taint:declassify",
+            "workspace_id": "ws-1",
+            "object_id": "obj-1",
+            "content_sha256": dbox_proto::sha256_hex(b"ok"),
+            "to_label": { "conf": [], "integ": [] },
+            "ttl_secs": 60
+        }))
+        .unwrap();
+        let (st, appr1) = send_http(addr, "POST", "/v1/approvals", &admin_hdrs, &appr_body).await;
+        assert_eq!(st, 200);
+        assert!(appr1["release_approval"].as_str().is_some_and(|s| !s.is_empty()));
+        let (st, appr2) =
+            send_http(addr, "POST", "/v1/taint/approval", &admin_hdrs, &appr_body).await;
+        assert_eq!(st, 200);
+        assert_eq!(appr2["approval_token"], appr2["release_approval"]);
+
+        // 5. Separate DELETE /v1/agent/{id}/quarantine vs POST /v1/agent/{id}/risk/reset.
+        let risky = serde_json::to_vec(&DecideRequest::new(fs_read_event_json(
+            "agent-a",
+            "ws-1",
+            KIND_REQUEST,
+            "risk-http-1",
+            "/workspace/risky.txt",
+        )))
+        .unwrap();
+        let (st, _) = send_http(addr, "POST", "/v1/decide", &agent_hdrs, &risky).await;
+        assert_eq!(st, 200);
+        let (st, _) = send_http(
+            addr,
+            "POST",
+            "/v1/agent/agent-a/quarantine",
+            &admin_hdrs,
+            br#"{"reason":"manual-check"}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        let (st, reset_res) = send_http(
+            addr,
+            "POST",
+            "/v1/agent/agent-a/risk/reset",
+            &admin_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(reset_res["previous_risk"], 1);
+        assert_eq!(reset_res["risk"], 0);
+        assert_eq!(reset_res["quarantined"], true);
+
+        let (st, unq_res) = send_http(
+            addr,
+            "DELETE",
+            "/v1/agent/agent-a/quarantine",
+            &admin_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(unq_res["quarantined"], false);
+
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cross_workspace_operation_trace_completion_isolation_live_sse_and_patch_role_check() {
+        use dbox_proto::{build_event, event_to_json};
+        use dogwood_language::Value;
+        let reg = dbox_proto::RegistryConfig::from_toml_str(
+            r#"
+[roles]
+coder = ["reviewer"]
+
+[[agents]]
+id = "coder-a"
+roles = ["coder"]
+
+[[agents]]
+id = "coder-b"
+roles = ["coder"]
+
+[[agents]]
+id = "redactor-a"
+roles = ["env-redactor"]
+
+[[agents]]
+id = "redactor-b"
+roles = ["env-redactor"]
+
+[[resources]]
+id = "env-secrets"
+match = ["fs:/workspace/.env"]
+tags = ["secret:env:prod"]
+
+[[resources]]
+id = "outbox"
+match = ["fs:/workspace/outbox/**"]
+tags = ["res:outbox"]
+"#,
+        )
+        .unwrap();
+        let policy = r#"
+@id("allow_fs")
+permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], resource);
+
+@id("allow_redactor")
+permit (principal, action == Box::Action::"taint:declassify", resource)
+when {
+  context has dbox &&
+  context.dbox.direct_roles.contains("env-redactor") &&
+  context.dbox has transition &&
+  context.dbox.transition.provenance_clean &&
+  context.dbox.transition.to_conf.isEmpty() &&
+  ["secret:env"].containsAll(context.dbox.transition.from_conf_classes)
+};
+
+@id("allow_redactor_review_status")
+permit (principal, action == Box::Action::"operation:review_status", resource)
+when {
+  context has dbox &&
+  context.dbox.direct_roles.contains("env-redactor")
+};
+"#;
+        let service = Arc::new(
+            PdpService::open_with_security(
+                PdpConfig {
+                    db_path: None,
+                    initial_policy: Some(policy.to_string()),
+                    override_policy: false,
+                    retention: RetentionConfig::default(),
+                    egress_budget: None,
+                },
+                crate::pdp::RuntimeOptions::default(),
+                crate::pdp::SecurityConfig {
+                    registry: Some(reg),
+                    ifc_enabled: true,
+                    ..crate::pdp::SecurityConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let adm_iso = test_admin_key("iso");
+        let agt_coder_a = test_agent_key("coder_a");
+        let agt_coder_b = test_agent_key("coder_b");
+        let agt_redactor_a = test_agent_key("redactor_a");
+        let agt_redactor_b = test_agent_key("redactor_b");
+        let auth = AuthConfig {
+            admin_token: Some(adm_iso),
+            scoped_tokens: vec![
+                ScopedToken {
+                    token: agt_coder_a.clone(),
+                    agent_id: "coder-a".to_string(),
+                    group_id: "ws-victim".to_string(),
+                },
+                ScopedToken {
+                    token: agt_coder_b.clone(),
+                    agent_id: "coder-b".to_string(),
+                    group_id: "ws-attacker".to_string(),
+                },
+                ScopedToken {
+                    token: agt_redactor_a.clone(),
+                    agent_id: "redactor-a".to_string(),
+                    group_id: "ws-victim".to_string(),
+                },
+                ScopedToken {
+                    token: agt_redactor_b.clone(),
+                    agent_id: "redactor-b".to_string(),
+                    group_id: "ws-attacker".to_string(),
+                },
+            ],
+        };
+        let (addr, handle) = spawn_router(build_router_with_auth(service, auth)).await;
+        let coder_a_bearer = test_bearer(&agt_coder_a);
+        let coder_b_bearer = test_bearer(&agt_coder_b);
+        let redactor_a_bearer = test_bearer(&agt_redactor_a);
+        let redactor_b_bearer = test_bearer(&agt_redactor_b);
+        let coder_a_hdrs = [
+            ("Content-Type", "application/json"),
+            ("Authorization", coder_a_bearer.as_str()),
+        ];
+        let coder_b_hdrs = [
+            ("Content-Type", "application/json"),
+            ("Authorization", coder_b_bearer.as_str()),
+        ];
+        let redactor_a_hdrs = [
+            ("Content-Type", "application/json"),
+            ("Authorization", redactor_a_bearer.as_str()),
+        ];
+        let redactor_b_hdrs = [
+            ("Content-Type", "application/json"),
+            ("Authorization", redactor_b_bearer.as_str()),
+        ];
+
+        // Victim reads .env and writes outbox/report.md with shared path + sha.
+        let sha = dbox_proto::sha256_hex(b"shared-outbox-content");
+        let meta_shared = dbox_proto::FileObjectMeta {
+            dev: 1,
+            inode: 7001,
+            r#gen: 0,
+        };
+        let read_env = serde_json::to_vec(&DecideRequest::new(fs_read_event_json(
+            "coder-a",
+            "ws-victim",
+            KIND_REQUEST,
+            "victim-env",
+            "/workspace/.env",
+        )))
+        .unwrap();
+        assert_eq!(send_http(addr, "POST", "/v1/decide", &coder_a_hdrs, &read_env).await.0, 200);
+
+        let victim_write_req = serde_json::to_vec(&DecideRequest::new(
+            event_to_json(&build_event(
+                &NodeIdentity::new("coder-a", "ws-victim"),
+                dbox_proto::ACTION_FS_WRITE,
+                KIND_REQUEST,
+                "shared-req-id",
+                &[("path", Value::String("/workspace/outbox/report.md".to_string()))],
+                None,
+            )),
+        ))
+        .unwrap();
+        assert_eq!(send_http(addr, "POST", "/v1/decide", &coder_a_hdrs, &victim_write_req).await.0, 200);
+
+        // Open SSE stream for ws-victim BEFORE write + Scanning + Approved + Superseded!
+        let sse_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req_str = format!(
+            "GET /v1/operations/completions/stream?workspace_id=ws-victim HTTP/1.1\r\nHost: localhost\r\nAuthorization: {redactor_a_bearer}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        let req_bytes = req_str.as_bytes();
+        let mut written = 0usize;
+        while written < req_bytes.len() {
+            sse_stream.writable().await.unwrap();
+            match sse_stream.try_write(&req_bytes[written..]) {
+                Ok(n) => written += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("sse write: {e}"),
+            }
+        }
+        // Wait briefly for SSE preamble so live subscription is active.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let victim_write_resp = serde_json::to_vec(&dbox_proto::RecordRequest::with_envelope(
+            event_to_json(&build_event(
+                &NodeIdentity::new("coder-a", "ws-victim"),
+                dbox_proto::ACTION_FS_WRITE,
+                KIND_RESPONSE,
+                "shared-req-id",
+                &[
+                    ("path", Value::String("/workspace/outbox/report.md".to_string())),
+                    ("operation", dbox_proto::entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content")),
+                ],
+                Some(&[("result", dbox_proto::entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"))]),
+            )),
+            dbox_proto::RequestEnvelope {
+                file_meta: Some(meta_shared),
+                file_content_sha256: Some(sha.clone()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(send_http(addr, "POST", "/v1/record", &coder_a_hdrs, &victim_write_resp).await.0, 200);
+
+        // 1. Cross-workspace GET /v1/operations/{request_id}:
+        //    Event-only record in ws-victim MUST NOT be visible to ws-attacker (403, no workspace leak).
+        let victim_ev_only = serde_json::to_vec(&dbox_proto::RecordRequest::new(
+            event_to_json(&build_event(
+                &NodeIdentity::new("coder-a", "ws-victim"),
+                dbox_proto::ACTION_FS_READ,
+                KIND_RESPONSE,
+                "victim-event-only",
+                &[
+                    ("path", Value::String("/workspace/secret.txt".to_string())),
+                    ("operation", dbox_proto::entity_value(dbox_proto::FS_READ_OPERATION_TYPE, "read_content")),
+                ],
+                Some(&[("result", dbox_proto::entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"))]),
+            )),
+        ))
+        .unwrap();
+        assert_eq!(send_http(addr, "POST", "/v1/record", &coder_a_hdrs, &victim_ev_only).await.0, 200);
+        let (st, err_ev) = send_http(addr, "GET", "/v1/operations/victim-event-only", &coder_b_hdrs, b"").await;
+        assert_eq!(st, 403);
+        assert!(!err_ev.to_string().contains("ws-victim"), "must not leak foreign workspace name: {err_ev}");
+
+        // Attacker submits same `shared-req-id` in ws-attacker -> trace MUST ONLY show ws-attacker's data!
+        let attacker_dec = serde_json::to_vec(&DecideRequest::new(fs_read_event_json(
+            "coder-b",
+            "ws-attacker",
+            KIND_REQUEST,
+            "shared-req-id",
+            "/workspace/readme.md",
+        )))
+        .unwrap();
+        assert_eq!(send_http(addr, "POST", "/v1/decide", &coder_b_hdrs, &attacker_dec).await.0, 200);
+        let (st, attacker_trace) = send_http(addr, "GET", "/v1/operations/shared-req-id", &coder_b_hdrs, b"").await;
+        assert_eq!(st, 200);
+        assert_eq!(attacker_trace["workspace_id"], "ws-attacker");
+        assert!(
+            attacker_trace["completions"].as_array().unwrap().is_empty(),
+            "attacker trace must not leak victim completions: {attacker_trace}"
+        );
+        assert!(
+            attacker_trace["events"].as_array().unwrap().is_empty(),
+            "attacker trace must not leak victim events: {attacker_trace}"
+        );
+
+        // 2. Attacker writing identical path+meta+sha in ws-attacker MUST NOT supersede ws-victim!
+        let attacker_write_resp = serde_json::to_vec(&dbox_proto::RecordRequest::with_envelope(
+            event_to_json(&build_event(
+                &NodeIdentity::new("coder-b", "ws-attacker"),
+                dbox_proto::ACTION_FS_WRITE,
+                KIND_RESPONSE,
+                "attacker-w1",
+                &[
+                    ("path", Value::String("/workspace/outbox/report.md".to_string())),
+                    ("operation", dbox_proto::entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content")),
+                ],
+                Some(&[("result", dbox_proto::entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"))]),
+            )),
+            dbox_proto::RequestEnvelope {
+                file_meta: Some(meta_shared),
+                file_content_sha256: Some(sha.clone()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(send_http(addr, "POST", "/v1/record", &coder_b_hdrs, &attacker_write_resp).await.0, 200);
+
+        let (st, victim_comps) = send_http(addr, "GET", "/v1/operations/completions?workspace_id=ws-victim", &redactor_a_hdrs, b"").await;
+        assert_eq!(st, 200);
+        let v_arr = victim_comps["completions"].as_array().unwrap();
+        assert_eq!(v_arr.len(), 1);
+        assert_eq!(v_arr[0]["review_status"], "Ready", "attacker write must not supersede victim completion");
+        let victim_comp_id = v_arr[0]["completion_id"].as_u64().unwrap();
+        assert_eq!(
+            victim_comps["latest_completion_id"].as_u64().unwrap(),
+            victim_comp_id,
+            "latest_completion_id must be scoped to ws-victim"
+        );
+
+        // 3. Ordinary coder key (even inheriting `reviewer`) MUST be rejected on PATCH .../status (403)!
+        let (st, _) = send_http(
+            addr,
+            "PATCH",
+            &format!("/v1/operations/completions/{victim_comp_id}/status"),
+            &coder_a_hdrs,
+            br#"{"status":"Rejected","reason":"unauthorized"}"#,
+        )
+        .await;
+        assert_eq!(st, 403, "coder with inherited reviewer role must not PATCH completion status");
+
+        // Cross-workspace redactor-b MUST be rejected on PATCH without leaking ws-victim!
+        let (st, cross_patch_err) = send_http(
+            addr,
+            "PATCH",
+            &format!("/v1/operations/completions/{victim_comp_id}/status"),
+            &redactor_b_hdrs,
+            br#"{"status":"Scanning"}"#,
+        )
+        .await;
+        assert_eq!(st, 403);
+        assert!(
+            !cross_patch_err.to_string().contains("ws-victim"),
+            "cross-workspace PATCH error must omit foreign workspace name: {cross_patch_err}"
+        );
+
+        // 4. Direct redactor-a transitions Ready -> Scanning -> Approved -> Superseded and SSE receives ALL!
+        let (st, scanned) = send_http(
+            addr,
+            "PATCH",
+            &format!("/v1/operations/completions/{victim_comp_id}/status"),
+            &redactor_a_hdrs,
+            br#"{"status":"Scanning"}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(scanned["review_status"], "Scanning");
+
+        let decl_body = serde_json::to_vec(&serde_json::json!({
+            "object_id": "/workspace/outbox/report.md",
+            "workspace_id": "ws-victim",
+            "content_sha256": sha,
+            "from_label": { "conf": ["secret:env:prod"], "integ": [] },
+            "to_label": { "conf": [], "integ": [] },
+            "requester": "coder-a",
+            "reason": "clean-outbox"
+        }))
+        .unwrap();
+        let (st, _) = send_http(addr, "POST", "/v1/taint/declassify", &redactor_a_hdrs, &decl_body).await;
+        assert_eq!(st, 200);
+
+        // Attacker's completion in ws-attacker MUST NOT have been marked Approved by ws-victim's declassify!
+        let (st, att_comps) = send_http(addr, "GET", "/v1/operations/completions?workspace_id=ws-attacker", &redactor_b_hdrs, b"").await;
+        assert_eq!(st, 200);
+        assert_eq!(att_comps["completions"][0]["review_status"], "Ready");
+
+        // Victim writes v2 -> supersedes v1 and broadcasts Superseded + new Ready!
+        let sha2 = dbox_proto::sha256_hex(b"second-version-content");
+        let victim_w2 = serde_json::to_vec(&dbox_proto::RecordRequest::with_envelope(
+            event_to_json(&build_event(
+                &NodeIdentity::new("coder-a", "ws-victim"),
+                dbox_proto::ACTION_FS_WRITE,
+                KIND_RESPONSE,
+                "victim-w2",
+                &[
+                    ("path", Value::String("/workspace/outbox/report.md".to_string())),
+                    ("operation", dbox_proto::entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content")),
+                ],
+                Some(&[("result", dbox_proto::entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"))]),
+            )),
+            dbox_proto::RequestEnvelope {
+                file_meta: Some(meta_shared),
+                file_content_sha256: Some(sha2),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(send_http(addr, "POST", "/v1/record", &coder_a_hdrs, &victim_w2).await.0, 200);
+
+        // Read SSE stream and assert Ready, Scanning, Approved, AND Superseded all arrived live!
+        let mut sse_buf = Vec::new();
+        let mut tmp = [0u8; 8192];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                sse_stream.readable(),
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+            match sse_stream.try_read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    sse_buf.extend_from_slice(&tmp[..n]);
+                    let s = String::from_utf8_lossy(&sse_buf);
+                    if s.contains("\"Ready\"")
+                        && s.contains("\"Scanning\"")
+                        && s.contains("\"Approved\"")
+                        && s.contains("\"Superseded\"")
+                        && s.contains("victim-w2")
+                    {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("sse read: {e}"),
+            }
+        }
+        let sse_text = String::from_utf8_lossy(&sse_buf);
+        for expected in ["\"Ready\"", "\"Scanning\"", "\"Approved\"", "\"Superseded\"", "victim-w2"] {
+            assert!(
+                sse_text.contains(expected),
+                "live completions SSE stream must emit {expected}, got:\n{sse_text}"
+            );
+        }
+
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dynamic_key_auth_fail_closed_and_keys_require_admin_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("dyn-auth.redb");
+        let policy = r#"
+@id("allow_read")
+permit (principal, action == Box::Action::"fs:read", resource);
+"#;
+        // 1. Without admin_token, POST /v1/keys is rejected (403 FORBIDDEN).
+        {
+            let svc = Arc::new(
+                PdpService::open_with_security(
+                    PdpConfig {
+                        db_path: Some(db_path.clone()),
+                        initial_policy: Some(policy.to_string()),
+                        ..PdpConfig::default()
+                    },
+                    crate::pdp::RuntimeOptions::default(),
+                    crate::pdp::SecurityConfig::default(),
+                )
+                .unwrap(),
+            );
+            let wait_close = svc.debug_storage_close_waiter();
+            let (addr, handle) = spawn_router(build_router_with_auth(
+                svc,
+                AuthConfig {
+                    admin_token: None,
+                    scoped_tokens: Vec::new(),
+                },
+            ))
+            .await;
+            let body = serde_json::to_vec(&serde_json::json!({
+                "agent_id": "agent-dyn",
+                "group_id": "ws-1"
+            }))
+            .unwrap();
+            let (st, resp) = send_http(
+                addr,
+                "POST",
+                "/v1/keys",
+                &[("Content-Type", "application/json")],
+                &body,
+            )
+            .await;
+            assert_eq!(st, 403, "POST /v1/keys must fail closed without admin_token: {resp}");
+            handle.abort();
+            let _ = handle.await;
+            wait_close();
+        }
+
+        // 2. Issue a dynamic Agent Key while admin_token is configured.
+        let issued_key: String;
+        {
+            let svc = Arc::new(
+                PdpService::open_with_security(
+                    PdpConfig {
+                        db_path: Some(db_path.clone()),
+                        initial_policy: Some(policy.to_string()),
+                        ..PdpConfig::default()
+                    },
+                    crate::pdp::RuntimeOptions::default(),
+                    crate::pdp::SecurityConfig::default(),
+                )
+                .unwrap(),
+            );
+            let wait_close = svc.debug_storage_close_waiter();
+            let (addr, handle) = spawn_router(build_router_with_auth(
+                svc,
+                AuthConfig {
+                    admin_token: Some("adm-dyn".to_string()),
+                    scoped_tokens: Vec::new(),
+                },
+            ))
+            .await;
+            let body = serde_json::to_vec(&serde_json::json!({
+                "agent_id": "agent-dyn",
+                "group_id": "ws-1"
+            }))
+            .unwrap();
+            let (st, resp) = send_http(
+                addr,
+                "POST",
+                "/v1/keys",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Authorization", "Bearer adm-dyn"),
+                ],
+                &body,
+            )
+            .await;
+            assert_eq!(st, 200, "create dynamic key failed: {resp}");
+            issued_key = resp["key"].as_str().unwrap().to_string();
+            handle.abort();
+            let _ = handle.await;
+            wait_close();
+        }
+
+        // 3. Reopen with NO static tokens: persisted dynamic keys MUST enable fail-closed auth
+        //    so omitting Authorization returns 401 instead of Unrestricted!
+        {
+            let svc = Arc::new(
+                PdpService::open_with_security(
+                    PdpConfig {
+                        db_path: Some(db_path),
+                        initial_policy: Some(policy.to_string()),
+                        ..PdpConfig::default()
+                    },
+                    crate::pdp::RuntimeOptions::default(),
+                    crate::pdp::SecurityConfig::default(),
+                )
+                .unwrap(),
+            );
+            let (addr, handle) = spawn_router(build_router_with_auth(
+                svc,
+                AuthConfig {
+                    admin_token: None,
+                    scoped_tokens: Vec::new(),
+                },
+            ))
+            .await;
+            let decide_body = serde_json::to_vec(&DecideRequest::new(fs_read_event_json(
+                "agent-dyn",
+                "ws-1",
+                KIND_REQUEST,
+                "dyn-unauth",
+                "/workspace/a.txt",
+            )))
+            .unwrap();
+            let (st_unauth, _) = send_http(
+                addr,
+                "POST",
+                "/v1/decide",
+                &[("Content-Type", "application/json")],
+                &decide_body,
+            )
+            .await;
+            assert_eq!(
+                st_unauth, 401,
+                "missing Authorization must return 401 when persisted dynamic keys exist"
+            );
+
+            let (st_ok, ok_body) = send_http(
+                addr,
+                "POST",
+                "/v1/decide",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Authorization", &format!("Bearer {issued_key}")),
+                ],
+                &decide_body,
+            )
+            .await;
+            assert_eq!(st_ok, 200, "valid dynamic key must succeed: {ok_body}");
+            assert_eq!(ok_body["decision"], "allow");
+            handle.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn taint_state_filters_alerts_strictly_by_structured_keys_and_legacy_fallback() {
+        // Exact legacy token matcher unit checks: matches exact agent token, rejects prefixes
+        // and task-only strings.
+        assert!(legacy_alert_matches_exact_agent(
+            "fs_read_declass_toctou: agent 'agent-a' task 't1' path '/x' post-read hash drift detected",
+            "agent-a"
+        ));
+        assert!(!legacy_alert_matches_exact_agent(
+            "fs_read_declass_toctou: agent 'agent-a-2' task 't1' path '/x' post-read hash drift detected",
+            "agent-a"
+        ));
+        assert!(!legacy_alert_matches_exact_agent(
+            "task 't-shared' exceeded max_task_ttl (1s) and entered quarantine",
+            "agent-a"
+        ));
+
+        let reg = dbox_proto::RegistryConfig::from_toml_str(
+            r#"
+[[resources]]
+id = "env-secret"
+match = ["fs:**/.env"]
+tags = ["secret:env:prod"]
+"#,
+        )
+        .unwrap();
+        let controls = dbox_proto::RuntimeControlsConfig {
+            max_task_ttl_secs: 1,
+            spread_alert_threshold: 0.25,
+            ..Default::default()
+        };
+        let service = Arc::new(
+            PdpService::open_with_security(
+                PdpConfig {
+                    initial_policy: Some(ALLOW_READ_POLICY.to_string()),
+                    ..PdpConfig::default()
+                },
+                crate::pdp::RuntimeOptions::default(),
+                crate::pdp::SecurityConfig {
+                    registry: Some(reg),
+                    ifc_enabled: true,
+                    runtime_controls: Some(controls),
+                    ..crate::pdp::SecurityConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let adm = test_admin_key("alert");
+        let tok_a = test_agent_key("alert_a");
+        let tok_b = test_agent_key("alert_b");
+        let auth = AuthConfig {
+            admin_token: Some(adm.clone()),
+            scoped_tokens: vec![
+                ScopedToken {
+                    token: tok_a.clone(),
+                    agent_id: "agent-a".to_string(),
+                    group_id: "ws-1".to_string(),
+                },
+                ScopedToken {
+                    token: tok_b.clone(),
+                    agent_id: "agent-b".to_string(),
+                    group_id: "ws-2".to_string(),
+                },
+            ],
+        };
+        let (addr, handle) = spawn_router(build_router_with_auth(Arc::clone(&service), auth)).await;
+        let adm_bearer = test_bearer(&adm);
+        let a_bearer = test_bearer(&tok_a);
+        let b_bearer = test_bearer(&tok_b);
+        let adm_hdrs = [
+            ("Content-Type", "application/json"),
+            ("Authorization", adm_bearer.as_str()),
+        ];
+        let a_hdrs = [
+            ("Content-Type", "application/json"),
+            ("Authorization", a_bearer.as_str()),
+        ];
+        let b_hdrs = [
+            ("Content-Type", "application/json"),
+            ("Authorization", b_bearer.as_str()),
+        ];
+
+        // Both agent-a (ws-1) and agent-b (ws-2) touch the same shared task name `t-shared`.
+        let req_a1 = serde_json::to_vec(&DecideRequest::with_envelope(
+            fs_read_event_json("agent-a", "ws-1", KIND_REQUEST, "a-t1", "/work/.env"),
+            dbox_proto::RequestEnvelope {
+                task_id: Some("t-shared".to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(send_http(addr, "POST", "/v1/decide", &a_hdrs, &req_a1).await.0, 200);
+
+        let req_b1 = serde_json::to_vec(&DecideRequest::with_envelope(
+            fs_read_event_json("agent-b", "ws-2", KIND_REQUEST, "b-t1", "/work/plain.txt"),
+            dbox_proto::RequestEnvelope {
+                task_id: Some("t-shared".to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(send_http(addr, "POST", "/v1/decide", &b_hdrs, &req_b1).await.0, 200);
+
+        // Wait past max_task_ttl_secs (1s) and trigger quarantine on agent-a@ws-1.
+        tokio::time::sleep(Duration::from_millis(1_150)).await;
+        let req_a2 = serde_json::to_vec(&DecideRequest::with_envelope(
+            fs_read_event_json("agent-a", "ws-1", KIND_REQUEST, "a-t2", "/work/plain.txt"),
+            dbox_proto::RequestEnvelope {
+                task_id: Some("t-shared".to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(send_http(addr, "POST", "/v1/decide", &a_hdrs, &req_a2).await.0, 200);
+
+        // Admin sees both the structured quarantine alert and global spread alert.
+        let (st, admin_state) = send_http(addr, "GET", "/v1/taint/state", &adm_hdrs, b"").await;
+        assert_eq!(st, 200);
+        let admin_decoded: TaintStateResponse = serde_json::from_value(admin_state).unwrap();
+        assert!(
+            admin_decoded.structured_alerts.iter().any(|a| {
+                a.agent_id.as_deref() == Some("agent-a")
+                    && a.workspace_id.as_deref() == Some("ws-1")
+                    && a.task_id.as_deref() == Some("t-shared")
+            }),
+            "admin must observe structured quarantine alert keys: {:?}",
+            admin_decoded.structured_alerts
+        );
+        assert!(
+            admin_decoded
+                .alerts
+                .iter()
+                .any(|m| m.starts_with("taint_spread ")),
+            "admin must observe global taint_spread alert"
+        );
+
+        // Scoped agent-a@ws-1 sees ONLY its own structured quarantine alert (no global spread).
+        let (st, a_state) = send_http(addr, "GET", "/v1/taint/state", &a_hdrs, b"").await;
+        assert_eq!(st, 200);
+        let a_decoded: TaintStateResponse = serde_json::from_value(a_state).unwrap();
+        assert_eq!(a_decoded.structured_alerts.len(), 1);
+        assert_eq!(a_decoded.alerts.len(), 1);
+        assert_eq!(
+            a_decoded.structured_alerts[0].agent_id.as_deref(),
+            Some("agent-a")
+        );
+        assert_eq!(
+            a_decoded.structured_alerts[0].workspace_id.as_deref(),
+            Some("ws-1")
+        );
+        assert_eq!(
+            a_decoded.structured_alerts[0].task_id.as_deref(),
+            Some("t-shared")
+        );
+
+        // Scoped agent-b@ws-2 shares task_id `t-shared` yet MUST NOT see agent-a's alert!
+        let (st, b_state) = send_http(addr, "GET", "/v1/taint/state", &b_hdrs, b"").await;
+        assert_eq!(st, 200);
+        let b_decoded: TaintStateResponse = serde_json::from_value(b_state).unwrap();
+        assert!(
+            b_decoded.structured_alerts.is_empty() && b_decoded.alerts.is_empty(),
+            "agent-b sharing task_id must not receive agent-a's alert: {:?}",
+            b_decoded.structured_alerts
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn registry_v1_agents_and_resources_list_array_contract_fixtures() {
+        let reg = dbox_proto::RegistryConfig::from_toml_str(
+            r#"
+[roles]
+coder = ["reviewer"]
+deliverer = []
+
+[[agents]]
+id = "coder-1"
+description = "Primary coder"
+workspace = "ws-prod"
+roles = ["coder"]
+endpoint = "coder-1.internal:8443"
+
+[[agents]]
+id = "paseo-*"
+roles = ["coder"]
+require_delegation = false
+
+[[resources]]
+id = "env-files"
+description = "Dotenv secrets"
+match = ["fs:**/.env"]
+tags = ["secret:env:prod"]
+
+[[resources]]
+id = "status-chan"
+match = ["channel:task_status"]
+enum_values = ["pending", "done"]
+max_bits = 4.0
+"#,
+        )
+        .unwrap();
+        let service = Arc::new(
+            PdpService::open_with_security(
+                PdpConfig {
+                    initial_policy: Some(ALLOW_READ_POLICY.to_string()),
+                    ..PdpConfig::default()
+                },
+                crate::pdp::RuntimeOptions::default(),
+                crate::pdp::SecurityConfig {
+                    registry: Some(reg),
+                    ifc_enabled: true,
+                    ..crate::pdp::SecurityConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let adm = test_admin_key("v1arr");
+        let agt = test_agent_key("v1arr_agt");
+        let auth = AuthConfig {
+            admin_token: Some(adm.clone()),
+            scoped_tokens: vec![ScopedToken {
+                token: agt.clone(),
+                agent_id: "coder-1".to_string(),
+                group_id: "ws-prod".to_string(),
+            }],
+        };
+        let (addr, handle) = spawn_router(build_router_with_auth(Arc::clone(&service), auth)).await;
+        let adm_bearer = test_bearer(&adm);
+        let agt_bearer = test_bearer(&agt);
+        let adm_hdrs = [("Authorization", adm_bearer.as_str())];
+        let agt_hdrs = [("Authorization", agt_bearer.as_str())];
+
+        // Non-admin callers are denied.
+        assert_eq!(
+            send_http(addr, "GET", "/v1/registry/agents", &agt_hdrs, b"")
+                .await
+                .0,
+            403
+        );
+        assert_eq!(
+            send_http(addr, "GET", "/v1/registry/resources", &agt_hdrs, b"")
+                .await
+                .0,
+            403
+        );
+
+        // v1 contract: top-level JSON value MUST be a bare array (`[...]`), never `{ "items": [...] }`.
+        let (st_a, raw_agents) =
+            send_http(addr, "GET", "/v1/registry/agents", &adm_hdrs, b"").await;
+        assert_eq!(st_a, 200);
+        assert!(
+            raw_agents.is_array(),
+            "GET /v1/registry/agents v1 contract must return a top-level JSON array, got: {raw_agents}"
+        );
+        let decoded_agents: Vec<AgentRegistryEntry> = serde_json::from_value(raw_agents).unwrap();
+        assert_eq!(decoded_agents.len(), 2);
+        assert_eq!(decoded_agents[0].id, "coder-1");
+        assert_eq!(decoded_agents[0].workspace.as_deref(), Some("ws-prod"));
+        assert_eq!(decoded_agents[1].id, "paseo-*");
+
+        let (st_r, raw_resources) =
+            send_http(addr, "GET", "/v1/registry/resources", &adm_hdrs, b"").await;
+        assert_eq!(st_r, 200);
+        assert!(
+            raw_resources.is_array(),
+            "GET /v1/registry/resources v1 contract must return a top-level JSON array, got: {raw_resources}"
+        );
+        let decoded_resources: Vec<ResourceRegistryEntry> =
+            serde_json::from_value(raw_resources).unwrap();
+        assert_eq!(decoded_resources.len(), 2);
+        assert_eq!(decoded_resources[0].id, "env-files");
+        assert_eq!(decoded_resources[1].id, "status-chan");
+        assert_eq!(
+            decoded_resources[1].enum_values,
+            vec!["pending".to_string(), "done".to_string()]
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn registry_delete_endpoints_enforce_server_side_cas_and_persist_history_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("reg-delete-cas.redb");
+        let reg = dbox_proto::RegistryConfig::from_toml_str(
+            r#"
+[roles]
+coder = ["reviewer"]
+reviewer = []
+temp-role = []
+
+[[agents]]
+id = "agent-keep"
+roles = ["coder"]
+
+[[agents]]
+id = "agent-del"
+roles = ["reviewer"]
+
+[[resources]]
+id = "res-del"
+match = ["fs:/workspace/tmp/*"]
+tags = ["res:tmp"]
+"#,
+        )
+        .unwrap();
+        let service = Arc::new(
+            PdpService::open_with_security(
+                PdpConfig {
+                    db_path: Some(db_path),
+                    initial_policy: Some(ALLOW_READ_POLICY.to_string()),
+                    ..PdpConfig::default()
+                },
+                crate::pdp::RuntimeOptions::default(),
+                crate::pdp::SecurityConfig {
+                    registry: Some(reg),
+                    ifc_enabled: true,
+                    ..crate::pdp::SecurityConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let adm = test_admin_key("delcas");
+        let auth = AuthConfig {
+            admin_token: Some(adm.clone()),
+            scoped_tokens: Vec::new(),
+        };
+        let (addr, handle) = spawn_router(build_router_with_auth(Arc::clone(&service), auth)).await;
+        let adm_bearer = test_bearer(&adm);
+        let adm_hdrs = [
+            ("Content-Type", "application/json"),
+            ("Authorization", adm_bearer.as_str()),
+        ];
+
+        // Read initial generation (0).
+        let (st, reg_snap) = send_http(addr, "GET", "/v1/registry", &adm_hdrs, b"").await;
+        assert_eq!(st, 200);
+        assert_eq!(reg_snap["generation"], 0);
+
+        // Invalid query parameter returns 400 INVALID_QUERY.
+        let (st_bad, bad_body) = send_http(
+            addr,
+            "DELETE",
+            "/v1/registry/agents/agent-del?expected_generation=notanumber",
+            &adm_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st_bad, 400);
+        assert_eq!(bad_body["error"]["code"], error_code::INVALID_QUERY);
+
+        // Competing update bumps generation 0 -> 1 between caller's read and DELETE.
+        let competing_put = serde_json::to_vec(&serde_json::json!({
+            "roles": ["coder"],
+            "description": "competing edit",
+            "expected_generation": 0
+        }))
+        .unwrap();
+        let (st_put, put_resp) = send_http(
+            addr,
+            "PUT",
+            "/v1/registry/agents/agent-keep",
+            &adm_hdrs,
+            &competing_put,
+        )
+        .await;
+        assert_eq!(st_put, 200);
+        assert_eq!(put_resp["generation"], 1);
+
+        // 1. Stale DELETE on agent, resource, and role MUST all return 409 POLICY_GENERATION_CONFLICT.
+        for path in [
+            "/v1/registry/agents/agent-del?expected_generation=0&updated_by=ops&note=stale",
+            "/v1/registry/resources/res-del?expected_generation=0&updated_by=ops&note=stale",
+            "/v1/registry/roles/temp-role?expected_generation=0&updated_by=ops&note=stale",
+        ] {
+            let (st_conf, conf_body) = send_http(addr, "DELETE", path, &adm_hdrs, b"").await;
+            assert_eq!(st_conf, 409, "stale delete {path} must return 409: {conf_body}");
+            assert_eq!(
+                conf_body["error"]["code"],
+                error_code::POLICY_GENERATION_CONFLICT
+            );
+        }
+
+        // 2. Matching expected_generation + updated_by + note on DELETE agent succeeds (gen 1 -> 2).
+        let (st_del_a, del_a) = send_http(
+            addr,
+            "DELETE",
+            "/v1/registry/agents/agent-del?expected_generation=1&updated_by=ops-alice&note=retire-agent",
+            &adm_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st_del_a, 200, "delete agent failed: {del_a}");
+        assert_eq!(del_a["generation"], 2);
+        assert_eq!(del_a["deleted"], true);
+
+        // Competing second DELETE with stale expected_generation=1 returns 409 (not 404).
+        let (st_race, race_body) = send_http(
+            addr,
+            "DELETE",
+            "/v1/registry/agents/agent-del?expected_generation=1",
+            &adm_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st_race, 409);
+        assert_eq!(
+            race_body["error"]["code"],
+            error_code::POLICY_GENERATION_CONFLICT
+        );
+
+        // 3. Matching expected_generation + updated_by + note on DELETE resource (gen 2 -> 3).
+        let (st_del_r, del_r) = send_http(
+            addr,
+            "DELETE",
+            "/v1/registry/resources/res-del?expected_generation=2&updated_by=ops-bob&note=drop-tmp-res",
+            &adm_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st_del_r, 200, "delete resource failed: {del_r}");
+        assert_eq!(del_r["generation"], 3);
+
+        // 4. Matching expected_generation + legacy author/comment aliases on DELETE role (gen 3 -> 4).
+        let (st_del_role, del_role) = send_http(
+            addr,
+            "DELETE",
+            "/v1/registry/roles/temp-role?expected_generation=3&author=ops-carol&comment=drop-temp-role",
+            &adm_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st_del_role, 200, "delete role failed: {del_role}");
+        assert_eq!(del_role["generation"], 4);
+
+        // Verify all three deletes persisted `updated_by`/`author` and `note`/`comment` in history.
+        let (st_hist, hist_val) =
+            send_http(addr, "GET", "/v1/policies/history", &adm_hdrs, b"").await;
+        assert_eq!(st_hist, 200);
+        let hist: PolicyHistoryResponse = serde_json::from_value(hist_val).unwrap();
+        let entry_for = |target_gen: u64| {
+            hist.items
+                .iter()
+                .find(|v| v.generation == target_gen)
+                .unwrap_or_else(|| panic!("missing history generation {target_gen}"))
+        };
+        assert_eq!(entry_for(2).author.as_deref(), Some("ops-alice"));
+        assert_eq!(entry_for(2).comment.as_deref(), Some("retire-agent"));
+        assert_eq!(entry_for(3).author.as_deref(), Some("ops-bob"));
+        assert_eq!(entry_for(3).comment.as_deref(), Some("drop-tmp-res"));
+        assert_eq!(entry_for(4).author.as_deref(), Some("ops-carol"));
+        assert_eq!(entry_for(4).comment.as_deref(), Some("drop-temp-role"));
 
         handle.abort();
     }

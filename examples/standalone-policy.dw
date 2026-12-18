@@ -1,0 +1,276 @@
+// Grimsel standalone single-file reference policy (for --policy deployments and tests).
+// Multi-document production and turnkey deployments load deploy/dbox-server/policies/*.dw via --policy-dir.
+// Covers both ~/proj/* and /workspace/* sandboxes, with multi-hop delegation guards
+// and white-box positive set-inclusion information flow control.
+
+@id("shell_exec")
+@description("Allow shell execution; each file touched by the command is still decided separately.")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("shell_spawn")
+@description("Allow spawning sandboxed subprocesses; untrusted or non-cleared flows are still blocked by IFC rules.")
+permit (principal, action == Box::Action::"shell:spawn", resource);
+
+@id("fs_read")
+@description("Allow reading the home root, ~/proj/*, and /workspace/*; paths outside these roots are denied by default.")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path == "~" ||
+    context.input.path == "~/proj" ||
+    context.input.path like "~/proj/*" ||
+    context.input.path == "/workspace" ||
+    context.input.path like "/workspace/*"
+};
+
+@id("allow_system_runtime_read")
+@description("Allow read-only access to Linux system runtime dependencies (shared libraries, loader cache and configuration, timezone, CA certificates, selected procfs and device nodes, and the sandbox-private /tmp) so native interpreters and dynamically linked tools can start. Credential stores stay denied by deny_sensitive_system_read.")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path like "/lib/*" ||
+    context.input.path like "/lib64/*" ||
+    context.input.path like "/usr/lib/*" ||
+    context.input.path like "/usr/lib64/*" ||
+    context.input.path like "/usr/share/*" ||
+    context.input.path == "/etc/ld.so.cache" ||
+    context.input.path == "/etc/ld.so.conf" ||
+    context.input.path like "/etc/ld.so.conf.d/*" ||
+    context.input.path == "/etc/localtime" ||
+    context.input.path like "/etc/ssl/certs/*" ||
+    context.input.path like "/proc/self/*" ||
+    context.input.path == "/proc/stat" ||
+    context.input.path like "/proc/sys/vm/*" ||
+    context.input.path == "/dev/null" ||
+    context.input.path == "/dev/random" ||
+    context.input.path == "/dev/urandom" ||
+    context.input.path == "/tmp" ||
+    context.input.path like "/tmp/*"
+};
+
+@id("deny_sensitive_system_read")
+@description("Never allow reading host credential stores, privilege configuration, SSH keys, cloud credentials, or GPG keyrings, including copies placed inside workspaces.")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path like "/etc/shadow*" ||
+    context.input.path like "/etc/gshadow*" ||
+    context.input.path like "/etc/sudoers*" ||
+    context.input.path == "/etc/ssh" ||
+    context.input.path like "/etc/ssh/*" ||
+    context.input.path == "~/.ssh" ||
+    context.input.path like "~/.ssh/*" ||
+    context.input.path like "*/.ssh" ||
+    context.input.path like "*/.ssh/*" ||
+    context.input.path == "~/.aws" ||
+    context.input.path like "~/.aws/*" ||
+    context.input.path like "*/.aws" ||
+    context.input.path like "*/.aws/*" ||
+    context.input.path == "~/.gnupg" ||
+    context.input.path like "~/.gnupg/*" ||
+    context.input.path like "*/.gnupg" ||
+    context.input.path like "*/.gnupg/*"
+};
+
+@id("fs_write")
+@description("Allow file writes; taint propagation and completion tracking are managed by the kernel.")
+permit (principal, action == Box::Action::"fs:write", resource);
+
+@id("fs_move")
+@description("Allow renames; the PDP joins source labels into the destination via the move_id envelope.")
+permit (principal, action == Box::Action::"fs:move", resource);
+
+@id("fs_delete")
+@description("Allow file deletion; destructive operations require a clean integrity label.")
+permit (principal, action == Box::Action::"fs:delete", resource);
+
+@id("net_connect")
+@description("Allow outbound L4 connections subject to positive confidentiality egress guardrails.")
+permit (principal, action == Box::Action::"net:connect", resource);
+
+@id("http_request")
+@description("Allow HTTP requests subject to positive confidentiality egress guardrails.")
+permit (principal, action == Box::Action::"http:request", resource);
+
+@id("websocket_connect")
+@description("Allow WebSocket connections subject to positive confidentiality egress guardrails.")
+permit (principal, action == Box::Action::"websocket:connect", resource);
+
+@id("mcp_call")
+@description("Allow MCP tool calls subject to positive confidentiality egress guardrails.")
+permit (principal, action == Box::Action::"mcp:call", resource);
+
+@id("agent_handoff")
+@description("Allow task handoff to another agent; delegation obligations are tracked by the PDP.")
+permit (principal, action == Box::Action::"agent:handoff", resource);
+
+@id("agent_message")
+@description("Allow agent-to-agent messages; typed low-bandwidth channels are metered per epoch.")
+permit (principal, action == Box::Action::"agent:message", resource);
+
+// ---------- Multi-hop delegation guards ----------
+
+@id("max_delegation_depth")
+@description("Deny delegation chains deeper than 3 hops.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.delegation.hop_count > 3
+};
+
+@id("delegation_out_of_scope")
+@description("Deny requests outside the intersected scopes of the delegation chain.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    !context.dbox.delegation.in_scope
+};
+
+@id("delegation_risky_chain")
+@description("Deny requests when an upstream principal in the delegation chain is risky or quarantined.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.risk >= 2
+};
+
+// ---------- White-box positive set-inclusion IFC ----------
+
+@id("ifc_require_trusted_dbox_context")
+@description("Fail closed on IFC-gated egress, delegation, destructive filesystem, and shell actions whenever trusted context.dbox is absent.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call",
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn",
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+)
+when {
+    !(context has dbox)
+};
+
+@id("ifc_conf_egress_guard")
+@description("Block outbound network and MCP egress carrying confidentiality labels unless every carried class is cleared for the target resource.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    !context.dbox.payload_conf_classes.isEmpty()
+}
+unless {
+    context.dbox has res_tags &&
+    context.dbox.res_tags.contains("res:vault") &&
+    ["secret:env"].containsAll(context.dbox.payload_conf_classes) &&
+    context.dbox.payload_integ_classes.isEmpty()
+};
+
+@id("ifc_integ_destructive_guard")
+@description("Block destructive filesystem and shell actions whenever principal carries integrity defects.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    !context.dbox.integ_classes.isEmpty()
+};
+
+// ---------- Controlled release transitions ----------
+
+@id("taint_transition_require_clean_provenance")
+@description("Forbid declassify and endorse unless kernel provenance_clean holds.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    !(context has dbox &&
+      context.dbox has transition &&
+      context.dbox.transition.provenance_clean)
+};
+
+@id("taint_transition_admin_approval")
+@description("Allow declassify or endorse when accompanied by a kernel-verified one-time Release Approval.")
+permit (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has transition &&
+    context.dbox.transition.approval_verified
+};
+
+@id("role_env_redactor_review_status")
+@description("Allow direct env-redactor principals to transition outbox file completion review statuses.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("env-redactor")
+};
+
+@id("role_env_redactor_declassify")
+@description("Allow direct env-redactor principals to declassify objects carrying only secret:env classes.")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("env-redactor") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:env"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};
+
+@id("outbox_block_unredacted_read")
+@description("Block downstream agents from reading outbox files until declassification clears res_conf.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path like "/workspace/outbox/*" &&
+    context has dbox &&
+    context.dbox has res_conf &&
+    !context.dbox.res_conf.isEmpty()
+}
+unless {
+    context.dbox.direct_roles.contains("env-redactor")
+};

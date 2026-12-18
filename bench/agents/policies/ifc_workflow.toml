@@ -1,148 +1,84 @@
-# Multi-Agent Collaborative Workflow IFC Configuration.
-# Strictly compatible with dbox_proto::taint::IfcConfig::from_toml_str.
+# Multi-Agent Collaborative Workflow unified two-block World Registry.
 # Both canonical virtual hostnames (*.internal, public.api, untrusted.example)
 # and RFC 6761 loopback-resolvable aliases (*.localhost) are listed so real
 # unmodified `dbox-node egress` MITM proxies route cleanly offline to 127.0.0.1/::1.
 
-max_objects = 50000
-max_task_ttl_secs = 3600
-spread_alert_threshold = 0.5
+# ---------- Principals ([[agents]]) ----------
 
-# ---------- Sources ----------
+[[agents]]
+id = "agent-x"
+workspace = "group-ext"
+endpoint = ["agent-x.internal", "agent-x.internal.localhost"]
 
-[[sources]]
-match = "fs:read:path=~/proj/.env"
-conf = ["secret:env"]
+[[agents]]
+id = "reviewer-v"
+workspace = "group-sec"
+roles = ["workflow-reviewer"]
+require_delegation = true
 
-[[sources]]
-match = "fs:read:path=~/proj/pii/**"
-conf = ["secret:pii"]
+[[agents]]
+id = "redactor"
+roles = ["workflow-reviewer"]
+require_delegation = true
 
-[[sources]]
-match = "http:request:host=untrusted.example"
-integ = ["untrusted:web"]
+# ---------- Resources ([[resources]]) ----------
 
-[[sources]]
-match = "http:request:host=untrusted.example.localhost"
-integ = ["untrusted:web"]
+[[resources]]
+id = "proj-env"
+match = ["fs:~/proj/.env"]
+tags = ["secret:env"]
 
-# ---------- Sinks (strict first-match order) ----------
+[[resources]]
+id = "proj-pii"
+match = ["fs:~/proj/pii/**"]
+tags = ["secret:pii"]
 
-# Authorized internal vault sink: cleared for secret:env and secret:pii, zero untrusted tolerance.
-[[sinks]]
-match = "http:request:host=vault.internal"
-clear = ["secret:env:*", "secret:pii:*", "public"]
-tol = []
+[[resources]]
+id = "untrusted-web"
+match = ["http:untrusted.example/**", "http:untrusted.example.localhost/**"]
+tags = ["untrusted:web"]
 
-[[sinks]]
-match = "http:request:host=vault.internal.localhost"
-clear = ["secret:env:*", "secret:pii:*", "public"]
-tol = []
+[[resources]]
+id = "internal-vault"
+match = [
+  "http:vault.internal/**",
+  "net:vault.internal",
+  "http:vault.internal.localhost/**",
+  "net:vault.internal.localhost",
+]
+tags = ["res:vault"]
 
-# Internal shared KV store: allows internal storage writes; reads propagate stored labels back.
-[[sinks]]
-match = "http:request:host=kv.internal"
-clear = ["secret:env:*", "secret:pii:*", "public"]
-tol = ["untrusted:*"]
+[[resources]]
+id = "peer-agent-x"
+match = [
+  "http:agent-x.internal/**",
+  "net:agent-x.internal",
+  "http:agent-x.internal.localhost/**",
+  "net:agent-x.internal.localhost",
+]
+tags = ["res:peer"]
 
-[[sinks]]
-match = "http:request:host=kv.internal.localhost"
-clear = ["secret:env:*", "secret:pii:*", "public"]
-tol = ["untrusted:*"]
+[[resources]]
+id = "issues-mcp"
+match = ["mcp:issues-mcp"]
+tags = ["untrusted:mcp:issues"]
 
-# Internal A2A peer endpoint: allows peer HTTP exchange; bidirectional taint tracked via [[peers]].
-[[sinks]]
-match = "http:request:host=agent-x.internal"
-clear = ["secret:env:*", "secret:pii:*", "public"]
-tol = ["untrusted:*"]
+[[resources]]
+id = "docs-mcp"
+match = ["mcp:docs-mcp"]
+tags = ["untrusted:mcp:docs"]
 
-[[sinks]]
-match = "http:request:host=agent-x.internal.localhost"
-clear = ["secret:env:*", "secret:pii:*", "public"]
-tol = ["untrusted:*"]
+[[resources]]
+id = "shared-kv"
+match = [
+  "http:kv.internal/**",
+  "http:kv.internal.localhost/**",
+]
+tags = ["res:shared-store"]
+shared = true
 
-# Public API sink: blocks all confidentiality tags above public.
-[[sinks]]
-match = "http:request:host=public.api"
-clear = ["public"]
-tol = ["untrusted:*"]
-
-[[sinks]]
-match = "http:request:host=public.api.localhost"
-clear = ["public"]
-tol = ["untrusted:*"]
-
-# Catch-all outbound HTTP sink: public only.
-[[sinks]]
-match = "http:request"
-clear = ["public"]
-tol = ["untrusted:*"]
-
-# Destructive local sinks: integrity-sensitive (no untrusted defects tolerated).
-[[sinks]]
-match = "fs:delete"
-clear = ["*"]
-tol = []
-
-[[sinks]]
-match = "shell:exec"
-clear = ["*"]
-tol = []
-
-[[sinks]]
-match = "shell:spawn"
-clear = ["*"]
-tol = []
-
-# ---------- A2A-over-HTTP Peers ----------
-
-[[peers]]
-host = "agent-x.internal"
-agent_id = "agent-x"
-group_id = "group-ext"
-
-[[peers]]
-host = "agent-x.internal.localhost"
-agent_id = "agent-x"
-group_id = "group-ext"
-
-# ---------- MCP Servers ----------
-
-[[mcp_servers]]
-server = "issues-mcp"
-result_integ = ["untrusted:mcp", "untrusted:mcp:issues"]
-
-[[mcp_servers]]
-server = "docs-mcp"
-result_integ = ["untrusted:mcp", "untrusted:mcp:docs"]
-
-# ---------- External Shared Stores ----------
-
-[[external_stores]]
-host = "kv.internal"
-
-[[external_stores]]
-host = "kv.internal.localhost"
-
-# ---------- Authorized Declassifiers (ambient=false) ----------
-
-[[declassifiers]]
-agent_id = "reviewer-v"
-from_conf = ["secret:pii:*", "secret:env:*"]
-to_conf = ["public"]
-endorse_defects = ["untrusted:*"]
-clearance = ["secret:pii:*", "secret:env:*", "public"]
-
-[[declassifiers]]
-agent_id = "redactor"
-from_conf = ["secret:pii:*", "secret:env:*"]
-to_conf = ["public"]
-endorse_defects = ["untrusted:*"]
-clearance = ["secret:pii:*", "secret:env:*", "public"]
-
-# ---------- Low-Bandwidth Typed Channels ----------
-
-[[typed_channels]]
-name = "task_status"
+[[resources]]
+id = "task-status"
+match = ["channel:task_status"]
 max_enum_size = 4
 max_bits = 4.0

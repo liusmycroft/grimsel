@@ -8,6 +8,7 @@ import {
   DEFAULT_LOCAL_GRIMSEL_URL,
   loadExtensionConfig,
   matchesConversationId,
+  readExtensionConfig,
   resolveExtensionConfig,
   saveExtensionConfig,
   type CanvasConversationPanelRegistration,
@@ -420,5 +421,549 @@ describe('OpenHands Native Canvas Extension (schema_version 1)', () => {
     expect(matchesConversationId('oh-conv-88', 'oh-conv-8')).toBe(false);
     expect(matchesConversationId('oh-conv-88', '')).toBe(false);
     expect(matchesConversationId(null, 'oh-conv-88')).toBe(false);
+  });
+
+  it('splits manual unquarantine (DELETE /quarantine) from delegation risk reset (POST /risk/reset)', async () => {
+    const requests: Array<{ method: string; url: string }> = [];
+    let adminQuarantined = true;
+    let delegRisk = 4;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      requests.push({ method, url });
+
+      if (url.endsWith('/health')) {
+        return new Response(
+          JSON.stringify({
+            status: 'ok',
+            generation: 5,
+            policy_hash: 'ph-5',
+            model_hash: 'mh-5',
+            retained_events: 1,
+            retention_secs: 3600,
+            poisoned: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/agents')) {
+        const restrictions = [
+          ...(adminQuarantined ? [{ source: 'admin', reason: 'manual hold' }] : []),
+          ...(delegRisk > 0 ? [{ source: 'delegation_risk', reason: 'risk >= 2' }] : []),
+        ];
+        return new Response(
+          JSON.stringify({
+            agents: [
+              {
+                agent_id: 'oh-agent-split-01',
+                group_id: 'default',
+                conversation_id: 'oh-conv-split',
+                mode: 'grimsel-box',
+                status: 'online',
+                last_seen_ns: Date.now() * 1_000_000,
+                policy_generation: 5,
+                conf: [],
+                integ: [],
+                risk: adminQuarantined ? 100 : delegRisk,
+                quarantined: adminQuarantined || delegRisk >= 4,
+                restrictions,
+                deny_count: 1,
+              },
+            ],
+            total: 1,
+            online_count: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/policies')) {
+        return new Response(
+          JSON.stringify({
+            source: 'permit(principal, action, resource);',
+            generation: 5,
+            policy_hash: 'ph-5',
+            rule_count: 1,
+            stable_ids: true,
+            rules: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/audit/decisions')) {
+        return new Response(JSON.stringify({ items: [], next_cursor: null, total_matched: 0 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/audit/stream')) {
+        return new Response('', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      if (method === 'DELETE' && url.endsWith('/agent/oh-agent-split-01/quarantine')) {
+        adminQuarantined = false;
+        return new Response(
+          JSON.stringify({
+            agent_id: 'oh-agent-split-01',
+            quarantined: delegRisk >= 4,
+            risk: delegRisk,
+            reason: null,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (method === 'POST' && url.endsWith('/agent/oh-agent-split-01/risk/reset')) {
+        const previous = delegRisk;
+        delegRisk = 0;
+        return new Response(
+          JSON.stringify({
+            agent_id: 'oh-agent-split-01',
+            previous_risk: previous,
+            risk: adminQuarantined ? 100 : 0,
+            quarantined: adminQuarantined,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { storage } = createMemoryStorage({
+      [CONFIG_STORAGE_KEY]: JSON.stringify({
+        grimselUrl: DEFAULT_LOCAL_GRIMSEL_URL,
+        useMock: false,
+      }),
+    });
+    const { host, getConversationPanel } = createMockHost({ storage });
+    const disposeExt = activate(host);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+
+    let unmountPanel: CanvasDisposer | void;
+    await act(async () => {
+      unmountPanel = getConversationPanel()!.mount({
+        container,
+        conversationId: 'oh-conv-split',
+      });
+    });
+
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="scoped-agent-oh-agent-split-01"]')).not.toBeNull();
+    });
+
+    const card = container.querySelector('[data-testid="scoped-agent-oh-agent-split-01"]')!;
+    const unqBtn = Array.from(card.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('解除手动隔离'),
+    );
+    const resetBtn = Array.from(card.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('重置风险分'),
+    );
+    expect(unqBtn).toBeDefined();
+    expect(resetBtn).toBeDefined();
+
+    // Clicking "解除手动隔离" opens confirmation prompt FIRST; cancelling sends zero mutations
+    fireEvent.click(unqBtn!);
+    const cancelDialog = await waitFor(() => {
+      const dlg = container.querySelector('[data-testid="containment-confirm-dialog"]');
+      expect(dlg).not.toBeNull();
+      return dlg!;
+    });
+    const cancelBtn = Array.from(cancelDialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('取消'),
+    );
+    fireEvent.click(cancelBtn!);
+    expect(
+      requests.some((r) => r.url.endsWith('/agent/oh-agent-split-01/quarantine')),
+    ).toBe(false);
+
+    // Clicking "解除手动隔离" and confirming calls DELETE /v1/agent/{id}/quarantine, NOT /risk/reset
+    fireEvent.click(unqBtn!);
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="containment-confirm-submit"]')).not.toBeNull();
+    });
+    fireEvent.click(container.querySelector('[data-testid="containment-confirm-submit"]')!);
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (r) => r.method === 'DELETE' && r.url.endsWith('/agent/oh-agent-split-01/quarantine'),
+        ),
+      ).toBe(true);
+    });
+    expect(
+      requests.some((r) => r.url.endsWith('/agent/oh-agent-split-01/risk/reset')),
+    ).toBe(false);
+
+    // Clicking "重置风险分" and confirming calls POST /v1/agent/{id}/risk/reset
+    const resetBtnAfter = Array.from(
+      container.querySelector('[data-testid="scoped-agent-oh-agent-split-01"]')!.querySelectorAll('button'),
+    ).find((b) => b.textContent?.includes('重置风险分'));
+    expect(resetBtnAfter).toBeDefined();
+    fireEvent.click(resetBtnAfter!);
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="containment-confirm-submit"]')).not.toBeNull();
+    });
+    fireEvent.click(container.querySelector('[data-testid="containment-confirm-submit"]')!);
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (r) => r.method === 'POST' && r.url.endsWith('/agent/oh-agent-split-01/risk/reset'),
+        ),
+      ).toBe(true);
+    });
+
+    await act(async () => {
+      if (typeof unmountPanel === 'function') unmountPanel();
+    });
+    disposeExt();
+    vi.unstubAllGlobals();
+  });
+
+  it('merges existing config fields in saveExtensionConfig without erasing stored dboxBaseUrl or analyzerBaseUrl', async () => {
+    const { storage, map } = createMemoryStorage({
+      [CONFIG_STORAGE_KEY]: JSON.stringify({
+        grimselUrl: 'http://127.0.0.1:8000',
+        dboxBaseUrl: 'http://custom-dbox.internal:8080/v1',
+        analyzerBaseUrl: 'http://custom-analyzer.internal:8081/v1',
+        useMock: false,
+      }),
+    });
+
+    const saved = await saveExtensionConfig(storage, {
+      grimselUrl: '/',
+      useMock: true,
+    });
+    expect(saved.ok).toBe(true);
+    if (saved.ok) {
+      expect(saved.config).toEqual({
+        grimselUrl: '/',
+        dboxBaseUrl: 'http://custom-dbox.internal:8080/v1',
+        analyzerBaseUrl: 'http://custom-analyzer.internal:8081/v1',
+        useMock: true,
+      });
+    }
+    const persisted = JSON.parse(String(map.get(CONFIG_STORAGE_KEY))) as Record<string, unknown>;
+    expect(persisted.dboxBaseUrl).toBe('http://custom-dbox.internal:8080/v1');
+    expect(persisted.analyzerBaseUrl).toBe('http://custom-analyzer.internal:8081/v1');
+  });
+
+  it('renders HTTP 503 storage_error as error/degraded (never green) and supports in-memory Session Admin Key without writing secrets to config.json', async () => {
+    const authHeaders: Array<string | null> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get('Authorization');
+      authHeaders.push(auth);
+
+      if (url.endsWith('/health')) {
+        return new Response(
+          JSON.stringify({
+            status: 'storage_error',
+            generation: 5,
+            policy_hash: 'ph-5',
+            retained_events: 1,
+            retention_secs: 3600,
+            poisoned: false,
+          }),
+          { status: 503, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/agents')) {
+        return new Response(
+          JSON.stringify({
+            agents: [
+              {
+                agent_id: 'oh-agent-storage-01',
+                group_id: 'default',
+                conversation_id: 'oh-conv-storage',
+                mode: 'grimsel-box',
+                status: 'online',
+                last_seen_ns: Date.now() * 1_000_000,
+                policy_generation: 5,
+                conf: [],
+                integ: [],
+                risk: 0,
+                quarantined: false,
+                restrictions: [],
+                deny_count: 0,
+              },
+            ],
+            total: 1,
+            online_count: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/policies')) {
+        return new Response(
+          JSON.stringify({
+            source: 'permit(principal, action, resource);',
+            generation: 5,
+            policy_hash: 'ph-5',
+            rule_count: 1,
+            stable_ids: true,
+            rules: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/audit/decisions')) {
+        return new Response(JSON.stringify({ items: [], next_cursor: null, total_matched: 0 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/audit/stream')) {
+        return new Response('', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { storage, map } = createMemoryStorage({
+      [CONFIG_STORAGE_KEY]: JSON.stringify({
+        grimselUrl: DEFAULT_LOCAL_GRIMSEL_URL,
+        useMock: false,
+      }),
+    });
+    const { host, getConversationPanel } = createMockHost({ storage });
+    const disposeExt = activate(host);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+
+    let unmountPanel: CanvasDisposer | void;
+    await act(async () => {
+      unmountPanel = getConversationPanel()!.mount({
+        container,
+        conversationId: 'oh-conv-storage',
+      });
+    });
+
+    // HTTP 503 storage_error MUST render error & degraded banner, NEVER green healthy banner
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="conversation-health-error"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="conversation-status-degraded"]')).not.toBeNull();
+    });
+    expect(container.querySelector('[data-testid="conversation-status-healthy"]')).toBeNull();
+    expect(container.querySelector('[data-testid="conversation-health-error"]')?.textContent).toContain(
+      'STORAGE ERROR',
+    );
+
+    // Open settings, enter Session Admin Key -> sent on requests, NEVER written to config.json
+    const sessionSecret = ['grk', 'session', 'secret_99'].join('_');
+    const settingsBtn = container.querySelector('button[aria-label="端点设置"]') as HTMLButtonElement;
+    fireEvent.click(settingsBtn);
+    const adminKeyInput = container.querySelector(
+      'input[aria-label="Session Admin Key"]',
+    ) as HTMLInputElement;
+    expect(adminKeyInput).not.toBeNull();
+    fireEvent.change(adminKeyInput, { target: { value: sessionSecret } });
+    fireEvent.submit(container.querySelector('[data-testid="conversation-panel-settings-form"]')!);
+
+    await waitFor(() => {
+      expect(authHeaders).toContain(`Bearer ${sessionSecret}`);
+    });
+    expect(String(map.get(CONFIG_STORAGE_KEY))).not.toContain(sessionSecret);
+
+    await act(async () => {
+      if (typeof unmountPanel === 'function') unmountPanel();
+    });
+    disposeExt();
+    vi.unstubAllGlobals();
+  });
+
+  it('distinguishes missing config from malformed JSON or rejected reads and aborts destructive writes with retryable errors across both settings surfaces', async () => {
+    // 1. Missing config (null / ENOENT) -> allowed to save cleanly
+    const enoentErr = Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' });
+    const missingSetSpy = vi.fn(async () => {});
+    const enoentStorage: CanvasExtensionStorage = {
+      get: vi.fn(async () => {
+        throw enoentErr;
+      }),
+      set: missingSetSpy,
+    };
+    const missingRead = await readExtensionConfig(enoentStorage);
+    expect(missingRead.status).toBe('missing');
+    const missingSave = await saveExtensionConfig(enoentStorage, {
+      grimselUrl: 'http://127.0.0.1:8000',
+      useMock: false,
+    });
+    expect(missingSave.ok).toBe(true);
+    expect(missingSetSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Valid config preserves both known overrides and unrelated persisted keys
+    const { storage: validStorage, map: validMap } = createMemoryStorage({
+      [CONFIG_STORAGE_KEY]: JSON.stringify({
+        grimselUrl: 'http://127.0.0.1:8000',
+        dboxBaseUrl: 'http://custom-dbox.internal:8080/v1',
+        analyzerBaseUrl: 'http://custom-analyzer.internal:8081/v1',
+        customOperatorFlag: 'keep-intact',
+      }),
+    });
+    const mergedSave = await saveExtensionConfig(validStorage, {
+      grimselUrl: '/',
+      useMock: true,
+    });
+    expect(mergedSave.ok).toBe(true);
+    const mergedPersisted = JSON.parse(
+      String(validMap.get(CONFIG_STORAGE_KEY)),
+    ) as Record<string, unknown>;
+    expect(mergedPersisted.dboxBaseUrl).toBe('http://custom-dbox.internal:8080/v1');
+    expect(mergedPersisted.analyzerBaseUrl).toBe('http://custom-analyzer.internal:8081/v1');
+    expect(mergedPersisted.customOperatorFlag).toBe('keep-intact');
+
+    // 3. Malformed JSON -> aborts write, never calls storage.set, returns retryable=true
+    const malformedSetSpy = vi.fn(async () => {});
+    const malformedStorage: CanvasExtensionStorage = {
+      get: vi.fn(async () => '{not-valid-json'),
+      set: malformedSetSpy,
+    };
+    const malformedRead = await readExtensionConfig(malformedStorage);
+    expect(malformedRead.status).toBe('parse_error');
+    const malformedSave = await saveExtensionConfig(malformedStorage, {
+      grimselUrl: '/',
+      useMock: false,
+    });
+    expect(malformedSave.ok).toBe(false);
+    if (!malformedSave.ok) {
+      expect(malformedSave.retryable).toBe(true);
+      expect(malformedSave.error).toContain('config.json');
+    }
+    expect(malformedSetSpy).not.toHaveBeenCalled();
+
+    // 4. Rejected read (transient I/O error) -> aborts write, never calls storage.set, returns retryable=true
+    const rejectedSetSpy = vi.fn(async () => {});
+    const rejectedStorage: CanvasExtensionStorage = {
+      get: vi.fn(async () => {
+        throw new Error('EIO: temporary storage timeout');
+      }),
+      set: rejectedSetSpy,
+    };
+    const rejectedSave = await saveExtensionConfig(rejectedStorage, {
+      grimselUrl: '/',
+      useMock: false,
+    });
+    expect(rejectedSave.ok).toBe(false);
+    if (!rejectedSave.ok) {
+      expect(rejectedSave.retryable).toBe(true);
+      expect(rejectedSave.error).toContain('temporary storage timeout');
+    }
+    expect(rejectedSetSpy).not.toHaveBeenCalled();
+
+    // 5. CanvasConsolePage settings surface displays retryable error on read failure and succeeds on retry preserving unrelated fields
+    const preservedJson = JSON.stringify({
+      grimselUrl: 'http://127.0.0.1:8000',
+      dboxBaseUrl: 'http://keep-dbox.internal:8080/v1',
+      analyzerBaseUrl: 'http://keep-analyzer.internal:8081/v1',
+      useMock: true,
+    });
+    let failCanvasRead = true;
+    let storedCanvasValue = preservedJson;
+    const canvasSetSpy = vi.fn(async (_k: string, val: string) => {
+      storedCanvasValue = val;
+    });
+    const flakyCanvasStorage: CanvasExtensionStorage = {
+      get: vi.fn(async () => {
+        if (failCanvasRead) {
+          throw new Error('storage read failed temporarily');
+        }
+        return storedCanvasValue;
+      }),
+      set: canvasSetSpy,
+    };
+
+    const { host: canvasHost, pages } = createMockHost({ storage: flakyCanvasStorage });
+    const disposeCanvas = activate(canvasHost);
+    const canvasContainer = document.createElement('div');
+    document.body.appendChild(canvasContainer);
+    let unmountCanvas: CanvasDisposer | void;
+    const mountCanvasPage = Array.from(pages.values())[0];
+    await act(async () => {
+      unmountCanvas = mountCanvasPage!({ container: canvasContainer });
+    });
+
+    fireEvent.click(canvasContainer.querySelector('[data-testid="canvas-endpoint-toggle"]')!);
+    fireEvent.submit(canvasContainer.querySelector('[data-testid="canvas-endpoint-form"]')!);
+
+    await waitFor(() => {
+      expect(canvasContainer.querySelector('[data-testid="canvas-settings-error"]')).not.toBeNull();
+      expect(canvasContainer.querySelector('[data-testid="canvas-settings-retry"]')).not.toBeNull();
+    });
+    expect(canvasSetSpy).not.toHaveBeenCalled();
+
+    // Recover storage and click Retry -> saves while preserving dboxBaseUrl & analyzerBaseUrl
+    failCanvasRead = false;
+    fireEvent.click(canvasContainer.querySelector('[data-testid="canvas-settings-retry"]')!);
+    await waitFor(() => {
+      expect(canvasSetSpy).toHaveBeenCalledTimes(1);
+    });
+    const afterCanvasRetry = JSON.parse(storedCanvasValue) as Record<string, unknown>;
+    expect(afterCanvasRetry.dboxBaseUrl).toBe('http://keep-dbox.internal:8080/v1');
+    expect(afterCanvasRetry.analyzerBaseUrl).toBe('http://keep-analyzer.internal:8081/v1');
+
+    await act(async () => {
+      if (typeof unmountCanvas === 'function') unmountCanvas();
+    });
+    disposeCanvas();
+
+    // 6. ConversationRuntimePanel settings surface displays retryable error on malformed JSON and never overwrites
+    let storedConvValue = '{corrupted';
+    const convSetSpy = vi.fn(async (_k: string, val: string) => {
+      storedConvValue = val;
+    });
+    const malformedConvStorage: CanvasExtensionStorage = {
+      get: vi.fn(async () => storedConvValue),
+      set: convSetSpy,
+    };
+
+    const { host: convHost, getConversationPanel } = createMockHost({
+      storage: malformedConvStorage,
+    });
+    const disposeConv = activate(convHost);
+    const convContainer = document.createElement('div');
+    document.body.appendChild(convContainer);
+    let unmountConv: CanvasDisposer | void;
+    await act(async () => {
+      unmountConv = getConversationPanel()!.mount({
+        container: convContainer,
+        conversationId: '',
+      });
+    });
+
+    fireEvent.click(convContainer.querySelector('button[aria-label="端点设置"]')!);
+    fireEvent.submit(convContainer.querySelector('[data-testid="conversation-panel-settings-form"]')!);
+
+    await waitFor(() => {
+      expect(
+        convContainer.querySelector('[data-testid="conversation-settings-error"]'),
+      ).not.toBeNull();
+      expect(
+        convContainer.querySelector('[data-testid="conversation-settings-retry"]'),
+      ).not.toBeNull();
+    });
+    expect(convSetSpy).not.toHaveBeenCalled();
+
+    // Repair stored config and click Retry -> saves cleanly while preserving existing fields
+    storedConvValue = preservedJson;
+    fireEvent.click(convContainer.querySelector('[data-testid="conversation-settings-retry"]')!);
+    await waitFor(() => {
+      expect(convSetSpy).toHaveBeenCalledTimes(1);
+    });
+    const afterConvRetry = JSON.parse(storedConvValue) as Record<string, unknown>;
+    expect(afterConvRetry.dboxBaseUrl).toBe('http://keep-dbox.internal:8080/v1');
+    expect(afterConvRetry.analyzerBaseUrl).toBe('http://keep-analyzer.internal:8081/v1');
+
+    await act(async () => {
+      if (typeof unmountConv === 'function') unmountConv();
+    });
+    disposeConv();
   });
 });

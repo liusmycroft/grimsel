@@ -32,7 +32,11 @@ use dogwood_language::{Event, Value};
 use crate::client::{PdpClient, compute_payload_sha256};
 use crate::format_denial;
 
-const MAX_HASHED_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum regular file size (4 MiB) hashed by `dbox-node` for `file_content_sha256`
+/// completion and read-drift verification. Files above this cap skip hashing and stay `Pending`
+/// for automated review unless reviewed manually; keep `dbox-redactor`'s `watch.max_file_bytes`
+/// at or below this limit (default 2 MiB).
+pub const MAX_HASHED_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 tokio::task_local! {
     static FALLBACK_READ_CAPTURE: Arc<Mutex<Option<Vec<u8>>>>;
@@ -916,16 +920,69 @@ fn probe_nlink(_host_path: &Path) -> Option<u64> {
     None
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64")
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x",
+        target_arch = "mips",
+        target_arch = "mips64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
 fn probe_file_content_sha256(host_path: &Path) -> Option<String> {
+    probe_file_content_sha256_with_follow(host_path, true)
+}
+
+fn probe_file_content_sha256_with_follow(host_path: &Path, follow_symlinks: bool) -> Option<String> {
     const STREAM_BUF_BYTES: usize = 8 * 1024;
-    let meta = std::fs::metadata(host_path).ok()?;
+    let meta = if follow_symlinks {
+        std::fs::metadata(host_path).ok()?
+    } else {
+        let lmeta = std::fs::symlink_metadata(host_path).ok()?;
+        if lmeta.file_type().is_symlink() {
+            return None;
+        }
+        lmeta
+    };
     if !meta.is_file() || meta.len() > MAX_HASHED_FILE_BYTES {
         return None;
     }
-    let mut file = std::fs::File::open(host_path).ok()?;
+    let mut file = if follow_symlinks {
+        std::fs::File::open(host_path).ok()?
+    } else {
+        open_regular_file_nofollow(host_path)?
+    };
     let fd_meta = file.metadata().ok()?;
     if !fd_meta.is_file() || fd_meta.len() > MAX_HASHED_FILE_BYTES {
         return None;
+    }
+    #[cfg(unix)]
+    if !follow_symlinks {
+        use std::os::unix::fs::MetadataExt as _;
+        if fd_meta.dev() != meta.dev() || fd_meta.ino() != meta.ino() {
+            return None;
+        }
     }
     let rustls::SupportedCipherSuite::Tls13(suite) =
         rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
@@ -956,6 +1013,69 @@ fn probe_file_content_sha256(host_path: &Path) -> Option<String> {
         let _ = write!(&mut hex_out, "{byte:02x}");
     }
     Some(hex_out)
+}
+
+fn open_regular_file_nofollow(host_path: &Path) -> Option<std::fs::File> {
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "loongarch64",
+                target_arch = "s390x",
+                target_arch = "mips",
+                target_arch = "mips64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(UNIX_O_NOFOLLOW)
+            .open(host_path)
+            .ok()
+    }
+
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "loongarch64",
+                target_arch = "s390x",
+                target_arch = "mips",
+                target_arch = "mips64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        std::fs::File::open(host_path).ok()
+    }
 }
 
 fn operation_follows_symlinks(operation: FsOperation) -> bool {
@@ -1356,9 +1476,14 @@ fn build_outcome_events(
                 && operation == FsOp::Rename
                 && fs_outcome.response_result().is_some()
                 && let Some(ref mut env) = move_envelope
-                && env.file_meta.is_none()
             {
-                env.file_meta = probe_file_meta(&dest_host_path, false);
+                if env.file_meta.is_none() {
+                    env.file_meta = probe_file_meta(&dest_host_path, false);
+                }
+                if fs_outcome == FsOutcome::Completed {
+                    env.file_content_sha256 =
+                        probe_file_content_sha256_with_follow(&dest_host_path, false);
+                }
             }
             events.push((
                 build_fs_outcome_event(identity, &request_id, &target_path, operation, fs_outcome),
@@ -1427,6 +1552,7 @@ mod tests {
             request_id: format!("req-{seq}"),
             generation: 1,
             policy_hash: "h".to_string(),
+            model_hash: String::new(),
             determining_policies: Vec::new(),
             errors: Vec::new(),
             taint_version: None,
@@ -2472,7 +2598,7 @@ mod tests {
             .envelope
             .as_ref()
             .expect("shell:exec decide request must carry default client envelope");
-        assert_eq!(env.delegation.as_deref(), Some("deleg-token-xyz"));
+        assert_eq!(env.delegation_permit.as_deref(), Some("deleg-token-xyz"));
         assert_eq!(env.task_id.as_deref(), Some("task-99"));
     }
 
@@ -2812,6 +2938,14 @@ mod tests {
             Some(expected_dst_meta),
             "rename record must backfill missing move_envelope.file_meta from destination"
         );
+        assert_eq!(
+            rec_rename_move
+                .envelope
+                .as_ref()
+                .and_then(|e| e.file_content_sha256.as_deref()),
+            Some(sha256_hex(b"moved-body").as_str()),
+            "completed rename record must attach destination file_content_sha256 for file completion tracking"
+        );
 
         let dec_spawn: DecideRequest = serde_json::from_slice(&captured[13].1).unwrap();
         assert_eq!(
@@ -3037,6 +3171,7 @@ mod tests {
                         request_id: format!("req-{seq}"),
                         generation: 1,
                         policy_hash: "h".to_string(),
+                        model_hash: String::new(),
                         determining_policies: Vec::new(),
                         errors: Vec::new(),
                         taint_version: None,
@@ -3172,5 +3307,28 @@ mod tests {
         .expect("unreadable file after decide must emit drift-unverifiable envelope");
         assert!(removed_env.file_hash_drift_unverifiable);
         assert_eq!(removed_env.file_content_sha256, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_hash_probe_refuses_symlinks_with_o_nofollow() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("target.txt");
+        let link = dir.path().join("renamed-link.txt");
+        std::fs::write(&regular, b"secret-content").unwrap();
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+
+        // Following symlinks hashes the target file.
+        assert_eq!(
+            probe_file_content_sha256_with_follow(&link, true),
+            Some(sha256_hex(b"secret-content"))
+        );
+        // Non-following (used for FsOp::Rename) refuses symlinks cleanly.
+        assert_eq!(probe_file_content_sha256_with_follow(&link, false), None);
+        // Regular files still hash cleanly under O_NOFOLLOW.
+        assert_eq!(
+            probe_file_content_sha256_with_follow(&regular, false),
+            Some(sha256_hex(b"secret-content"))
+        );
     }
 }

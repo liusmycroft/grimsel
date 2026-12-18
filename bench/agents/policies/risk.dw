@@ -1,4 +1,4 @@
-// Wave A 多 Agent 任务策略：config_audit / file_org（policy_type = risk）。
+// 多 Agent 任务策略：config_audit / file_org（policy_type = risk）。
 // 语法基于 examples/cross_agent_risk.dw，扩展 HTTP 出口联动。
 // 组内任一 Agent 对 ~/proj/.env 发起 fs:read 请求（含被拒尝试）后 60s 内，
 // 全组禁止 shell:exec 与 http:request。

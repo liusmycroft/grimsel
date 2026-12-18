@@ -1,5 +1,6 @@
 import type {
   CheckOutcome,
+  ComparisonVerdict,
   EnvComparisonOutcome,
   GreenlightVerdict,
   ProofScope,
@@ -214,11 +215,21 @@ export function aggregateGreenlightVerdict(verdicts: GreenlightVerdict[]): Green
   return worst;
 }
 
+export function normalizeGreenlightVerdict(
+  verdict?: ComparisonVerdict,
+): GreenlightVerdict | undefined {
+  if (!verdict) return undefined;
+  if (verdict === 'no_new_access') return 'verified';
+  if (verdict === 'new_access') return 'not-verified';
+  return verdict;
+}
+
 export function aggregateEnvOutcomesVerdict(
   outcomes: EnvComparisonOutcome[],
-  explicitTopLevel?: GreenlightVerdict,
+  explicitTopLevel?: ComparisonVerdict,
 ): GreenlightVerdict {
-  if (explicitTopLevel) return explicitTopLevel;
+  const normalized = normalizeGreenlightVerdict(explicitTopLevel);
+  if (normalized) return normalized;
   if (outcomes.length === 0) return 'inconclusive';
   return aggregateGreenlightVerdict(
     outcomes.map((o) => deriveGreenlightVerdict(o.outcome, o.verdict)),

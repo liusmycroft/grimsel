@@ -9,62 +9,105 @@ use clap::Parser;
 use dbox_server::{
     AuthConfig, ControlPlaneConfig, DEFAULT_AUDIT_RETENTION_DAYS, DEFAULT_HEARTBEAT_TTL_SECS,
     DEFAULT_MAX_RETAINED_BYTES, DEFAULT_MAX_RETAINED_EVENTS, DEFAULT_POLICY_HISTORY_LIMIT,
-    DelegationConfig, EgressBudgetConfig, HttpOptions, IfcConfig, PdpConfig, PdpService,
-    RetentionConfig, RoRuntimeCacheConfig, RuntimeOptions, ScopedToken, SecurityBenchOptions,
-    SecurityConfig, build_router_with_options, parse_ifc_config_toml,
+    DelegationConfig, EgressBudgetConfig, HttpOptions, LayeredBootstrapConfig, LegacyIfcMigration,
+    PdpConfig, PdpService, RegistryConfig, RetentionConfig, RoRuntimeCacheConfig,
+    RolesBootstrapConfig, RuntimeControlsConfig, RuntimeOptions, ScopedToken,
+    SecurityBenchOptions, SecurityConfig, build_router_with_options, load_policy_dir,
+    parse_legacy_ifc_config_toml, parse_registry_config_toml, parse_roles_config_toml,
 };
 
+const ENV_LISTEN: &str = "GRIMSEL_LISTEN";
+const ENV_DB: &str = "GRIMSEL_DB";
+const ENV_POLICY: &str = "GRIMSEL_POLICY";
+const ENV_ADMIN_KEY: &str = "GRIMSEL_ADMIN_KEY";
 const ENV_ADMIN_TOKEN: &str = "DBOX_ADMIN_TOKEN";
 const ENV_NODE_TOKEN: &str = "DBOX_NODE_TOKEN";
+const ENV_AGENT_KEYS: &str = "GRIMSEL_AGENT_KEYS";
 const ENV_SCOPED_TOKENS: &str = "DBOX_SCOPED_TOKENS";
+const ENV_REGISTRY: &str = "GRIMSEL_REGISTRY";
+const ENV_RUNTIME_CONTROLS: &str = "GRIMSEL_RUNTIME_CONTROLS";
+const ENV_GRIMSEL_DELEGATION_KEY: &str = "GRIMSEL_DELEGATION_KEY";
 const ENV_DELEGATION_KEY: &str = "DBOX_DELEGATION_KEY";
+const ENV_GRIMSEL_IFC_CONFIG: &str = "GRIMSEL_IFC_CONFIG";
 const ENV_IFC_CONFIG: &str = "DBOX_IFC_CONFIG";
+const ENV_GRIMSEL_POLICY_DIR: &str = "GRIMSEL_POLICY_DIR";
+const ENV_POLICY_DIR: &str = "DBOX_POLICY_DIR";
+const ENV_GRIMSEL_ROLES_CONFIG: &str = "GRIMSEL_ROLES_CONFIG";
+const ENV_ROLES_CONFIG: &str = "DBOX_ROLES_CONFIG";
+const ENV_GRIMSEL_APPROVAL_KEY: &str = "GRIMSEL_APPROVAL_KEY";
 const ENV_APPROVAL_KEY: &str = "DBOX_APPROVAL_KEY";
+const ENV_GRIMSEL_CORS_ALLOW_ORIGINS: &str = "GRIMSEL_CORS_ALLOW_ORIGINS";
 const ENV_CORS_ALLOW_ORIGINS: &str = "DBOX_CORS_ALLOW_ORIGINS";
+const ENV_GRIMSEL_AUDIT_RETENTION_DAYS: &str = "GRIMSEL_AUDIT_RETENTION_DAYS";
 const ENV_AUDIT_RETENTION_DAYS: &str = "DBOX_AUDIT_RETENTION_DAYS";
+const ENV_GRIMSEL_HEARTBEAT_TTL_SECS: &str = "GRIMSEL_HEARTBEAT_TTL_SECS";
 const ENV_HEARTBEAT_TTL_SECS: &str = "DBOX_HEARTBEAT_TTL_SECS";
+const ENV_GRIMSEL_POLICY_HISTORY_LIMIT: &str = "GRIMSEL_POLICY_HISTORY_LIMIT";
 const ENV_POLICY_HISTORY_LIMIT: &str = "DBOX_POLICY_HISTORY_LIMIT";
+const ENV_GRIMSEL_MAX_RETAINED_EVENTS: &str = "GRIMSEL_MAX_RETAINED_EVENTS";
 const ENV_MAX_RETAINED_EVENTS: &str = "DBOX_MAX_RETAINED_EVENTS";
+const ENV_GRIMSEL_MAX_RETAINED_BYTES: &str = "GRIMSEL_MAX_RETAINED_BYTES";
 const ENV_MAX_RETAINED_BYTES: &str = "DBOX_MAX_RETAINED_BYTES";
+const ENV_GRIMSEL_RO_RUNTIME_PREFIXES: &str = "GRIMSEL_RO_RUNTIME_PREFIXES";
 const ENV_RO_RUNTIME_PREFIXES: &str = "DBOX_RO_RUNTIME_PREFIXES";
 const DEFAULT_DELEGATION_KID: &str = "k1";
+const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080";
+const DEFAULT_DB_PATH: &str = "./dbox-pdp.redb";
+const DEFAULT_RETENTION_SECS: u64 = 3_600;
+const DEFAULT_EGRESS_BUDGET_WINDOW_SECS: u64 = 60;
 
 #[derive(Debug, Parser)]
 #[command(name = "dbox-server", about = "Grimsel centralized Dogwood PDP server")]
 struct Cli {
-    /// Listen address (host:port)
-    #[arg(long, default_value = "127.0.0.1:8080")]
-    listen: String,
+    /// Listen address (host:port; falls back to GRIMSEL_LISTEN; default 127.0.0.1:8080)
+    #[arg(long)]
+    listen: Option<String>,
 
-    /// Path to persistent redb DurableLog file
-    #[arg(long, default_value = "./dbox-pdp.redb")]
-    db: PathBuf,
+    /// Path to persistent redb DurableLog file (falls back to GRIMSEL_DB; default ./dbox-pdp.redb)
+    #[arg(long)]
+    db: Option<PathBuf>,
 
     /// Run with an in-memory ephemeral DurableLog instead of a disk file
     #[arg(long)]
     ephemeral: bool,
 
-    /// Optional initial Dogwood (.dw) policy file
+    /// Optional initial Dogwood (.dw) policy file (mutually exclusive with --policy-dir; falls back to GRIMSEL_POLICY)
     #[arg(long)]
     policy: Option<PathBuf>,
 
-    /// Override persisted policy in the database with --policy (requires --policy)
+    /// Optional directory of layered Dogwood (.dw) policy documents (mutually exclusive with --policy; falls back to GRIMSEL_POLICY_DIR / DBOX_POLICY_DIR)
+    #[arg(long = "policy-dir", value_name = "DIR")]
+    policy_dir: Option<PathBuf>,
+
+    /// Path to unified 2-block World Registry TOML file (falls back to GRIMSEL_REGISTRY)
+    #[arg(long = "registry", value_name = "PATH")]
+    registry: Option<PathBuf>,
+
+    /// Path to optional operational runtime controls TOML file (falls back to GRIMSEL_RUNTIME_CONTROLS)
+    #[arg(long = "runtime-controls", value_name = "PATH")]
+    runtime_controls: Option<PathBuf>,
+
+    /// Deprecated: legacy roles TOML file (use --registry / GRIMSEL_REGISTRY instead; falls back to GRIMSEL_ROLES_CONFIG / DBOX_ROLES_CONFIG)
+    #[arg(long = "roles-config", value_name = "PATH")]
+    roles_config: Option<PathBuf>,
+
+    /// Override persisted policy/registry in the database with --policy, --policy-dir, --registry, or --roles-config
     #[arg(long)]
     override_policy: bool,
 
-    /// Event retention window in seconds for retrospective policy updates
-    #[arg(long, default_value_t = 3600)]
-    retention_secs: u64,
+    /// Event retention window in seconds for retrospective policy updates (default 3600)
+    #[arg(long)]
+    retention_secs: Option<u64>,
 
-    /// Per-group retained event admission limit; new events fail closed when reached (falls back to DBOX_MAX_RETAINED_EVENTS; default 100000)
+    /// Per-group retained event admission limit; new events fail closed when reached (falls back to GRIMSEL_MAX_RETAINED_EVENTS / DBOX_MAX_RETAINED_EVENTS; default 100000)
     #[arg(long = "max-retained-events")]
     max_retained_events: Option<usize>,
 
-    /// Per-group retained serialized byte admission limit; new events fail closed when reached (falls back to DBOX_MAX_RETAINED_BYTES; default 67108864)
+    /// Per-group retained serialized byte admission limit; new events fail closed when reached (falls back to GRIMSEL_MAX_RETAINED_BYTES / DBOX_MAX_RETAINED_BYTES; default 67108864)
     #[arg(long = "max-retained-bytes")]
     max_retained_bytes: Option<usize>,
 
-    /// Immutable read-only OS runtime path prefix (`/dir/`) or exact file eligible for ro_runtime_cacheable decisions (repeatable; replaces the defaults; falls back to comma-separated DBOX_RO_RUNTIME_PREFIXES)
+    /// Immutable read-only OS runtime path prefix (`/dir/`) or exact file eligible for ro_runtime_cacheable decisions (repeatable; replaces the defaults; falls back to comma-separated GRIMSEL_RO_RUNTIME_PREFIXES / DBOX_RO_RUNTIME_PREFIXES)
     #[arg(long = "ro-runtime-prefix", value_name = "PATH")]
     ro_runtime_prefixes: Vec<String>,
 
@@ -72,19 +115,19 @@ struct Cli {
     #[arg(long = "disable-ro-runtime-cache", default_value_t = false)]
     disable_ro_runtime_cache: bool,
 
-    /// Retention window in days for independent decision audit storage (falls back to DBOX_AUDIT_RETENTION_DAYS)
+    /// Retention window in days for independent decision audit storage (0 disables pruning; falls back to GRIMSEL_AUDIT_RETENTION_DAYS / DBOX_AUDIT_RETENTION_DAYS)
     #[arg(long = "audit-retention-days")]
     audit_retention_days: Option<u64>,
 
-    /// Agent heartbeat liveness TTL in seconds for online status (falls back to DBOX_HEARTBEAT_TTL_SECS)
+    /// Agent heartbeat liveness TTL in seconds for online status (falls back to GRIMSEL_HEARTBEAT_TTL_SECS / DBOX_HEARTBEAT_TTL_SECS)
     #[arg(long = "heartbeat-ttl-secs")]
     heartbeat_ttl_secs: Option<u64>,
 
-    /// Maximum number of policy history versions archived in META (falls back to DBOX_POLICY_HISTORY_LIMIT)
+    /// Maximum number of policy history versions archived in META (falls back to GRIMSEL_POLICY_HISTORY_LIMIT / DBOX_POLICY_HISTORY_LIMIT)
     #[arg(long = "policy-history-limit")]
     policy_history_limit: Option<usize>,
 
-    /// Allowed CORS origins (comma-separated or repeatable; use '*' for any origin; falls back to DBOX_CORS_ALLOW_ORIGINS)
+    /// Allowed CORS origins (comma-separated or repeatable; use '*' for any origin; falls back to GRIMSEL_CORS_ALLOW_ORIGINS / DBOX_CORS_ALLOW_ORIGINS)
     #[arg(
         long = "cors-allow-origins",
         value_name = "ORIGINS",
@@ -92,57 +135,57 @@ struct Cli {
     )]
     cors_allow_origins: Vec<String>,
 
-    /// Bearer token for admin policy updates (falls back to DBOX_ADMIN_TOKEN)
-    #[arg(long)]
-    admin_token: Option<String>,
+    /// Bearer Admin Key for administrative routes (falls back to GRIMSEL_ADMIN_KEY; compat alias --admin-token / DBOX_ADMIN_TOKEN)
+    #[arg(long = "admin-key", alias = "admin-token", value_name = "KEY")]
+    admin_key: Option<String>,
 
-    /// Shared Bearer token for mutually trusted node endpoints (falls back to DBOX_NODE_TOKEN, or --admin-token when unset; requires --admin-token)
-    #[arg(long)]
+    /// Removed shared node token (supplying this flag fails closed with a migration error)
+    #[arg(long = "node-token", hide = true)]
     node_token: Option<String>,
 
-    /// Per-node scoped Bearer token bound to a fixed agent@group identity (repeatable; merged with DBOX_SCOPED_TOKENS; requires --admin-token)
-    #[arg(long = "scoped-token", value_name = "TOKEN=AGENT@GROUP")]
-    scoped_tokens: Vec<String>,
+    /// Per-agent Bearer Agent Key bound to agent@workspace (repeatable; merged with GRIMSEL_AGENT_KEYS; compat alias --scoped-token / DBOX_SCOPED_TOKENS)
+    #[arg(
+        long = "agent-key",
+        alias = "scoped-token",
+        value_name = "KEY=AGENT@WORKSPACE"
+    )]
+    agent_keys: Vec<String>,
 
     /// Enable per-group concurrency-safe hard egress byte budget cap
     #[arg(long)]
     egress_budget_bytes: Option<u64>,
 
-    /// Rolling window in seconds for the hard egress byte budget (must be > 0)
-    #[arg(long, default_value_t = 60)]
-    egress_budget_window_secs: u64,
+    /// Rolling window in seconds for the hard egress byte budget (must be > 0; default 60)
+    #[arg(long)]
+    egress_budget_window_secs: Option<u64>,
 
     /// Fixed per-request header overhead bytes reserved for each http:request under the egress budget
     #[arg(long, default_value_t = 0)]
     egress_budget_overhead_bytes: u64,
 
-    /// Allow binding a non-loopback address without --admin-token
+    /// Allow binding a non-loopback address without --admin-key
     #[arg(long, default_value_t = false)]
     allow_unauthenticated: bool,
 
-    /// Delegation HMAC signing key as [KID=]SECRET (repeatable; first is active_kid, subsequent are verify-only; falls back to DBOX_DELEGATION_KEY)
+    /// Delegation HMAC signing key as [KID=]SECRET (repeatable; first is active_kid, subsequent are verify-only; falls back to GRIMSEL_DELEGATION_KEY / DBOX_DELEGATION_KEY)
     #[arg(long = "delegation-key", value_name = "KEY")]
     delegation_keys: Vec<String>,
 
-    /// Path to IFC TOML configuration file (falls back to DBOX_IFC_CONFIG)
+    /// Deprecated: legacy IFC TOML configuration file (use --registry / GRIMSEL_REGISTRY instead; falls back to GRIMSEL_IFC_CONFIG / DBOX_IFC_CONFIG)
     #[arg(long = "ifc-config", value_name = "PATH")]
     ifc_config: Option<PathBuf>,
 
-    /// Mark an agent ID as non-ambient (ambient=false; repeatable)
+    /// Deprecated: mark an agent ID as requiring delegation (prefer [[agents]].require_delegation in registry.toml)
     #[arg(long = "non-ambient-agent", value_name = "AGENT_ID")]
     non_ambient_agents: Vec<String>,
 
-    /// HMAC key for single-use admin approval tokens (falls back to DBOX_APPROVAL_KEY, or delegation active key when omitted)
+    /// HMAC key for single-use admin release approvals (falls back to GRIMSEL_APPROVAL_KEY / DBOX_APPROVAL_KEY, or delegation active key when omitted)
     #[arg(long = "approval-key", value_name = "KEY")]
     approval_key: Option<String>,
 
     /// Benchmark-only ablation preset (none|no-obligation|no-cedar-nt|post-record|post-allow-only|ephemeral-taint|naive-taint|no-declassify|no-precision-escapes|monolithic-taint|fail-closed-integ)
     #[arg(long, hide = true)]
     bench_ablation: Option<String>,
-
-    /// Fail closed on integrity defects for outbound actions matching no configured IFC sink rule
-    #[arg(long = "fail-closed-unmatched-integ", default_value_t = false)]
-    fail_closed_unmatched_integ: bool,
 }
 
 #[tokio::main]
@@ -159,86 +202,179 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
-    validate_policy_flags(cli.override_policy, cli.policy.as_deref())?;
+    // Shared node_token has been removed; fail closed with a clear migration error.
+    reject_removed_node_token(cli.node_token.as_deref(), &env_lookup)?;
+
+    let listen = resolve_string_with(cli.listen, ENV_LISTEN, DEFAULT_LISTEN_ADDR, &env_lookup)?;
+    let db_path = resolve_optional_path_with(cli.db, ENV_DB, &env_lookup)?
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DB_PATH));
+    let policy_path = resolve_optional_path_with(cli.policy, ENV_POLICY, &env_lookup)?;
+    let policy_dir = resolve_optional_path_pair_with(
+        cli.policy_dir,
+        ENV_GRIMSEL_POLICY_DIR,
+        ENV_POLICY_DIR,
+        &env_lookup,
+    )?;
+    let registry_path = resolve_optional_path_with(cli.registry, ENV_REGISTRY, &env_lookup)?;
+    let runtime_controls_path =
+        resolve_optional_path_with(cli.runtime_controls, ENV_RUNTIME_CONTROLS, &env_lookup)?;
+    let rc_overrides = match runtime_controls_path.as_deref() {
+        Some(path) => Some(load_runtime_controls_overrides(path)?),
+        None => None,
+    };
+    let roles_config_path = resolve_optional_path_pair_with(
+        cli.roles_config,
+        ENV_GRIMSEL_ROLES_CONFIG,
+        ENV_ROLES_CONFIG,
+        &env_lookup,
+    )?;
+    if roles_config_path.is_some() {
+        eprintln!(
+            "dbox-server: warning: --roles-config / {ENV_GRIMSEL_ROLES_CONFIG} is deprecated; migrate to --registry / {ENV_REGISTRY}"
+        );
+    }
+
+    validate_policy_flags(
+        cli.override_policy,
+        policy_path.as_deref(),
+        policy_dir.as_deref(),
+        registry_path.as_deref(),
+        roles_config_path.as_deref(),
+    )?;
+    let retention_secs = cli
+        .retention_secs
+        .or_else(|| rc_overrides.as_ref().and_then(|o| o.retention_secs))
+        .unwrap_or(DEFAULT_RETENTION_SECS);
+    let egress_budget_bytes = cli
+        .egress_budget_bytes
+        .or_else(|| rc_overrides.as_ref().and_then(|o| o.egress_budget_max_bytes));
+    let egress_budget_window_secs = cli
+        .egress_budget_window_secs
+        .or_else(|| rc_overrides.as_ref().and_then(|o| o.egress_budget_window_secs))
+        .unwrap_or(DEFAULT_EGRESS_BUDGET_WINDOW_SECS);
     let egress_budget = resolve_egress_budget(
-        cli.egress_budget_bytes,
-        cli.egress_budget_window_secs,
+        egress_budget_bytes,
+        egress_budget_window_secs,
         cli.egress_budget_overhead_bytes,
-        cli.retention_secs,
+        retention_secs,
     )?;
 
     let auth = AuthConfig {
-        admin_token: resolve_token(cli.admin_token, "--admin-token", ENV_ADMIN_TOKEN)?,
-        node_token: resolve_token(cli.node_token, "--node-token", ENV_NODE_TOKEN)?,
-        scoped_tokens: resolve_scoped_tokens(cli.scoped_tokens, ENV_SCOPED_TOKENS)?,
+        admin_token: resolve_admin_key_with(cli.admin_key, &env_lookup)?,
+        scoped_tokens: resolve_agent_keys_with(cli.agent_keys, &env_lookup)?,
     };
     auth.validate()?;
-    check_listen_auth(&cli.listen, &auth, cli.allow_unauthenticated)?;
+    check_listen_auth(&listen, &auth, cli.allow_unauthenticated)?;
 
-    let initial_policy = match &cli.policy {
+    let initial_policy = match &policy_path {
         Some(path) => Some(
             std::fs::read_to_string(path)
                 .map_err(|err| format!("failed to read policy file `{}`: {err}", path.display()))?,
         ),
         None => None,
     };
+    let initial_documents = match &policy_dir {
+        Some(dir) => Some(load_policy_dir(dir)?),
+        None => None,
+    };
+    let roles_config = load_roles_config_from_path(roles_config_path.as_deref())?;
+    let layered = LayeredBootstrapConfig {
+        initial_documents,
+        roles_config,
+    };
 
-    let security = resolve_security_config(
+    if !cli.non_ambient_agents.is_empty() {
+        eprintln!(
+            "dbox-server: warning: --non-ambient-agent is deprecated; set require_delegation = true in registry.toml [[agents]]"
+        );
+    }
+    let security = resolve_security_config_with(
         cli.delegation_keys,
+        registry_path,
+        runtime_controls_path,
         cli.ifc_config,
         cli.non_ambient_agents,
         cli.approval_key,
+        &env_lookup,
     )?;
-    let bench_options = resolve_bench_options(
-        cli.bench_ablation.as_deref(),
-        cli.fail_closed_unmatched_integ,
-    )?;
+    let bench_options = parse_bench_ablation(cli.bench_ablation.as_deref())?;
     let control_plane = ControlPlaneConfig {
-        audit_retention_days: resolve_positive_u64(
+        audit_retention_days: resolve_non_negative_u64_pair_with(
             cli.audit_retention_days,
             "--audit-retention-days",
+            ENV_GRIMSEL_AUDIT_RETENTION_DAYS,
             ENV_AUDIT_RETENTION_DAYS,
-            DEFAULT_AUDIT_RETENTION_DAYS,
+            rc_overrides
+                .as_ref()
+                .and_then(|o| o.audit_retention_days)
+                .unwrap_or(DEFAULT_AUDIT_RETENTION_DAYS),
+            &env_lookup,
         )?,
-        heartbeat_ttl_secs: resolve_positive_u64(
+        heartbeat_ttl_secs: resolve_positive_u64_pair_with(
             cli.heartbeat_ttl_secs,
             "--heartbeat-ttl-secs",
+            ENV_GRIMSEL_HEARTBEAT_TTL_SECS,
             ENV_HEARTBEAT_TTL_SECS,
-            DEFAULT_HEARTBEAT_TTL_SECS,
+            rc_overrides
+                .as_ref()
+                .and_then(|o| o.heartbeat_ttl_secs)
+                .unwrap_or(DEFAULT_HEARTBEAT_TTL_SECS),
+            &env_lookup,
         )?,
-        policy_history_limit: resolve_positive_usize(
+        policy_history_limit: resolve_positive_usize_pair_with(
             cli.policy_history_limit,
             "--policy-history-limit",
+            ENV_GRIMSEL_POLICY_HISTORY_LIMIT,
             ENV_POLICY_HISTORY_LIMIT,
-            DEFAULT_POLICY_HISTORY_LIMIT,
+            rc_overrides
+                .as_ref()
+                .and_then(|o| o.policy_history_limit)
+                .unwrap_or(DEFAULT_POLICY_HISTORY_LIMIT),
+            &env_lookup,
         )?,
         ..ControlPlaneConfig::default()
     };
     let http_options = HttpOptions {
-        cors_allow_origins: resolve_cors_origins(cli.cors_allow_origins, ENV_CORS_ALLOW_ORIGINS)?,
+        cors_allow_origins: resolve_cors_origins_pair_with(
+            cli.cors_allow_origins,
+            ENV_GRIMSEL_CORS_ALLOW_ORIGINS,
+            ENV_CORS_ALLOW_ORIGINS,
+            &env_lookup,
+        )?,
     };
     http_options.validate()?;
 
-    let retention = resolve_retention_config(
-        cli.retention_secs,
+    let retention = resolve_retention_config_with_defaults(
+        retention_secs,
         cli.max_retained_events,
         cli.max_retained_bytes,
+        rc_overrides
+            .as_ref()
+            .and_then(|o| o.max_retained_events)
+            .unwrap_or(DEFAULT_MAX_RETAINED_EVENTS),
+        rc_overrides
+            .as_ref()
+            .and_then(|o| o.max_retained_bytes)
+            .unwrap_or(DEFAULT_MAX_RETAINED_BYTES),
         &env_lookup,
     )?;
-    let ro_runtime = resolve_ro_runtime_config(
+    let ro_runtime = resolve_ro_runtime_config_with_fallback(
         cli.ro_runtime_prefixes,
         cli.disable_ro_runtime_cache,
+        rc_overrides
+            .as_ref()
+            .and_then(|o| o.ro_runtime_prefixes.as_deref()),
         &env_lookup,
     )?;
     let config = PdpConfig {
-        db_path: if cli.ephemeral { None } else { Some(cli.db) },
+        db_path: if cli.ephemeral { None } else { Some(db_path) },
         initial_policy,
         override_policy: cli.override_policy,
         retention,
         egress_budget,
     };
 
-    let service = Arc::new(PdpService::open_with_ro_runtime_cache(
+    let service = Arc::new(PdpService::open_with_layered_config(
         config,
         RuntimeOptions {
             bench_options,
@@ -247,12 +383,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         security,
         control_plane,
         ro_runtime.clone(),
+        layered,
     )?);
     let (_, health) = service.health();
     let has_admin_auth = auth.admin_token.is_some();
     let router = build_router_with_options(Arc::clone(&service), auth, http_options);
 
-    let listener = tokio::net::TcpListener::bind(&cli.listen).await?;
+    let listener = tokio::net::TcpListener::bind(&listen).await?;
     let addr = listener.local_addr()?;
     if !addr.ip().is_loopback() && !has_admin_auth && !cli.allow_unauthenticated {
         return Err(non_loopback_auth_error(addr).into());
@@ -274,23 +411,52 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn is_valid_delegation_kid(kid: &str) -> bool {
+    !kid.is_empty()
+        && kid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn looks_like_padded_base64(spec: &str) -> bool {
+    spec.len() >= 16
+        && spec.len().is_multiple_of(4)
+        && spec.ends_with('=')
+        && {
+            let body = spec.trim_end_matches('=');
+            let pad = spec.len() - body.len();
+            (pad == 1 || pad == 2)
+                && body.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_')
+                })
+        }
+}
+
 fn parse_delegation_key_spec(spec: &str) -> Result<(String, Vec<u8>), String> {
     if spec.is_empty() {
         return Err("delegation key must not be empty".to_string());
     }
+    if looks_like_padded_base64(spec) {
+        return Ok((DEFAULT_DELEGATION_KID.to_string(), spec.as_bytes().to_vec()));
+    }
     if let Some((kid, secret)) = spec.split_once('=') {
-        let kid = kid.trim();
-        if kid.is_empty() || kid.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        if kid.is_empty() {
+            return Err("invalid delegation key id ``: must be non-empty".to_string());
+        }
+        if is_valid_delegation_kid(kid) {
+            if secret.is_empty() {
+                return Err(format!(
+                    "invalid delegation key `{kid}`: secret must not be empty"
+                ));
+            }
+            return Ok((kid.to_string(), secret.as_bytes().to_vec()));
+        }
+        if spec.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(format!(
-                "invalid delegation key id `{kid}`: must be non-empty without whitespace or control characters"
+                "invalid delegation key id `{kid}`: must match [A-Za-z0-9_-]+"
             ));
         }
-        if secret.is_empty() {
-            return Err(format!(
-                "invalid delegation key `{kid}`: secret must not be empty"
-            ));
-        }
-        Ok((kid.to_string(), secret.as_bytes().to_vec()))
+        Ok((DEFAULT_DELEGATION_KID.to_string(), spec.as_bytes().to_vec()))
     } else {
         Ok((DEFAULT_DELEGATION_KID.to_string(), spec.as_bytes().to_vec()))
     }
@@ -345,61 +511,116 @@ fn build_delegation_config(
     }))
 }
 
-fn resolve_delegation_keys(
-    cli_values: Vec<String>,
-    env_key: &str,
-) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let mut entries = Vec::new();
-    for spec in cli_values {
-        entries.push(
-            parse_delegation_key_spec(&spec).map_err(|err| format!("--delegation-key: {err}"))?,
-        );
-    }
-    match std::env::var(env_key) {
-        Ok(raw) => entries.extend(parse_delegation_keys_csv(&raw, env_key)?),
-        Err(std::env::VarError::NotPresent) => {}
+fn lookup_env_pair(
+    primary: &'static str,
+    legacy: &'static str,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Option<(&'static str, String)>, String> {
+    match lookup(primary) {
+        Ok(raw) => Ok(Some((primary, raw))),
         Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(format!("invalid {env_key}: value is not valid UTF-8"));
+            Err(format!("invalid {primary}: value is not valid UTF-8"))
         }
-    }
-    Ok(entries)
-}
-
-fn resolve_ifc_config(
-    cli_path: Option<PathBuf>,
-    env_key: &str,
-) -> Result<Option<IfcConfig>, String> {
-    let path = match cli_path {
-        Some(p) => Some(p),
-        None => match std::env::var(env_key) {
-            Ok(raw) if raw.trim().is_empty() => None,
-            Ok(raw) => Some(PathBuf::from(raw)),
-            Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotPresent) => match lookup(legacy) {
+            Ok(raw) => {
+                if !raw.trim().is_empty() {
+                    eprintln!(
+                        "dbox-server: warning: {legacy} is deprecated; migrate to {primary}"
+                    );
+                }
+                Ok(Some((legacy, raw)))
+            }
+            Err(std::env::VarError::NotPresent) => Ok(None),
             Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(format!("invalid {env_key}: value is not valid UTF-8"));
+                Err(format!("invalid {legacy}: value is not valid UTF-8"))
             }
         },
-    };
+    }
+}
+
+fn resolve_delegation_keys_pair_with(
+    cli_values: Vec<String>,
+    primary_env: &'static str,
+    legacy_env: &'static str,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if !cli_values.is_empty() {
+        return cli_values
+            .into_iter()
+            .map(|spec| {
+                parse_delegation_key_spec(&spec).map_err(|err| format!("--delegation-key: {err}"))
+            })
+            .collect();
+    }
+    match lookup_env_pair(primary_env, legacy_env, lookup)? {
+        Some((source, raw)) => parse_delegation_keys_csv(&raw, source),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn reject_removed_node_token(
+    cli_node_token: Option<&str>,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<(), String> {
+    if cli_node_token.is_some() {
+        return Err(
+            "--node-token has been removed; shared node tokens are no longer supported. \
+             Migrate to per-agent Agent Keys via POST /v1/keys, --agent-key, or GRIMSEL_AGENT_KEYS"
+                .to_string(),
+        );
+    }
+    match lookup(ENV_NODE_TOKEN) {
+        Ok(_) => Err(format!(
+            "{ENV_NODE_TOKEN} has been removed; shared node tokens are no longer supported. \
+             Unset {ENV_NODE_TOKEN} and migrate to per-agent Agent Keys via POST /v1/keys, --agent-key, or {ENV_AGENT_KEYS}"
+        )),
+        Err(std::env::VarError::NotPresent) => Ok(()),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+            "{ENV_NODE_TOKEN} has been removed; unset it and migrate to per-agent Agent Keys ({ENV_AGENT_KEYS})"
+        )),
+    }
+}
+
+fn load_registry_config(path: &Path) -> Result<RegistryConfig, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| format!("failed to read registry file `{}`: {err}", path.display()))?;
+    parse_registry_config_toml(&raw)
+}
+
+fn resolve_legacy_ifc_config_pair_with(
+    cli_path: Option<PathBuf>,
+    primary_env: &'static str,
+    legacy_env: &'static str,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Option<LegacyIfcMigration>, String> {
+    let path = resolve_optional_path_pair_with(cli_path, primary_env, legacy_env, lookup)?;
     let Some(path) = path else {
         return Ok(None);
     };
+    eprintln!(
+        "dbox-server: warning: --ifc-config / {primary_env} (`{}`) is deprecated; migrate to unified --registry / {ENV_REGISTRY}",
+        path.display()
+    );
     let raw = std::fs::read_to_string(&path)
         .map_err(|err| format!("failed to read IFC config file `{}`: {err}", path.display()))?;
-    parse_ifc_config_toml(&raw).map(Some)
+    let migrated = parse_legacy_ifc_config_toml(&raw)?;
+    for warn in &migrated.warnings {
+        eprintln!("dbox-server: warning: {warn}");
+    }
+    Ok(Some(migrated))
 }
 
-fn resolve_approval_key(
+fn resolve_approval_key_pair_with(
     cli_value: Option<String>,
-    env_key: &str,
+    primary_env: &'static str,
+    legacy_env: &'static str,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<Option<Vec<u8>>, String> {
     let (source, secret) = match cli_value {
         Some(v) => ("--approval-key", v),
-        None => match std::env::var(env_key) {
-            Ok(v) => (env_key, v),
-            Err(std::env::VarError::NotPresent) => return Ok(None),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(format!("invalid {env_key}: value is not valid UTF-8"));
-            }
+        None => match lookup_env_pair(primary_env, legacy_env, lookup)? {
+            Some((source, v)) => (source, v),
+            None => return Ok(None),
         },
     };
     if secret.is_empty() {
@@ -408,19 +629,183 @@ fn resolve_approval_key(
     Ok(Some(secret.into_bytes()))
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeControlsOverrides {
+    max_objects: Option<usize>,
+    max_task_ttl_secs: Option<u64>,
+    spread_alert_threshold: Option<f64>,
+    risk_threshold: Option<u32>,
+    risk_window_secs: Option<u64>,
+    egress_budget_max_bytes: Option<u64>,
+    egress_budget_window_secs: Option<u64>,
+    retention_secs: Option<u64>,
+    max_retained_events: Option<usize>,
+    max_retained_bytes: Option<usize>,
+    ro_runtime_prefixes: Option<Vec<String>>,
+    audit_retention_days: Option<u64>,
+    heartbeat_ttl_secs: Option<u64>,
+    policy_history_limit: Option<usize>,
+}
+
+fn load_runtime_controls_overrides(path: &Path) -> Result<RuntimeControlsOverrides, String> {
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        format!(
+            "failed to read runtime controls file `{}`: {err}",
+            path.display()
+        )
+    })?;
+    toml::from_str::<RuntimeControlsOverrides>(&raw).map_err(|err| {
+        format!(
+            "failed to parse runtime controls file `{}`: {err}",
+            path.display()
+        )
+    })
+}
+
+fn apply_runtime_controls_overrides(
+    controls: &mut RuntimeControlsConfig,
+    delegation: &mut Option<DelegationConfig>,
+    overrides: &RuntimeControlsOverrides,
+) -> Result<(), String> {
+    if let Some(max_objects) = overrides.max_objects {
+        controls.max_objects = max_objects;
+    }
+    if let Some(max_task_ttl_secs) = overrides.max_task_ttl_secs {
+        controls.max_task_ttl_secs = max_task_ttl_secs;
+    }
+    if let Some(spread_alert_threshold) = overrides.spread_alert_threshold {
+        controls.spread_alert_threshold = spread_alert_threshold;
+    }
+    if let Some(risk_threshold) = overrides.risk_threshold {
+        controls.risk_threshold = risk_threshold;
+        if let Some(deleg) = delegation.as_mut() {
+            deleg.risk_threshold = risk_threshold;
+        }
+    }
+    if let Some(risk_window_secs) = overrides.risk_window_secs {
+        controls.risk_window_secs = risk_window_secs;
+        if let Some(deleg) = delegation.as_mut() {
+            deleg.risk_window_ns = i64::try_from(risk_window_secs)
+                .ok()
+                .and_then(|s| s.checked_mul(1_000_000_000))
+                .ok_or_else(|| {
+                    "runtime_controls.risk_window_secs overflows nanosecond range".to_string()
+                })?;
+        }
+    }
+    if let Some(v) = overrides.egress_budget_max_bytes {
+        controls.egress_budget_max_bytes = Some(v);
+    }
+    if let Some(v) = overrides.egress_budget_window_secs {
+        controls.egress_budget_window_secs = Some(v);
+    }
+    if let Some(v) = overrides.retention_secs {
+        controls.retention_secs = v;
+    }
+    if let Some(v) = overrides.max_retained_events {
+        controls.max_retained_events = v;
+    }
+    if let Some(v) = overrides.max_retained_bytes {
+        controls.max_retained_bytes = v;
+    }
+    if let Some(ref prefixes) = overrides.ro_runtime_prefixes {
+        controls.ro_runtime_prefixes = prefixes.clone();
+    }
+    if let Some(v) = overrides.audit_retention_days {
+        controls.audit_retention_days = v;
+    }
+    if let Some(v) = overrides.heartbeat_ttl_secs {
+        controls.heartbeat_ttl_secs = v;
+    }
+    if let Some(v) = overrides.policy_history_limit {
+        controls.policy_history_limit = v;
+    }
+    controls.validate()
+}
+
+#[cfg(test)]
 fn resolve_security_config(
     delegation_keys: Vec<String>,
+    registry_path: Option<PathBuf>,
+    runtime_controls_path: Option<PathBuf>,
     ifc_config: Option<PathBuf>,
     non_ambient_agents: Vec<String>,
     approval_key: Option<String>,
 ) -> Result<SecurityConfig, String> {
-    let key_entries = resolve_delegation_keys(delegation_keys, ENV_DELEGATION_KEY)?;
-    let delegation = build_delegation_config(key_entries, non_ambient_agents)?;
-    let ifc = resolve_ifc_config(ifc_config, ENV_IFC_CONFIG)?;
-    let approval_key = resolve_approval_key(approval_key, ENV_APPROVAL_KEY)?;
+    resolve_security_config_with(
+        delegation_keys,
+        registry_path,
+        runtime_controls_path,
+        ifc_config,
+        non_ambient_agents,
+        approval_key,
+        &env_lookup,
+    )
+}
+
+fn resolve_security_config_with(
+    delegation_keys: Vec<String>,
+    registry_path: Option<PathBuf>,
+    runtime_controls_path: Option<PathBuf>,
+    ifc_config: Option<PathBuf>,
+    non_ambient_agents: Vec<String>,
+    approval_key: Option<String>,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<SecurityConfig, String> {
+    let key_entries = resolve_delegation_keys_pair_with(
+        delegation_keys,
+        ENV_GRIMSEL_DELEGATION_KEY,
+        ENV_DELEGATION_KEY,
+        lookup,
+    )?;
+    let mut delegation = build_delegation_config(key_entries, non_ambient_agents)?;
+    let legacy_ifc = resolve_legacy_ifc_config_pair_with(
+        ifc_config,
+        ENV_GRIMSEL_IFC_CONFIG,
+        ENV_IFC_CONFIG,
+        lookup,
+    )?;
+    if registry_path.is_some() && legacy_ifc.is_some() {
+        return Err(
+            "--registry (or GRIMSEL_REGISTRY) and deprecated --ifc-config (or GRIMSEL_IFC_CONFIG / DBOX_IFC_CONFIG) are mutually exclusive"
+                .to_string(),
+        );
+    }
+    let (registry, legacy_sources, mut runtime_controls, ifc_enabled) =
+        match (registry_path, legacy_ifc) {
+            (Some(path), None) => (
+                Some(load_registry_config(&path)?),
+                Vec::new(),
+                Some(RuntimeControlsConfig::default()),
+                true,
+            ),
+            (None, Some(migrated)) => (
+                Some(migrated.registry),
+                migrated.legacy_sources,
+                Some(migrated.runtime_controls),
+                true,
+            ),
+            (None, None) => (None, Vec::new(), None, false),
+            (Some(_), Some(_)) => unreachable!("checked above"),
+        };
+    if let Some(rc_path) = runtime_controls_path {
+        let overrides = load_runtime_controls_overrides(&rc_path)?;
+        let controls = runtime_controls.get_or_insert_with(RuntimeControlsConfig::default);
+        apply_runtime_controls_overrides(controls, &mut delegation, &overrides)?;
+    }
+    let approval_key = resolve_approval_key_pair_with(
+        approval_key,
+        ENV_GRIMSEL_APPROVAL_KEY,
+        ENV_APPROVAL_KEY,
+        lookup,
+    )?;
     Ok(SecurityConfig {
         delegation,
-        ifc,
+        registry,
+        legacy_sources,
+        runtime_controls,
+        ifc_enabled,
         approval_key,
     })
 }
@@ -477,60 +862,143 @@ fn parse_bench_ablation(mode: Option<&str>) -> Result<SecurityBenchOptions, Stri
     }
 }
 
-fn resolve_bench_options(
-    mode: Option<&str>,
-    fail_closed_unmatched_integ: bool,
-) -> Result<SecurityBenchOptions, String> {
-    let mut opts = parse_bench_ablation(mode)?;
-    if fail_closed_unmatched_integ {
-        opts.fail_closed_unmatched_integ = true;
+fn resolve_string_with(
+    cli_value: Option<String>,
+    env_key: &str,
+    default: &str,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<String, String> {
+    match cli_value {
+        Some(v) => Ok(v),
+        None => match lookup(env_key) {
+            Ok(raw) if raw.trim().is_empty() => Ok(default.to_string()),
+            Ok(raw) => Ok(raw.trim().to_string()),
+            Err(std::env::VarError::NotPresent) => Ok(default.to_string()),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(format!("invalid {env_key}: value is not valid UTF-8"))
+            }
+        },
     }
-    Ok(opts)
 }
 
-fn validate_policy_flags(override_policy: bool, policy: Option<&Path>) -> Result<(), String> {
-    if override_policy && policy.is_none() {
-        return Err("--override-policy requires --policy <path>".to_string());
+fn resolve_optional_path_with(
+    cli_path: Option<PathBuf>,
+    env_key: &str,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Option<PathBuf>, String> {
+    match cli_path {
+        Some(p) => Ok(Some(p)),
+        None => match lookup(env_key) {
+            Ok(raw) if raw.trim().is_empty() => Ok(None),
+            Ok(raw) => Ok(Some(PathBuf::from(raw.trim()))),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(format!("invalid {env_key}: value is not valid UTF-8"))
+            }
+        },
+    }
+}
+
+fn resolve_optional_path_pair_with(
+    cli_path: Option<PathBuf>,
+    primary_env: &'static str,
+    legacy_env: &'static str,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(p) = cli_path {
+        return Ok(Some(p));
+    }
+    match lookup_env_pair(primary_env, legacy_env, lookup)? {
+        Some((_, raw)) if !raw.trim().is_empty() => Ok(Some(PathBuf::from(raw.trim()))),
+        _ => Ok(None),
+    }
+}
+
+fn load_roles_config_from_path(
+    path: Option<&Path>,
+) -> Result<Option<RolesBootstrapConfig>, String> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| format!("failed to read roles config file `{}`: {err}", path.display()))?;
+    parse_roles_config_toml(&raw).map(Some)
+}
+
+fn validate_policy_flags(
+    override_policy: bool,
+    policy: Option<&Path>,
+    policy_dir: Option<&Path>,
+    registry: Option<&Path>,
+    roles_config: Option<&Path>,
+) -> Result<(), String> {
+    if policy.is_some() && policy_dir.is_some() {
+        return Err(
+            "--policy and --policy-dir (or GRIMSEL_POLICY_DIR / DBOX_POLICY_DIR) are mutually exclusive"
+                .to_string(),
+        );
+    }
+    if override_policy
+        && policy.is_none()
+        && policy_dir.is_none()
+        && registry.is_none()
+        && roles_config.is_none()
+    {
+        return Err(
+            "--override-policy requires --policy <path>, --policy-dir <dir>, --registry <path>, or --roles-config <path>"
+                .to_string(),
+        );
     }
     Ok(())
 }
 
-fn resolve_positive_u64(
+fn resolve_non_negative_u64_pair_with(
+    cli_value: Option<u64>,
+    _flag: &str,
+    primary_env: &'static str,
+    legacy_env: &'static str,
+    default: u64,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<u64, String> {
+    match cli_value {
+        Some(v) => Ok(v),
+        None => match lookup_env_pair(primary_env, legacy_env, lookup)? {
+            Some((_, raw)) if raw.trim().is_empty() => Ok(default),
+            Some((source, raw)) => raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("invalid {source}: `{raw}` is not an integer")),
+            None => Ok(default),
+        },
+    }
+}
+
+fn resolve_positive_u64_pair_with(
     cli_value: Option<u64>,
     flag: &str,
-    env_key: &str,
+    primary_env: &'static str,
+    legacy_env: &'static str,
     default: u64,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<u64, String> {
     let (source, val) = match cli_value {
         Some(v) => (flag, v),
-        None => match std::env::var(env_key) {
-            Ok(raw) if raw.trim().is_empty() => return Ok(default),
-            Ok(raw) => {
+        None => match lookup_env_pair(primary_env, legacy_env, lookup)? {
+            Some((_, raw)) if raw.trim().is_empty() => return Ok(default),
+            Some((source, raw)) => {
                 let parsed = raw
                     .trim()
                     .parse::<u64>()
-                    .map_err(|_| format!("invalid {env_key}: `{raw}` is not an integer"))?;
-                (env_key, parsed)
+                    .map_err(|_| format!("invalid {source}: `{raw}` is not an integer"))?;
+                (source, parsed)
             }
-            Err(std::env::VarError::NotPresent) => return Ok(default),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(format!("invalid {env_key}: value is not valid UTF-8"));
-            }
+            None => return Ok(default),
         },
     };
     if val == 0 {
         return Err(format!("{source} must be greater than 0"));
     }
     Ok(val)
-}
-
-fn resolve_positive_usize(
-    cli_value: Option<usize>,
-    flag: &str,
-    env_key: &str,
-    default: usize,
-) -> Result<usize, String> {
-    resolve_positive_usize_with(cli_value, flag, env_key, default, &env_lookup)
 }
 
 /// Process-environment lookup used by production flag resolution.
@@ -538,29 +1006,28 @@ fn env_lookup(key: &str) -> Result<String, std::env::VarError> {
     std::env::var(key)
 }
 
-/// Resolves a positive `usize` from the CLI flag, then `env_key` via `lookup`, then `default`.
-fn resolve_positive_usize_with(
+/// Resolves a positive `usize` from the CLI flag, then `primary_env` / `legacy_env` via `lookup`,
+/// then `default`.
+fn resolve_positive_usize_pair_with(
     cli_value: Option<usize>,
     flag: &str,
-    env_key: &str,
+    primary_env: &'static str,
+    legacy_env: &'static str,
     default: usize,
     lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<usize, String> {
     let (source, val) = match cli_value {
         Some(v) => (flag, v),
-        None => match lookup(env_key) {
-            Ok(raw) if raw.trim().is_empty() => return Ok(default),
-            Ok(raw) => {
+        None => match lookup_env_pair(primary_env, legacy_env, lookup)? {
+            Some((_, raw)) if raw.trim().is_empty() => return Ok(default),
+            Some((source, raw)) => {
                 let parsed = raw
                     .trim()
                     .parse::<usize>()
-                    .map_err(|_| format!("invalid {env_key}: `{raw}` is not an integer"))?;
-                (env_key, parsed)
+                    .map_err(|_| format!("invalid {source}: `{raw}` is not an integer"))?;
+                (source, parsed)
             }
-            Err(std::env::VarError::NotPresent) => return Ok(default),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(format!("invalid {env_key}: value is not valid UTF-8"));
-            }
+            None => return Ok(default),
         },
     };
     if val == 0 {
@@ -569,29 +1036,50 @@ fn resolve_positive_usize_with(
     Ok(val)
 }
 
-/// Builds [`RetentionConfig`] from `--retention-secs` and the per-group admission limits
-/// (`--max-retained-events` / `DBOX_MAX_RETAINED_EVENTS`, `--max-retained-bytes` /
-/// `DBOX_MAX_RETAINED_BYTES`), rejecting zero limits.
+/// Builds [`RetentionConfig`] from `--retention-secs` and per-group admission limits
+/// (`--max-retained-events` / `GRIMSEL_MAX_RETAINED_EVENTS` / `DBOX_MAX_RETAINED_EVENTS`,
+/// `--max-retained-bytes` / `GRIMSEL_MAX_RETAINED_BYTES` / `DBOX_MAX_RETAINED_BYTES`).
+#[cfg(test)]
 fn resolve_retention_config(
     retention_secs: u64,
     max_retained_events: Option<usize>,
     max_retained_bytes: Option<usize>,
     lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<RetentionConfig, String> {
+    resolve_retention_config_with_defaults(
+        retention_secs,
+        max_retained_events,
+        max_retained_bytes,
+        DEFAULT_MAX_RETAINED_EVENTS,
+        DEFAULT_MAX_RETAINED_BYTES,
+        lookup,
+    )
+}
+
+fn resolve_retention_config_with_defaults(
+    retention_secs: u64,
+    max_retained_events: Option<usize>,
+    max_retained_bytes: Option<usize>,
+    default_max_events: usize,
+    default_max_bytes: usize,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<RetentionConfig, String> {
     Ok(RetentionConfig {
         retention_ns: retention_secs_to_ns(retention_secs),
-        max_retained_events: resolve_positive_usize_with(
+        max_retained_events: resolve_positive_usize_pair_with(
             max_retained_events,
             "--max-retained-events",
+            ENV_GRIMSEL_MAX_RETAINED_EVENTS,
             ENV_MAX_RETAINED_EVENTS,
-            DEFAULT_MAX_RETAINED_EVENTS,
+            default_max_events,
             lookup,
         )?,
-        max_retained_bytes: resolve_positive_usize_with(
+        max_retained_bytes: resolve_positive_usize_pair_with(
             max_retained_bytes,
             "--max-retained-bytes",
+            ENV_GRIMSEL_MAX_RETAINED_BYTES,
             ENV_MAX_RETAINED_BYTES,
-            DEFAULT_MAX_RETAINED_BYTES,
+            default_max_bytes,
             lookup,
         )?,
         ..RetentionConfig::default()
@@ -599,31 +1087,47 @@ fn resolve_retention_config(
 }
 
 /// Builds [`RoRuntimeCacheConfig`] from repeatable `--ro-runtime-prefix` values (replacing the
-/// defaults), else comma-separated `DBOX_RO_RUNTIME_PREFIXES`, else the defaults;
-/// `--disable-ro-runtime-cache` yields an empty list. Every prefix is validated.
+/// defaults), else comma-separated `GRIMSEL_RO_RUNTIME_PREFIXES` / `DBOX_RO_RUNTIME_PREFIXES`,
+/// else optional `--runtime-controls` prefixes, else the defaults; `--disable-ro-runtime-cache`
+/// yields an empty list. Every prefix is validated.
+#[cfg(test)]
 fn resolve_ro_runtime_config(
     cli_prefixes: Vec<String>,
     disable: bool,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<RoRuntimeCacheConfig, String> {
+    resolve_ro_runtime_config_with_fallback(cli_prefixes, disable, None, lookup)
+}
+
+fn resolve_ro_runtime_config_with_fallback(
+    cli_prefixes: Vec<String>,
+    disable: bool,
+    rc_prefixes: Option<&[String]>,
     lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<RoRuntimeCacheConfig, String> {
     if disable {
         return Ok(RoRuntimeCacheConfig::disabled());
     }
     let (source, prefixes) = if cli_prefixes.is_empty() {
-        match lookup(ENV_RO_RUNTIME_PREFIXES) {
-            Ok(raw) if raw.trim().is_empty() => return Ok(RoRuntimeCacheConfig::default()),
-            Ok(raw) => (
-                ENV_RO_RUNTIME_PREFIXES,
+        match lookup_env_pair(
+            ENV_GRIMSEL_RO_RUNTIME_PREFIXES,
+            ENV_RO_RUNTIME_PREFIXES,
+            lookup,
+        )? {
+            Some((_, raw)) if raw.trim().is_empty() => match rc_prefixes {
+                Some(p) => ("--runtime-controls", p.to_vec()),
+                None => return Ok(RoRuntimeCacheConfig::default()),
+            },
+            Some((source, raw)) => (
+                source,
                 raw.split(',')
                     .map(|p| p.trim().to_string())
                     .collect::<Vec<_>>(),
             ),
-            Err(std::env::VarError::NotPresent) => return Ok(RoRuntimeCacheConfig::default()),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(format!(
-                    "invalid {ENV_RO_RUNTIME_PREFIXES}: value is not valid UTF-8"
-                ));
-            }
+            None => match rc_prefixes {
+                Some(p) => ("--runtime-controls", p.to_vec()),
+                None => return Ok(RoRuntimeCacheConfig::default()),
+            },
         }
     } else {
         ("--ro-runtime-prefix", cli_prefixes)
@@ -635,7 +1139,12 @@ fn resolve_ro_runtime_config(
     Ok(config)
 }
 
-fn resolve_cors_origins(cli_values: Vec<String>, env_key: &str) -> Result<Vec<String>, String> {
+fn resolve_cors_origins_pair_with(
+    cli_values: Vec<String>,
+    primary_env: &'static str,
+    legacy_env: &'static str,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Vec<String>, String> {
     let mut origins = Vec::new();
     if !cli_values.is_empty() {
         for raw in cli_values {
@@ -646,21 +1155,15 @@ fn resolve_cors_origins(cli_values: Vec<String>, env_key: &str) -> Result<Vec<St
         }
         return Ok(origins);
     }
-    match std::env::var(env_key) {
-        Ok(raw) => {
-            for part in raw.split(',') {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() {
-                    origins.push(trimmed.to_string());
-                }
+    if let Some((_, raw)) = lookup_env_pair(primary_env, legacy_env, lookup)? {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                origins.push(trimmed.to_string());
             }
-            Ok(origins)
-        }
-        Err(std::env::VarError::NotPresent) => Ok(origins),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err(format!("invalid {env_key}: value is not valid UTF-8"))
         }
     }
+    Ok(origins)
 }
 
 fn retention_secs_to_ns(retention_secs: u64) -> i64 {
@@ -770,23 +1273,75 @@ fn parse_scoped_tokens_csv(raw: &str, source: &str) -> Result<Vec<ScopedToken>, 
         .collect()
 }
 
-fn resolve_scoped_tokens(
+fn resolve_agent_keys_with(
     cli_values: Vec<String>,
-    env_key: &str,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<Vec<ScopedToken>, String> {
-    let mut tokens = match std::env::var(env_key) {
-        Ok(raw) => parse_scoped_tokens_csv(&raw, env_key)?,
+    let mut tokens = match lookup(ENV_AGENT_KEYS) {
+        Ok(raw) => parse_scoped_tokens_csv(&raw, ENV_AGENT_KEYS)?,
         Err(std::env::VarError::NotPresent) => Vec::new(),
         Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(format!("invalid {env_key}: value is not valid UTF-8"));
+            return Err(format!("invalid {ENV_AGENT_KEYS}: value is not valid UTF-8"));
         }
     };
+    match lookup(ENV_SCOPED_TOKENS) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            eprintln!(
+                "dbox-server: warning: {ENV_SCOPED_TOKENS} is deprecated; migrate to {ENV_AGENT_KEYS}"
+            );
+            tokens.extend(parse_scoped_tokens_csv(&raw, ENV_SCOPED_TOKENS)?);
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(format!(
+                "invalid {ENV_SCOPED_TOKENS}: value is not valid UTF-8"
+            ));
+        }
+    }
     for spec in cli_values {
-        tokens.push(parse_scoped_token(&spec).map_err(|err| format!("--scoped-token: {err}"))?);
+        tokens.push(parse_scoped_token(&spec).map_err(|err| format!("--agent-key: {err}"))?);
     }
     Ok(tokens)
 }
 
+fn resolve_admin_key_with(
+    cli_value: Option<String>,
+    lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Option<String>, String> {
+    let (source, token) = match cli_value {
+        Some(value) => ("--admin-key", value),
+        None => match lookup(ENV_ADMIN_KEY) {
+            Ok(value) => (ENV_ADMIN_KEY, value),
+            Err(std::env::VarError::NotPresent) => match lookup(ENV_ADMIN_TOKEN) {
+                Ok(value) => {
+                    eprintln!(
+                        "dbox-server: warning: {ENV_ADMIN_TOKEN} is deprecated; migrate to {ENV_ADMIN_KEY}"
+                    );
+                    (ENV_ADMIN_TOKEN, value)
+                }
+                Err(std::env::VarError::NotPresent) => return Ok(None),
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(format!(
+                        "invalid key in {ENV_ADMIN_TOKEN}: value is not valid UTF-8"
+                    ));
+                }
+            },
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(format!(
+                    "invalid key in {ENV_ADMIN_KEY}: value is not valid UTF-8"
+                ));
+            }
+        },
+    };
+    if !is_valid_token_secret(&token) {
+        return Err(format!(
+            "invalid key for {source}: must be non-empty visible ASCII (0x21..=0x7e)"
+        ));
+    }
+    Ok(Some(token))
+}
+
+#[cfg(test)]
 fn resolve_token(
     cli_value: Option<String>,
     cli_flag: &str,
@@ -840,7 +1395,7 @@ fn check_listen_auth(
 fn non_loopback_auth_error(addr: SocketAddr) -> String {
     format!(
         "refusing to bind non-loopback address {addr} without authentication: \
-         configure --admin-token (or {ENV_ADMIN_TOKEN}), or pass --allow-unauthenticated to explicitly opt out"
+         configure --admin-key (or {ENV_ADMIN_KEY}), or pass --allow-unauthenticated to explicitly opt out"
     )
 }
 
@@ -874,21 +1429,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn non_loopback_listen_requires_admin_token_or_explicit_opt_out() {
+    fn non_loopback_listen_requires_admin_key_or_explicit_opt_out() {
         let no_auth = AuthConfig::default();
         let with_admin = AuthConfig {
             admin_token: Some("adm".to_string()),
-            node_token: None,
-            scoped_tokens: Vec::new(),
-        };
-        let node_only = AuthConfig {
-            admin_token: None,
-            node_token: Some("nod".to_string()),
             scoped_tokens: Vec::new(),
         };
         let scoped_only = AuthConfig {
             admin_token: None,
-            node_token: None,
             scoped_tokens: vec![ScopedToken {
                 token: "tok-a".to_string(),
                 agent_id: "agent-a".to_string(),
@@ -898,19 +1446,64 @@ mod tests {
 
         assert!(check_listen_auth("127.0.0.1:8080", &no_auth, false).is_ok());
         assert!(check_listen_auth("[::1]:8080", &no_auth, false).is_ok());
-        // B3: node_token or scoped_tokens without admin_token must fail even on loopback.
-        assert!(check_listen_auth("127.0.0.1:8080", &node_only, false).is_err());
-        assert!(check_listen_auth("127.0.0.1:8080", &node_only, true).is_err());
+        // Agent keys without an admin key must fail even on loopback.
         assert!(check_listen_auth("127.0.0.1:8080", &scoped_only, false).is_err());
         assert!(check_listen_auth("127.0.0.1:8080", &scoped_only, true).is_err());
 
         for addr in ["0.0.0.0:8080", "[::]:8080", "192.168.1.10:8080"] {
             assert!(check_listen_auth(addr, &no_auth, false).is_err());
-            assert!(check_listen_auth(addr, &node_only, false).is_err());
             assert!(check_listen_auth(addr, &scoped_only, false).is_err());
             assert!(check_listen_auth(addr, &with_admin, false).is_ok());
             assert!(check_listen_auth(addr, &no_auth, true).is_ok());
         }
+    }
+
+    #[test]
+    fn removed_node_token_fails_closed_for_cli_and_env() {
+        let empty_env = fake_env(&[]);
+        assert!(reject_removed_node_token(None, &empty_env).is_ok());
+
+        let cli_err = reject_removed_node_token(Some("shared-secret"), &empty_env).unwrap_err();
+        assert!(cli_err.contains("--node-token"), "{cli_err}");
+        assert!(cli_err.contains("GRIMSEL_AGENT_KEYS"), "{cli_err}");
+
+        let env_set = fake_env(&[(ENV_NODE_TOKEN, "shared-env-secret")]);
+        let env_err = reject_removed_node_token(None, &env_set).unwrap_err();
+        assert!(env_err.contains(ENV_NODE_TOKEN), "{env_err}");
+        assert!(env_err.contains("POST /v1/keys"), "{env_err}");
+
+        let cli = Cli::try_parse_from(["dbox-server", "--node-token", "legacy-shared"])
+            .expect("hidden --node-token flag parses so startup can emit migration error");
+        assert!(reject_removed_node_token(cli.node_token.as_deref(), &empty_env).is_err());
+    }
+
+    #[test]
+    fn admin_key_and_agent_keys_resolve_primary_and_legacy_env_vars() {
+        const PRIMARY_ADMIN: &str = concat!("grk", "_adm_", "primary");
+        const PRIMARY_AGENT_ENTRY: &str = concat!("grk", "_agt_", "1=coder@ws-1");
+        let primary_env = fake_env(&[
+            (ENV_ADMIN_KEY, PRIMARY_ADMIN),
+            (ENV_AGENT_KEYS, PRIMARY_AGENT_ENTRY),
+        ]);
+        assert_eq!(
+            resolve_admin_key_with(None, &primary_env).unwrap(),
+            Some(PRIMARY_ADMIN.to_string())
+        );
+        let keys = resolve_agent_keys_with(Vec::new(), &primary_env).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].agent_id, "coder");
+
+        let legacy_env = fake_env(&[
+            (ENV_ADMIN_TOKEN, "legacy-adm"),
+            (ENV_SCOPED_TOKENS, "legacy-tok=worker@ws-2"),
+        ]);
+        assert_eq!(
+            resolve_admin_key_with(None, &legacy_env).unwrap(),
+            Some("legacy-adm".to_string())
+        );
+        let compat_keys = resolve_agent_keys_with(Vec::new(), &legacy_env).unwrap();
+        assert_eq!(compat_keys.len(), 1);
+        assert_eq!(compat_keys[0].agent_id, "worker");
     }
 
     #[test]
@@ -1022,37 +1615,87 @@ mod tests {
     }
 
     #[test]
-    fn auth_config_validate_rejects_b3_missing_admin_token() {
-        let node_without_admin = AuthConfig {
-            admin_token: None,
-            node_token: Some("nod".to_string()),
-            scoped_tokens: Vec::new(),
-        };
-        assert!(node_without_admin.validate().is_err());
-
+    fn auth_config_validate_rejects_missing_admin_key() {
         let scoped_without_admin = AuthConfig {
             admin_token: None,
-            node_token: None,
             scoped_tokens: vec![parse_scoped_token("tok=a@g").expect("valid scoped token")],
         };
         assert!(scoped_without_admin.validate().is_err());
 
         let valid = AuthConfig {
             admin_token: Some("adm".to_string()),
-            node_token: None,
             scoped_tokens: vec![parse_scoped_token("tok=a@g").expect("valid scoped token")],
         };
         assert!(valid.validate().is_ok());
     }
 
     #[test]
-    fn validate_policy_flags_rejects_override_without_policy() {
-        assert!(validate_policy_flags(false, None).is_ok());
-        assert!(validate_policy_flags(false, Some(Path::new("policy.dw"))).is_ok());
-        assert!(validate_policy_flags(true, Some(Path::new("policy.dw"))).is_ok());
+    fn validate_policy_flags_enforces_mutual_exclusion_and_override_sources() {
+        assert!(validate_policy_flags(false, None, None, None, None).is_ok());
+        assert!(
+            validate_policy_flags(false, Some(Path::new("policy.dw")), None, None, None).is_ok()
+        );
+        assert!(
+            validate_policy_flags(true, Some(Path::new("policy.dw")), None, None, None).is_ok()
+        );
+        assert!(
+            validate_policy_flags(true, None, Some(Path::new("policies/")), None, None).is_ok()
+        );
+        assert!(
+            validate_policy_flags(true, None, None, Some(Path::new("registry.toml")), None).is_ok()
+        );
+        assert!(
+            validate_policy_flags(true, None, None, None, Some(Path::new("roles.toml"))).is_ok()
+        );
+        assert!(
+            validate_policy_flags(
+                false,
+                Some(Path::new("policy.dw")),
+                Some(Path::new("policies/")),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(validate_policy_flags(true, None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn cli_parses_policy_dir_and_roles_config_with_env_fallback() {
+        let cli = Cli::try_parse_from([
+            "dbox-server",
+            "--policy-dir",
+            "./policies",
+            "--roles-config",
+            "./roles.toml",
+            "--override-policy",
+        ])
+        .expect("parse layered policy flags");
+        assert_eq!(cli.policy_dir.as_deref(), Some(Path::new("./policies")));
+        assert_eq!(cli.roles_config.as_deref(), Some(Path::new("./roles.toml")));
+        assert!(cli.override_policy);
+
+        let env = fake_env(&[
+            (ENV_POLICY_DIR, " /etc/grimsel/policies "),
+            (ENV_ROLES_CONFIG, "/etc/grimsel/roles.toml"),
+        ]);
         assert_eq!(
-            validate_policy_flags(true, None),
-            Err("--override-policy requires --policy <path>".to_string())
+            resolve_optional_path_with(None, ENV_POLICY_DIR, &env).unwrap(),
+            Some(PathBuf::from("/etc/grimsel/policies"))
+        );
+        assert_eq!(
+            resolve_optional_path_with(None, ENV_ROLES_CONFIG, &env).unwrap(),
+            Some(PathBuf::from("/etc/grimsel/roles.toml"))
+        );
+        assert_eq!(
+            resolve_optional_path_with(Some(PathBuf::from("cli-dir")), ENV_POLICY_DIR, &env)
+                .unwrap(),
+            Some(PathBuf::from("cli-dir"))
+        );
+        let blank = fake_env(&[(ENV_POLICY_DIR, "  ")]);
+        assert_eq!(
+            resolve_optional_path_with(None, ENV_POLICY_DIR, &blank).unwrap(),
+            None
         );
     }
 
@@ -1141,17 +1784,17 @@ mod tests {
             "256",
         ])
         .expect("parse cli flags");
-        assert_eq!(cli.scoped_tokens, vec!["t1=a1@g1", "t2=a2@g2"]);
-        assert_eq!(cli.retention_secs, 120);
+        assert_eq!(cli.agent_keys, vec!["t1=a1@g1", "t2=a2@g2"]);
+        assert_eq!(cli.retention_secs, Some(120));
         assert_eq!(cli.egress_budget_bytes, Some(4096));
-        assert_eq!(cli.egress_budget_window_secs, 30);
+        assert_eq!(cli.egress_budget_window_secs, Some(30));
         assert_eq!(cli.egress_budget_overhead_bytes, 256);
         assert_eq!(
             resolve_egress_budget(
                 cli.egress_budget_bytes,
-                cli.egress_budget_window_secs,
+                cli.egress_budget_window_secs.unwrap_or(DEFAULT_EGRESS_BUDGET_WINDOW_SECS),
                 cli.egress_budget_overhead_bytes,
-                cli.retention_secs,
+                cli.retention_secs.unwrap_or(DEFAULT_RETENTION_SECS),
             ),
             Ok(Some(
                 EgressBudgetConfig::new(4096, 30).with_header_overhead(256)
@@ -1205,11 +1848,16 @@ mod tests {
         assert!(deleg.non_ambient_agents.contains("redactor"));
         assert!(deleg.non_ambient_agents.contains("svc-tool"));
 
-        let ifc = resolve_ifc_config(cli.ifc_config, "DBOX_NONEXISTENT_IFC_CONFIG")
-            .expect("load example ifc config")
-            .expect("ifc config present");
-        assert_eq!(ifc.sources.len(), 3);
-        assert_eq!(ifc.sinks.len(), 4);
+        let migrated = resolve_legacy_ifc_config_pair_with(
+            cli.ifc_config,
+            "GRIMSEL_NONEXISTENT_IFC_CONFIG",
+            "DBOX_NONEXISTENT_IFC_CONFIG",
+            &env_lookup,
+        )
+        .expect("load example legacy ifc config")
+        .expect("migrated ifc config present");
+        assert!(!migrated.registry.resources.is_empty());
+        assert!(!migrated.warnings.is_empty());
 
         // Bare key defaults to kid "k1".
         assert_eq!(
@@ -1242,14 +1890,12 @@ mod tests {
     fn cli_parses_hidden_bench_ablation_modes() {
         let default_cli = Cli::try_parse_from(["dbox-server"]).expect("parse default");
         assert_eq!(default_cli.bench_ablation, None);
-        assert!(!default_cli.fail_closed_unmatched_integ);
         assert_eq!(
-            resolve_bench_options(
-                default_cli.bench_ablation.as_deref(),
-                default_cli.fail_closed_unmatched_integ,
-            ),
+            parse_bench_ablation(default_cli.bench_ablation.as_deref()),
             Ok(SecurityBenchOptions::default())
         );
+        // Dead user-facing `--fail-closed-unmatched-integ` flag has been removed.
+        assert!(Cli::try_parse_from(["dbox-server", "--fail-closed-unmatched-integ"]).is_err());
 
         let cases = [
             ("none", SecurityBenchOptions::default()),
@@ -1329,53 +1975,11 @@ mod tests {
             let cli = Cli::try_parse_from(["dbox-server", "--bench-ablation", flag])
                 .expect("parse hidden ablation flag");
             assert_eq!(cli.bench_ablation.as_deref(), Some(flag));
-            assert!(!cli.fail_closed_unmatched_integ);
             assert_eq!(
                 parse_bench_ablation(cli.bench_ablation.as_deref()),
                 Ok(expected)
             );
-            assert_eq!(
-                resolve_bench_options(
-                    cli.bench_ablation.as_deref(),
-                    cli.fail_closed_unmatched_integ,
-                ),
-                Ok(expected)
-            );
         }
-
-        // Composable `--fail-closed-unmatched-integ` standalone and combined with `--bench-ablation`.
-        let standalone =
-            Cli::try_parse_from(["dbox-server", "--fail-closed-unmatched-integ"]).unwrap();
-        assert!(standalone.fail_closed_unmatched_integ);
-        assert_eq!(
-            resolve_bench_options(
-                standalone.bench_ablation.as_deref(),
-                standalone.fail_closed_unmatched_integ,
-            ),
-            Ok(SecurityBenchOptions {
-                fail_closed_unmatched_integ: true,
-                ..SecurityBenchOptions::default()
-            })
-        );
-
-        let combined = Cli::try_parse_from([
-            "dbox-server",
-            "--bench-ablation",
-            "no-declassify",
-            "--fail-closed-unmatched-integ",
-        ])
-        .unwrap();
-        assert_eq!(
-            resolve_bench_options(
-                combined.bench_ablation.as_deref(),
-                combined.fail_closed_unmatched_integ,
-            ),
-            Ok(SecurityBenchOptions {
-                disable_declassify_only: true,
-                fail_closed_unmatched_integ: true,
-                ..SecurityBenchOptions::default()
-            })
-        );
 
         assert!(parse_bench_ablation(Some("unknown-mode")).is_err());
     }
@@ -1477,7 +2081,7 @@ mod tests {
         assert_eq!(cli.max_retained_bytes, Some(536_870_912));
         let none = fake_env(&[]);
         let retention = resolve_retention_config(
-            cli.retention_secs,
+            cli.retention_secs.unwrap_or(DEFAULT_RETENTION_SECS),
             cli.max_retained_events,
             cli.max_retained_bytes,
             &none,
@@ -1542,5 +2146,176 @@ mod tests {
         assert!(err.starts_with("DBOX_RO_RUNTIME_PREFIXES:"), "{err}");
         let empty_entry = fake_env(&[(ENV_RO_RUNTIME_PREFIXES, "/usr/lib/,,")]);
         assert!(resolve_ro_runtime_config(Vec::new(), false, &empty_entry).is_err());
+    }
+
+    #[test]
+    fn removed_node_token_rejects_empty_and_whitespace_env_and_runtime_controls_merges() {
+        for pairs in [
+            &[(ENV_NODE_TOKEN, "")][..],
+            &[(ENV_NODE_TOKEN, "   ")][..],
+            &[(ENV_NODE_TOKEN, "\t\n")][..],
+        ] {
+            let env = fake_env(pairs);
+            assert!(
+                reject_removed_node_token(None, &env).is_err(),
+                "DBOX_NODE_TOKEN={:?} must fail closed",
+                pairs[0].1
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rc_path = tmp.path().join("runtime-controls.toml");
+        std::fs::write(
+            &rc_path,
+            r#"
+max_objects = 2500
+max_task_ttl_secs = 900
+spread_alert_threshold = 0.25
+risk_threshold = 3
+risk_window_secs = 0
+"#,
+        )
+        .unwrap();
+        let reg_path = tmp.path().join("registry.toml");
+        std::fs::write(
+            &reg_path,
+            r#"
+[[agents]]
+id = "agent-a"
+roles = ["coder"]
+"#,
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from([
+            "dbox-server",
+            "--registry",
+            reg_path.to_str().unwrap(),
+            "--runtime-controls",
+            rc_path.to_str().unwrap(),
+            "--delegation-key",
+            "k1=secret-key-0123456789",
+        ])
+        .unwrap();
+        let sec = resolve_security_config(
+            cli.delegation_keys,
+            cli.registry,
+            cli.runtime_controls,
+            cli.ifc_config,
+            cli.non_ambient_agents,
+            cli.approval_key,
+        )
+        .unwrap();
+        let rc = sec.runtime_controls.expect("runtime_controls merged");
+        assert_eq!(rc.max_objects, 2500);
+        assert_eq!(rc.max_task_ttl_secs, 900);
+        assert_eq!(rc.spread_alert_threshold, 0.25);
+        assert_eq!(rc.risk_threshold, 3);
+        assert_eq!(rc.risk_window_secs, 0);
+        let deleg = sec.delegation.expect("delegation configured");
+        assert_eq!(deleg.risk_threshold, 3);
+        assert_eq!(deleg.risk_window_ns, 0);
+
+        let bad_rc = tmp.path().join("bad-controls.toml");
+        std::fs::write(&bad_rc, "unknown_knob = 42\n").unwrap();
+        assert!(load_runtime_controls_overrides(&bad_rc).is_err());
+
+        // Full 14-field RuntimeControlsConfig export round-trips cleanly through --runtime-controls.
+        let full_rc = tmp.path().join("full-controls.toml");
+        let exported = toml::to_string(&RuntimeControlsConfig::default()).unwrap();
+        std::fs::write(&full_rc, &exported).unwrap();
+        let parsed_full = load_runtime_controls_overrides(&full_rc)
+            .expect("14-field RuntimeControlsConfig export must be accepted by --runtime-controls");
+        assert_eq!(parsed_full.risk_threshold, Some(2));
+        assert_eq!(parsed_full.risk_window_secs, Some(3_600));
+        assert_eq!(parsed_full.audit_retention_days, Some(30));
+
+        // Base64 delegation secrets containing `=` / `==` are preserved intact without KID corruption.
+        let b64_pad2 = "YWJjZGVmZ2hpamtsbW5vcA==";
+        assert_eq!(
+            parse_delegation_key_spec(b64_pad2),
+            Ok(("k1".to_string(), b64_pad2.as_bytes().to_vec()))
+        );
+        let b64_pad1 = "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=";
+        assert_eq!(
+            parse_delegation_key_spec(b64_pad1),
+            Ok(("k1".to_string(), b64_pad1.as_bytes().to_vec()))
+        );
+        assert_eq!(
+            parse_delegation_key_spec(&format!("prod_v2={b64_pad2}")),
+            Ok(("prod_v2".to_string(), b64_pad2.as_bytes().to_vec()))
+        );
+
+        // --audit-retention-days 0 is permitted via both CLI and GRIMSEL_* / DBOX_* env vars.
+        let zero_audit_env = fake_env(&[(ENV_GRIMSEL_AUDIT_RETENTION_DAYS, "0")]);
+        assert_eq!(
+            resolve_non_negative_u64_pair_with(
+                None,
+                "--audit-retention-days",
+                ENV_GRIMSEL_AUDIT_RETENTION_DAYS,
+                ENV_AUDIT_RETENTION_DAYS,
+                30,
+                &zero_audit_env,
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            resolve_non_negative_u64_pair_with(
+                Some(0),
+                "--audit-retention-days",
+                ENV_GRIMSEL_AUDIT_RETENTION_DAYS,
+                ENV_AUDIT_RETENTION_DAYS,
+                30,
+                &fake_env(&[]),
+            ),
+            Ok(0)
+        );
+
+        // GRIMSEL_* primary env vars take precedence over legacy DBOX_* env vars.
+        let both_env = fake_env(&[
+            (ENV_GRIMSEL_DELEGATION_KEY, "k2=primary-secret"),
+            (ENV_DELEGATION_KEY, "k1=legacy-secret"),
+            (ENV_GRIMSEL_APPROVAL_KEY, "primary-appr"),
+            (ENV_APPROVAL_KEY, "legacy-appr"),
+            (ENV_GRIMSEL_CORS_ALLOW_ORIGINS, "https://ui.example"),
+            (ENV_CORS_ALLOW_ORIGINS, "https://old.example"),
+        ]);
+        let keys = resolve_delegation_keys_pair_with(
+            Vec::new(),
+            ENV_GRIMSEL_DELEGATION_KEY,
+            ENV_DELEGATION_KEY,
+            &both_env,
+        )
+        .unwrap();
+        assert_eq!(keys, vec![("k2".to_string(), b"primary-secret".to_vec())]);
+        // Explicit CLI --delegation-key overrides env cleanly without duplicate k1 error.
+        let cli_override = resolve_delegation_keys_pair_with(
+            vec!["k1=cli-secret".to_string()],
+            ENV_GRIMSEL_DELEGATION_KEY,
+            ENV_DELEGATION_KEY,
+            &fake_env(&[(ENV_GRIMSEL_DELEGATION_KEY, "k1=env-secret")]),
+        )
+        .unwrap();
+        assert_eq!(cli_override, vec![("k1".to_string(), b"cli-secret".to_vec())]);
+        assert_eq!(
+            resolve_approval_key_pair_with(
+                None,
+                ENV_GRIMSEL_APPROVAL_KEY,
+                ENV_APPROVAL_KEY,
+                &both_env,
+            )
+            .unwrap(),
+            Some(b"primary-appr".to_vec())
+        );
+        assert_eq!(
+            resolve_cors_origins_pair_with(
+                Vec::new(),
+                ENV_GRIMSEL_CORS_ALLOW_ORIGINS,
+                ENV_CORS_ALLOW_ORIGINS,
+                &both_env,
+            )
+            .unwrap(),
+            vec!["https://ui.example".to_string()]
+        );
     }
 }

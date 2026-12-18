@@ -72,6 +72,24 @@
       }
     }
   },
+  "bundles": {
+    "linux-x86_64": {
+      "url": "https://github.com/liusmycroft/grimsel/releases/download/v0.1.0/grimsel-bundle-linux-x86_64.tar.gz",
+      "sha256": ""
+    },
+    "linux-aarch64": {
+      "url": "https://github.com/liusmycroft/grimsel/releases/download/v0.1.0/grimsel-bundle-linux-aarch64.tar.gz",
+      "sha256": ""
+    },
+    "darwin-x86_64": {
+      "url": "https://github.com/liusmycroft/grimsel/releases/download/v0.1.0/grimsel-bundle-darwin-x86_64.tar.gz",
+      "sha256": ""
+    },
+    "darwin-aarch64": {
+      "url": "https://github.com/liusmycroft/grimsel/releases/download/v0.1.0/grimsel-bundle-darwin-aarch64.tar.gz",
+      "sha256": ""
+    }
+  },
   "plugins": {
     "openhands_extension": {
       "version": "0.1.0",

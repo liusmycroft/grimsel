@@ -932,7 +932,7 @@ mod tests {
         // 2. tools/call decide + record propagate default envelope.
         let decide_req: DecideRequest = serde_json::from_str(&captured[2].1).unwrap();
         let env = decide_req.envelope.expect("default envelope propagated");
-        assert_eq!(env.delegation.as_deref(), Some("tok-stdio"));
+        assert_eq!(env.delegation_permit.as_deref(), Some("tok-stdio"));
         assert_eq!(env.task_id.as_deref(), Some("task-stdio"));
         let decide_ev = event_from_json(&decide_req.event, 3).unwrap();
         assert_eq!(decide_ev.action(), ACTION_MCP_CALL);

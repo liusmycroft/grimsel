@@ -20,6 +20,12 @@ import { Pressable, Text, View } from "react-native";
 import { type AgentAsset, grimselListAssetsRpc } from "../shared/contracts";
 import { MAX_GRIMSEL_ID_LENGTH, sanitizeGrimselSegment } from "../shared/identity";
 import {
+  buildAgentListKey,
+  getHealthErrorMessage,
+  isHealthStorageError,
+  isHealthUnhealthy,
+} from "../shared/pillState";
+import {
   DEFAULT_DBOX_URL,
   DEFAULT_WEB_CONSOLE_URL,
   grimselSettings,
@@ -349,23 +355,37 @@ export function GrimselOverviewScreen({
         />
       ) : null}
 
-      {health?.storage_error ? (
+      {isHealthStorageError(health) ? (
         <AlertBanner
           theme={theme}
           tone="danger"
           icon="AlertTriangle"
           title="STORAGE ERROR: 审计/状态存储异常"
-          message={health.storage_error}
+          message={
+            getHealthErrorMessage(health) ??
+            "dbox-server 报告 storage_error，审计或状态持久化存储不可用。"
+          }
+        />
+      ) : health && !health.poisoned && isHealthUnhealthy(health) ? (
+        <AlertBanner
+          theme={theme}
+          tone="danger"
+          icon="AlertTriangle"
+          title={`控制面状态异常 (${health.status})`}
+          message={
+            getHealthErrorMessage(health) ??
+            `dbox-server 健康状态为 ${health.status}，请立即检查控制面日志。`
+          }
         />
       ) : null}
 
-      {health && !health.poisoned && !health.storage_error ? (
+      {health && !isHealthUnhealthy(health) ? (
         <AlertBanner
           theme={theme}
           tone="success"
           icon="ShieldCheck"
           title={`dbox-server 运行正常 (${health.status})`}
-          message={`当前策略 gen-${health.generation} · 哈希 ${formatShortHash(health.policy_hash, 12)} · 留存审计事件 ${health.retained_events} 条 (保留期 ${health.retention_secs}s)`}
+          message={`当前策略 gen-${health.generation} · 哈希 ${formatShortHash(health.policy_hash, 12)}${health.model_hash ? ` · 模型 ${formatShortHash(health.model_hash, 12)}` : ""} · 留存审计事件 ${health.retained_events} 条 (保留期 ${health.retention_secs}s)`}
         />
       ) : null}
 
@@ -697,10 +717,11 @@ export function GrimselOverviewScreen({
               const taintCount = getTaintCount(agent.taints);
               const matchedPaseoAgentId = resolvePaseoAgentId(agent);
               const matchedWorkspaceId = resolvePaseoWorkspaceId(agent);
+              const agentKey = buildAgentListKey(agent);
 
               return (
                 <Card
-                  key={agent.agent_id}
+                  key={agentKey}
                   theme={theme}
                   borderColor={
                     agent.quarantined

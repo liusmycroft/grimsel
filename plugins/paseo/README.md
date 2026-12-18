@@ -37,7 +37,7 @@ For the concise in-app plugin summary shipped with the package, see [OVERVIEW.md
 Most users need no manual configuration after `grimsel paseo`. When overriding defaults:
 
 - **URLs & wrapper**: Set in Paseo plugin settings (`dboxUrl`, `webConsoleUrl`, `wrapperPath`, `stateRoot`) or via daemon environment variables (`GRIMSEL_URL`, `GRIMSEL_WEB_CONSOLE_URL`, `GRIMSEL_PASEO_WRAPPER_PATH`, `GRIMSEL_BOX_BIN`, `GRIMSEL_BOX_RUNTIME_MANIFEST`).
-- **Admin token**: Resolved in order from daemon `0600` secret file (`GRIMSEL_PASEO_SECRET_FILE`) > `DBOX_ADMIN_TOKEN` / `GRIMSEL_ADMIN_TOKEN` > `~/.grimsel/paseo-pairing.json`.
+- **Admin Key**: Resolved in order from daemon `0600` secret file (`GRIMSEL_PASEO_SECRET_FILE`) > `GRIMSEL_ADMIN_KEY` (with legacy `GRIMSEL_ADMIN_TOKEN` / `DBOX_ADMIN_TOKEN` fallback) > `~/.grimsel/paseo-pairing.json`.
 - **Policy grouping**: `groupMode` defaults to `per-workspace` so managed agents in the same workspace share risk and taint state while staying isolated across workspaces.
 
 ## Local Development & Testing

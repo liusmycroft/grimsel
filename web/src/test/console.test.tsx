@@ -53,15 +53,16 @@ describe('GrimselConsole end-to-end UI flows (Mock Mode)', () => {
     fireEvent.click(inspectButtons[0]);
 
     await waitFor(() => {
-      expect(screen.getByText('ifc_sink_flow_control')).toBeInTheDocument();
+      expect(screen.getByText('global_ifc_conf_egress_guard')).toBeInTheDocument();
     });
+    expect(screen.queryByText(/flow_ok/)).not.toBeInTheDocument();
 
     // Click audit record row to open detail drawer
-    fireEvent.click(screen.getByText('ifc_sink_flow_control'));
+    fireEvent.click(screen.getByText('global_ifc_conf_egress_guard'));
     await waitFor(() => {
       expect(screen.getByText('多跳委托链视图')).toBeInTheDocument();
       expect(screen.getByText(/跨 Agent 污点因果图/)).toBeInTheDocument();
-      // Integrity tags are pre-populated for to_label.integ (M-01)
+      // Integrity tags are pre-populated for to_label.integ
       expect(screen.getByLabelText('目标 Integ 标签')).toHaveValue('untrusted:web');
     });
   });
@@ -131,7 +132,8 @@ describe('GrimselConsole end-to-end UI flows (Mock Mode)', () => {
 
     // Jump to Panel 2 -> run no-new-access -> verify rhs=old DENY and lhs=new ALLOW
     fireEvent.click(screen.getByRole('button', { name: /在 Panel 2 深度分析/ }));
-    fireEvent.click(screen.getByRole('button', { name: /变更无扩权门禁与反例/ }));
+    const cmpTabBtn = await screen.findByRole('button', { name: /变更无扩权门禁与反例/ });
+    fireEvent.click(cmpTabBtn);
     fireEvent.click(screen.getByRole('button', { name: /执行形式化门禁验证/ }));
 
     await waitFor(
@@ -154,17 +156,17 @@ describe('GrimselConsole end-to-end UI flows (Mock Mode)', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: '连接配置' }));
-    const tokenInput = screen.getByPlaceholderText('输入 dbox-server Admin Token');
-    fireEvent.change(tokenInput, { target: { value: 'super-secret-admin-token' } });
+    const tokenInput = screen.getByPlaceholderText('输入管理员密钥');
+    fireEvent.change(tokenInput, { target: { value: 'super-secret-admin-key' } });
     fireEvent.click(screen.getByRole('button', { name: /保存并应用/ }));
 
     await waitFor(() => {
-      expect(screen.queryByPlaceholderText('输入 dbox-server Admin Token')).not.toBeInTheDocument();
+      expect(screen.queryByPlaceholderText('输入管理员密钥')).not.toBeInTheDocument();
     });
 
     if (typeof window.localStorage?.getItem === 'function') {
       const stored = window.localStorage.getItem('grimsel:connection-config:v1') || '';
-      expect(stored).not.toContain('super-secret-admin-token');
+      expect(stored).not.toContain('super-secret-admin-key');
       expect(stored).not.toContain('adminToken');
     }
   });

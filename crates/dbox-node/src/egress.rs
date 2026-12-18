@@ -778,7 +778,10 @@ mod tests {
         let decide_env = mcp_decide
             .envelope
             .expect("mcp decide should inherit default envelope");
-        assert_eq!(decide_env.delegation.as_deref(), Some("deleg-egress"));
+        assert_eq!(
+            decide_env.delegation_permit.as_deref(),
+            Some("deleg-egress")
+        );
         assert_eq!(decide_env.task_id.as_deref(), Some("task-egress"));
         let mcp_decide_ev = event_from_json(&mcp_decide.event, 1).unwrap();
         assert_eq!(mcp_decide_ev.action(), ACTION_MCP_CALL);
@@ -796,7 +799,10 @@ mod tests {
         let record_env = mcp_record
             .envelope
             .expect("mcp record should inherit default envelope");
-        assert_eq!(record_env.delegation.as_deref(), Some("deleg-egress"));
+        assert_eq!(
+            record_env.delegation_permit.as_deref(),
+            Some("deleg-egress")
+        );
         assert_eq!(record_env.task_id.as_deref(), Some("task-egress"));
         let mcp_record_ev = event_from_json(&mcp_record.event, 2).unwrap();
         assert_eq!(mcp_record_ev.action(), ACTION_MCP_CALL);

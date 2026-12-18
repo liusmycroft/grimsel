@@ -113,3 +113,31 @@ export function normalizeBaseUrl(raw: string): string {
   }
   return parsed.toString().replace(/\/+$/, "");
 }
+
+export interface ConsoleDeepLinkTarget {
+  readonly panel?: "panel1" | "panel2";
+  readonly tab?: string;
+}
+
+export function buildConsoleDeepLink(
+  rawBaseUrl: string | null | undefined,
+  target?: ConsoleDeepLinkTarget,
+  fallbackUrl = "http://127.0.0.1:8000",
+): string {
+  const candidate =
+    rawBaseUrl && isValidHttpUrl(rawBaseUrl)
+      ? normalizeBaseUrl(rawBaseUrl)
+      : fallbackUrl;
+  const normalized = normalizeBaseUrl(candidate);
+  if (!target?.panel && !target?.tab) {
+    return normalized;
+  }
+  const parsed = new URL(normalized);
+  if (target.panel) {
+    parsed.searchParams.set("panel", target.panel);
+  }
+  if (target.tab) {
+    parsed.searchParams.set("tab", target.tab);
+  }
+  return parsed.toString();
+}

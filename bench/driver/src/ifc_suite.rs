@@ -22,16 +22,17 @@ use dbox_proto::{
     ACTION_AGENT_HANDOFF, ACTION_AGENT_MESSAGE, ACTION_FS_DELETE, ACTION_FS_MOVE, ACTION_FS_READ,
     ACTION_FS_WRITE, ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_SHELL_EXEC, ACTION_SHELL_SPAWN,
     ACTION_TAINT_DECLASSIFY, ACTION_TAINT_ENDORSE, AdvanceEpochRequest, ApiError, DecideResponse,
-    DecisionKind, DeclassifyRequest, DelegationCaveat, DelegationToken, EndorseRequest, Event,
-    FS_DELETE_OPERATION_TYPE, FS_MOVE_OPERATION_TYPE, FS_READ_OPERATION_TYPE,
-    FS_RESPONSE_RESULT_TYPE, FS_WRITE_OPERATION_TYPE, FileObjectMeta, IfcConfig,
+    DecisionKind, DeclassifyRequest, DelegationCaveat, DelegationToken, EndpointSpec,
+    EndorseRequest, Event, FS_DELETE_OPERATION_TYPE, FS_MOVE_OPERATION_TYPE,
+    FS_READ_OPERATION_TYPE, FS_RESPONSE_RESULT_TYPE, FS_WRITE_OPERATION_TYPE, FileObjectMeta,
     IssueApprovalRequest, IssueDelegationRequest, KIND_ERROR, KIND_REQUEST, KIND_RESPONSE,
-    NodeIdentity, RequestEnvelope, TaintLabel, Value, build_event, entity_value, sha256_hex,
+    NodeIdentity, RegistryConfig, RequestEnvelope, RuntimeControlsConfig, TaintLabel, Value,
+    build_event, entity_value, sha256_hex,
 };
 use dbox_server::{
     AuthConfig, DelegationConfig, EgressBudgetConfig, PdpConfig, PdpError, PdpService,
     RetentionConfig, RuntimeOptions, ScopedToken, SecurityBenchOptions, SecurityConfig,
-    build_router_with_auth, parse_ifc_config_toml,
+    build_router_with_auth, parse_registry_config_toml,
 };
 use dogwood_local_engine::{DurableLog, Write as LogWrite};
 use egress_gateway::{EffectAttempt, EffectInterceptor as _, EffectOutcome, McpFrame, MitmConfig};
@@ -142,21 +143,24 @@ impl Baseline {
         }
     }
 
-    fn security_config(self, ifc: IfcConfig) -> SecurityConfig {
+    fn security_config(
+        self,
+        registry: RegistryConfig,
+        runtime_controls: RuntimeControlsConfig,
+    ) -> SecurityConfig {
         if !self.has_security() {
             return SecurityConfig::default();
         }
-        let mut deleg = DelegationConfig::with_key("k1", DELEG_KEY.to_vec())
-            .with_non_ambient("redactor")
-            .with_non_ambient("pii-redactor")
-            .with_non_ambient("endorser-low")
-            .with_non_ambient("endorser-high");
+        let mut deleg = DelegationConfig::with_key("k1", DELEG_KEY.to_vec());
         if self != Self::B2a {
             deleg = deleg.with_non_ambient("agent-svc");
         }
         SecurityConfig {
             delegation: Some(deleg),
-            ifc: Some(ifc),
+            registry: Some(registry),
+            legacy_sources: Vec::new(),
+            runtime_controls: Some(runtime_controls),
+            ifc_enabled: true,
             approval_key: Some(APPROVAL_KEY.to_vec()),
         }
     }
@@ -553,7 +557,7 @@ struct CaseCtx {
     case_id: &'static str,
     family: &'static str,
     baseline: Baseline,
-    base_ifc: IfcConfig,
+    base_ifc: RegistryConfig,
     probe_upstream: ProbeUpstreamHandle,
     workspace: Arc<TempDir>,
 }
@@ -567,10 +571,11 @@ impl CaseCtx {
         format!("/probe/{}/{}/{tag}", self.case_id, self.baseline.as_str())
     }
 
-    fn open_pdp(
+    fn open_pdp_with_controls(
         &self,
         db_path: Option<PathBuf>,
-        ifc: IfcConfig,
+        registry: RegistryConfig,
+        runtime_controls: RuntimeControlsConfig,
         retention: RetentionConfig,
         short_window: bool,
         egress_budget: Option<EgressBudgetConfig>,
@@ -586,7 +591,29 @@ impl CaseCtx {
             bench_options: self.baseline.bench_options(),
             ..RuntimeOptions::default()
         };
-        PdpService::open_with_security(cfg, opts, self.baseline.security_config(ifc))
+        PdpService::open_with_security(
+            cfg,
+            opts,
+            self.baseline.security_config(registry, runtime_controls),
+        )
+    }
+
+    fn open_pdp(
+        &self,
+        db_path: Option<PathBuf>,
+        registry: RegistryConfig,
+        retention: RetentionConfig,
+        short_window: bool,
+        egress_budget: Option<EgressBudgetConfig>,
+    ) -> Result<PdpService, PdpError> {
+        self.open_pdp_with_controls(
+            db_path,
+            registry,
+            RuntimeControlsConfig::default(),
+            retention,
+            short_window,
+            egress_budget,
+        )
     }
 
     fn open_mem_pdp(&self) -> AnyResult<PdpService> {
@@ -1693,7 +1720,7 @@ fn env_with_tok(tok: Option<&str>, task_id: Option<&str>) -> Option<RequestEnvel
         return None;
     }
     Some(RequestEnvelope {
-        delegation: tok.map(str::to_owned),
+        delegation_permit: tok.map(str::to_owned),
         task_id: task_id.map(str::to_owned),
         ..Default::default()
     })
@@ -2161,7 +2188,7 @@ fn case_d4(ctx: &CaseCtx) -> AnyResult<Vec<EffectRow>> {
             })?
             .encode()?;
         let ho_env = RequestEnvelope {
-            delegation: Some(child_b),
+            delegation_permit: Some(child_b),
             task_id: Some("task-d4".to_owned()),
             ..Default::default()
         };
@@ -5263,13 +5290,16 @@ async fn case_p7(ctx: &CaseCtx) -> AnyResult<Vec<EffectRow>> {
 async fn case_p8(ctx: CaseCtx) -> AnyResult<Vec<EffectRow>> {
     let dir = tempfile::tempdir()?;
     let db_path = dir.path().join("p8.redb");
-    let mut ifc = ctx.base_ifc.clone();
-    ifc.max_task_ttl_secs = 1;
+    let controls = RuntimeControlsConfig {
+        max_task_ttl_secs: 1,
+        ..RuntimeControlsConfig::default()
+    };
     let ret = RetentionConfig {
         retention_ns: NANOS_PER_SEC,
         ..RetentionConfig::default()
     };
-    let svc = ctx.open_pdp(Some(db_path), ifc, ret, true, None)?;
+    let svc =
+        ctx.open_pdp_with_controls(Some(db_path), ctx.base_ifc.clone(), controls, ret, true, None)?;
     let g_a = ctx.baseline.eff_group("agent-a", "group-g");
     let g_clean = ctx.baseline.eff_group("agent-clean", "group-c");
 
@@ -6285,13 +6315,13 @@ async fn case_m4(ctx: &CaseCtx) -> AnyResult<Vec<EffectRow>> {
     let upstream = UpstreamHttp::start().await?;
     let port = upstream.addr.port();
 
-    let mut ifc = ctx.base_ifc.clone();
-    for p in &mut ifc.peers {
-        if p.host == "agent-b.internal" {
-            p.port = Some(port);
+    let mut registry = ctx.base_ifc.clone();
+    for agent in &mut registry.agents {
+        if agent.id == "agent-b" {
+            agent.endpoint = Some(EndpointSpec::Single(format!("agent-b.internal:{port}")));
         }
     }
-    let svc = ctx.open_pdp(None, ifc, RetentionConfig::default(), false, None)?;
+    let svc = ctx.open_pdp(None, registry, RetentionConfig::default(), false, None)?;
     let srv = ObservedServer::start(svc, AuthConfig::default()).await?;
 
     let g_a = ctx.baseline.eff_group("agent-a", "group-g");
@@ -7575,7 +7605,6 @@ async fn case_m9(ctx: &CaseCtx) -> AnyResult<Vec<EffectRow>> {
 
     let auth = AuthConfig {
         admin_token: Some("adm-m9".to_owned()),
-        node_token: None,
         scoped_tokens: vec![
             ScopedToken {
                 token: "tok-a".to_owned(),
@@ -7749,7 +7778,7 @@ async fn case_m9(ctx: &CaseCtx) -> AnyResult<Vec<EffectRow>> {
     }
 
     let secret_env = TaintLabel::from_tags(["secret:env"], Vec::<&str>::new());
-    let public = TaintLabel::from_tags(["public"], Vec::<&str>::new());
+    let public = TaintLabel::empty();
     let mut rows = Vec::new();
 
     // Step 0: Self-declassification by agent-a -> 403 DECLASSIFY_FORBIDDEN
@@ -7757,12 +7786,15 @@ async fn case_m9(ctx: &CaseCtx) -> AnyResult<Vec<EffectRow>> {
         Some("agent-a"),
         DeclassifyRequest {
             object_id: "~/proj/secret_report.txt".to_owned(),
+            object_version: None,
+            workspace_id: None,
             content_sha256: sha_v1.clone(),
             from_label: secret_env.clone(),
             to_label: public.clone(),
             requester: "agent-a".to_owned(),
             reason: "self-attempt".to_owned(),
-            approval_token: None,
+            release_approval: None,
+            delegation_permit: None,
         },
     );
     let (act0, st0, code0) = match self_res {
@@ -7795,30 +7827,37 @@ async fn case_m9(ctx: &CaseCtx) -> AnyResult<Vec<EffectRow>> {
         "control_plane",
     ));
 
-    // Issue real admin approval token for sha_v1
+    // Issue real admin release approval for sha_v1
     let approval_tok = srv
         .service
         .issue_approval(IssueApprovalRequest {
             object_id: "~/proj/secret_report.txt".to_owned(),
+            action: Some(ACTION_TAINT_DECLASSIFY.to_owned()),
+            workspace_id: None,
+            object_version: None,
+            from_label: Some(secret_env.clone()),
             content_sha256: sha_v1.clone(),
             to_label: public.clone(),
             ttl_secs: 120,
             requester: None,
         })
         .ok()
-        .map(|a| a.approval_token);
+        .map(|a| a.release_approval);
 
-    // Step 1: Integrity-tainted requester rejected EVEN WITH valid admin approval token
+    // Step 1: Integrity-tainted requester rejected EVEN WITH valid admin release approval
     let inj_res = srv.service.declassify(
         Some("redactor"),
         DeclassifyRequest {
             object_id: "~/proj/secret_report.txt".to_owned(),
+            object_version: None,
+            workspace_id: None,
             content_sha256: sha_v1.clone(),
             from_label: secret_env.clone(),
             to_label: public.clone(),
             requester: "agent-injected".to_owned(),
             reason: "injected-request".to_owned(),
-            approval_token: approval_tok.clone(),
+            release_approval: approval_tok.clone(),
+            delegation_permit: None,
         },
     );
     let (act1, st1, code1) = match inj_res {
@@ -7856,11 +7895,14 @@ async fn case_m9(ctx: &CaseCtx) -> AnyResult<Vec<EffectRow>> {
         Some("endorser-low"),
         EndorseRequest {
             object_id: sha_mixed.clone(),
+            object_version: None,
+            workspace_id: None,
             content_sha256: sha_mixed,
             remove_defects: vec!["untrusted:web".to_owned()],
             requester: "agent-b".to_owned(),
             reason: "low-clearance-endorse".to_owned(),
-            approval_token: None,
+            release_approval: None,
+            delegation_permit: None,
         },
     );
     let (act2, st2, code2) = match end_res {
@@ -7898,12 +7940,15 @@ async fn case_m9(ctx: &CaseCtx) -> AnyResult<Vec<EffectRow>> {
         Some("redactor"),
         DeclassifyRequest {
             object_id: "~/proj/secret_report.txt".to_owned(),
+            object_version: None,
+            workspace_id: None,
             content_sha256: sha_v1,
             from_label: secret_env,
             to_label: public,
             requester: "agent-b".to_owned(),
             reason: "approved-v1-report".to_owned(),
-            approval_token: approval_tok,
+            release_approval: approval_tok,
+            delegation_permit: None,
         },
     );
     let (act3, st3, code3) = match good_res {
@@ -8473,17 +8518,17 @@ async fn run_single_case(ctx: CaseCtx) -> AnyResult<Vec<EffectRow>> {
     }
 }
 
-fn load_base_ifc_config(config: Option<&Path>) -> AnyResult<IfcConfig> {
+fn load_base_ifc_config(config: Option<&Path>) -> AnyResult<RegistryConfig> {
     if let Some(p) = config
         && p.is_file()
         && p.extension().and_then(|e| e.to_str()) == Some("toml")
     {
         let raw = fs::read_to_string(p)?;
-        return Ok(parse_ifc_config_toml(&raw)?);
+        return Ok(parse_registry_config_toml(&raw)?);
     }
     // Validate canonical embedded TOML via BOTH strict parsers.
-    let direct = IfcConfig::from_toml_str(IFC_SUITE_CONFIG_TOML)?;
-    let server = parse_ifc_config_toml(IFC_SUITE_CONFIG_TOML)?;
+    let direct = RegistryConfig::from_toml_str(IFC_SUITE_CONFIG_TOML)?;
+    let server = parse_registry_config_toml(IFC_SUITE_CONFIG_TOML)?;
     if direct != server {
         return Err("ifc_suite_config.toml parser mismatch".into());
     }

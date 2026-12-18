@@ -34,7 +34,7 @@ function makeDenyRecord(overrides: Partial<DecisionAuditRecord> = {}): DecisionA
     generation: 2,
     policy_hash: "hash-2",
     delegation: null,
-    taints: { conf: ["secret.env"], integ: [], flow_ok: false, risk: 5 },
+    taints: { conf: ["secret:env"], integ: [], conf_classes: ["secret:env"], risk: 5 },
     ...overrides,
   };
 }

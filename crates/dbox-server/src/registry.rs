@@ -1,19 +1,25 @@
-//! Agent asset registry, heartbeat liveness tracking, persistent quarantine state,
-//! dynamic scoped Bearer tokens (SHA-256 hashed at rest), and policy version history.
+//! Multi-workspace agent asset registry, heartbeat liveness tracking, persistent quarantine state,
+//! dynamic Agent Keys (SHA-256 hashed at rest), and unified
+//! Security Model Bundle version history.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dbox_proto::{
-    ApiError, CreateTokenRequest, CreateTokenResponse, DEFAULT_GROUP_ID, HeartbeatRequest,
-    HeartbeatResponse, ListTokensResponse, NodeIdentity, PolicyHistoryResponse,
-    PolicyHistorySummary, PolicyHistoryVersionResponse, RevokeTokenResponse, TokenInfo, error_code,
-    random_nonce_hex, sha256_hex,
+    ApiError, CreateKeyRequest, CreateKeyResponse, CreateTokenRequest, CreateTokenResponse,
+    DEFAULT_GROUP_ID, HeartbeatRequest, HeartbeatResponse, KeyInfo, ListKeysResponse,
+    ListTokensResponse, NodeIdentity, PolicyHistoryResponse, PolicyHistorySummary,
+    PolicyHistoryVersionResponse, RegistryConfig, RevokeKeyResponse, RevokeTokenResponse,
+    TokenInfo, error_code, random_nonce_hex, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::NANOS_PER_SEC;
 use crate::engine::{BatchLog, META_DYNAMIC_TOKENS, META_QUARANTINED_AGENTS};
+use crate::layered::PersistedPolicyDocument;
+
+/// Canonical wire prefix prepended to newly minted dynamic Agent Key plaintext secrets.
+pub(crate) const AGENT_KEY_PREFIX: &str = concat!("grk", "_agt_");
 
 const QUARANTINE_STORE_VERSION: u8 = 1;
 const DYNAMIC_TOKEN_STORE_VERSION: u8 = 1;
@@ -38,23 +44,24 @@ fn validate_non_empty_id(value: &str, field: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_string())
 }
 
-fn normalize_group_id(raw: &str) -> Result<String, ApiError> {
+fn normalize_workspace_id(raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(DEFAULT_GROUP_ID.to_string());
     }
-    validate_non_empty_id(trimmed, "group_id")
+    validate_non_empty_id(trimmed, "workspace_id")
 }
 
 // ---------------------------------------------------------------------------
-// Agent Asset Registry & Heartbeat
+// Multi-Workspace Agent Asset Registry & Heartbeat
 // ---------------------------------------------------------------------------
 
-/// Runtime metadata tracked for a single discovered or heartbeating agent.
+/// Runtime metadata tracked for a single `(agent_id, workspace_id)` membership.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentRecord {
     pub(crate) agent_id: String,
     pub(crate) group_id: String,
+    pub(crate) instance_id: Option<String>,
     pub(crate) mode: String,
     pub(crate) host: Option<String>,
     pub(crate) pid: Option<u32>,
@@ -66,10 +73,11 @@ pub(crate) struct AgentRecord {
     pub(crate) policy_generation: u64,
 }
 
-/// In-memory registry of active and previously observed agents.
+/// In-memory multi-workspace registry keyed by `(agent_id, workspace_id)` so the same agent
+/// operating across multiple workspaces never overwrites its sibling workspace membership.
 #[derive(Default)]
 pub(crate) struct AgentRegistry {
-    agents: RwLock<HashMap<String, AgentRecord>>,
+    agents: RwLock<HashMap<(String, String), AgentRecord>>,
 }
 
 impl AgentRegistry {
@@ -82,27 +90,33 @@ impl AgentRegistry {
         current_generation: u64,
     ) -> Result<HeartbeatResponse, ApiError> {
         let agent_id = validate_non_empty_id(&req.agent_id, "agent_id")?;
-        let group_id = normalize_group_id(&req.group_id)?;
+        let workspace_id = normalize_workspace_id(&req.group_id)?;
         if let Some(expected) = bound
-            && (agent_id != expected.agent_id || group_id != expected.group_id)
+            && (agent_id != expected.agent_id || workspace_id != expected.group_id)
         {
             return Err(ApiError::new(
                 error_code::FORBIDDEN,
                 format!(
-                    "scoped token for `{}@{}` cannot send heartbeat for `{agent_id}@{group_id}`",
+                    "agent key for `{}@{}` cannot send heartbeat for `{agent_id}@{workspace_id}`",
                     expected.agent_id, expected.group_id
                 ),
             ));
         }
 
         let mode_trimmed = req.mode.trim().to_string();
+        let instance_id = req
+            .instance_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let policy_generation = req.policy_generation.unwrap_or(current_generation);
 
         let mut agents = write_lock(&self.agents);
         agents
-            .entry(agent_id.clone())
+            .entry((agent_id.clone(), workspace_id.clone()))
             .and_modify(|rec| {
-                rec.group_id = group_id.clone();
+                if instance_id.is_some() {
+                    rec.instance_id = instance_id.clone();
+                }
                 if !mode_trimmed.is_empty() {
                     rec.mode = mode_trimmed.clone();
                 }
@@ -126,7 +140,8 @@ impl AgentRegistry {
             })
             .or_insert_with(|| AgentRecord {
                 agent_id,
-                group_id,
+                group_id: workspace_id,
+                instance_id,
                 mode: if mode_trimmed.is_empty() {
                     "unknown".to_string()
                 } else {
@@ -149,25 +164,26 @@ impl AgentRegistry {
         })
     }
 
-    /// Passively discovers or refreshes an agent observed on `/v1/decide` or `/v1/record`.
+    /// Passively discovers or refreshes an `(agent_id, workspace_id)` membership observed on
+    /// `/v1/decide` or `/v1/record`.
     pub(crate) fn touch_passive(
         &self,
         agent_id: &str,
-        group_id: &str,
+        workspace_id: &str,
         ts_ns: i64,
         policy_generation: u64,
     ) {
         let mut agents = write_lock(&self.agents);
         agents
-            .entry(agent_id.to_string())
+            .entry((agent_id.to_string(), workspace_id.to_string()))
             .and_modify(|rec| {
-                rec.group_id = group_id.to_string();
                 rec.last_seen_ns = rec.last_seen_ns.max(ts_ns);
                 rec.policy_generation = policy_generation;
             })
             .or_insert_with(|| AgentRecord {
                 agent_id: agent_id.to_string(),
-                group_id: group_id.to_string(),
+                group_id: workspace_id.to_string(),
+                instance_id: None,
                 mode: "unknown".to_string(),
                 host: None,
                 pid: None,
@@ -180,7 +196,7 @@ impl AgentRegistry {
             });
     }
 
-    /// Returns a cloned snapshot of all registered agent records.
+    /// Returns a cloned snapshot of all registered `(agent_id, workspace_id)` records.
     pub(crate) fn snapshot(&self) -> Vec<AgentRecord> {
         read_lock(&self.agents).values().cloned().collect()
     }
@@ -246,6 +262,14 @@ impl QuarantineStore {
         read_lock(&self.entries).contains_key(agent_id)
     }
 
+    pub(crate) fn quarantined_agents(&self) -> std::collections::BTreeSet<String> {
+        read_lock(&self.entries).keys().cloned().collect()
+    }
+
+    pub(crate) fn entry(&self, agent_id: &str) -> Option<QuarantineEntry> {
+        read_lock(&self.entries).get(agent_id).cloned()
+    }
+
     pub(crate) fn reason(&self, agent_id: &str) -> Option<String> {
         read_lock(&self.entries)
             .get(agent_id)
@@ -296,7 +320,7 @@ impl QuarantineStore {
 }
 
 // ---------------------------------------------------------------------------
-// Dynamic ScopedToken Store (SHA-256 hashed at rest)
+// Dynamic Agent Key Store (SHA-256 hashed at rest; /v1/keys + /v1/tokens compat)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +337,8 @@ struct PersistedDynamicToken {
     revoked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -346,21 +372,22 @@ impl DynamicTokenState {
     }
 }
 
-/// Result of authenticating a Bearer token against the dynamic token store.
+/// Result of authenticating a Bearer secret against the dynamic Agent Key store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DynamicTokenAuth {
-    /// Bearer token does not match any dynamically issued token.
+    /// Bearer secret does not match any dynamically issued Agent Key.
     NotFound,
-    /// Bearer token matched an active, unexpired dynamic token.
+    /// Bearer secret matched an active, unexpired Agent Key.
     Valid {
         identity: NodeIdentity,
-        ambient: bool,
+        require_delegation: bool,
+        roles: Vec<String>,
     },
-    /// Bearer token matched a revoked or expired dynamic token.
+    /// Bearer secret matched a revoked or expired Agent Key.
     RevokedOrExpired(&'static str),
 }
 
-/// Durable store of dynamically issued scoped tokens, persisting only SHA-256 digests in `META`.
+/// Durable store of dynamically issued Agent Keys, persisting only SHA-256 digests in `META`.
 #[derive(Default)]
 pub(crate) struct DynamicTokenStore {
     state: RwLock<DynamicTokenState>,
@@ -389,15 +416,21 @@ impl DynamicTokenStore {
         })
     }
 
-    pub(crate) fn create_token(
+    #[allow(clippy::too_many_arguments)]
+    fn issue_internal(
         &self,
-        req: CreateTokenRequest,
+        agent_id_raw: &str,
+        workspace_id_raw: &str,
+        require_delegation: bool,
+        ttl_secs: Option<u64>,
+        note_raw: Option<String>,
+        validated_roles: Vec<String>,
         now_ns: i64,
         log: &BatchLog,
-    ) -> Result<CreateTokenResponse, ApiError> {
-        let agent_id = validate_non_empty_id(&req.agent_id, "agent_id")?;
-        let group_id = normalize_group_id(&req.group_id)?;
-        let expires_at_ns = match req.ttl_secs {
+    ) -> Result<(PersistedDynamicToken, String), ApiError> {
+        let agent_id = validate_non_empty_id(agent_id_raw, "agent_id")?;
+        let workspace_id = normalize_workspace_id(workspace_id_raw)?;
+        let expires_at_ns = match ttl_secs {
             Some(0) => {
                 return Err(ApiError::new(
                     error_code::INVALID_EVENT_PAYLOAD,
@@ -413,29 +446,29 @@ impl DynamicTokenStore {
             None => None,
         };
 
-        let token_id = format!("tok_{}", random_nonce_hex());
-        let plaintext = format!("dwt_{}{}", random_nonce_hex(), random_nonce_hex());
+        let key_id = format!("key_{}", random_nonce_hex());
+        let plaintext = format!("{AGENT_KEY_PREFIX}{}{}", random_nonce_hex(), random_nonce_hex());
         let token_sha256 = sha256_hex(plaintext.as_bytes());
-        let note = req
-            .note
+        let note = note_raw
             .map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty());
 
         let record = PersistedDynamicToken {
-            token_id: token_id.clone(),
+            token_id: key_id,
             token_sha256,
-            agent_id: agent_id.clone(),
-            group_id: group_id.clone(),
-            ambient: req.ambient,
+            agent_id,
+            group_id: workspace_id,
+            ambient: !require_delegation,
             created_at_ns: now_ns,
             expires_at_ns,
             revoked: false,
-            note: note.clone(),
+            note,
+            roles: validated_roles,
         };
 
         let mut guard = write_lock(&self.state);
         let mut next_tokens = guard.tokens.clone();
-        next_tokens.push(record);
+        next_tokens.push(record.clone());
         let bytes = Self::serialize(&next_tokens)
             .map_err(|err| ApiError::new(error_code::STORAGE_UNAVAILABLE, err))?;
         log.set_meta(META_DYNAMIC_TOKENS.to_string(), bytes)
@@ -443,48 +476,140 @@ impl DynamicTokenStore {
         *guard = DynamicTokenState::from_tokens(next_tokens);
         drop(guard);
 
-        Ok(CreateTokenResponse {
-            token_id,
-            token: plaintext,
-            agent_id,
-            group_id,
-            ambient: req.ambient,
-            created_at_ns: now_ns,
-            expires_at_ns,
-            note,
+        Ok((record, plaintext))
+    }
+
+    /// Primary `/v1/keys` creation handler issuing prefixed dynamic Agent Keys.
+    pub(crate) fn create_key(
+        &self,
+        req: CreateKeyRequest,
+        validated_roles: Vec<String>,
+        now_ns: i64,
+        log: &BatchLog,
+    ) -> Result<CreateKeyResponse, ApiError> {
+        let require_delegation = req.effective_require_delegation();
+        let (rec, plaintext) = self.issue_internal(
+            &req.agent_id,
+            &req.workspace_id,
+            require_delegation,
+            req.ttl_secs,
+            req.note,
+            validated_roles,
+            now_ns,
+            log,
+        )?;
+        Ok(CreateKeyResponse {
+            key_id: rec.token_id,
+            key: plaintext,
+            agent_id: rec.agent_id,
+            workspace_id: rec.group_id.clone(),
+            group_id: rec.group_id,
+            roles: rec.roles,
+            require_delegation: !rec.ambient,
+            created_at_ns: rec.created_at_ns,
+            expires_at_ns: rec.expires_at_ns,
+            note: rec.note,
         })
     }
 
+    /// Returns `true` when at least one dynamic key record exists (active, expired, or revoked).
+    pub(crate) fn has_any_tokens(&self) -> bool {
+        !read_lock(&self.state).tokens.is_empty()
+    }
+
+    /// Primary `/v1/keys` list handler.
+    pub(crate) fn list_keys(&self, now_ns: i64) -> ListKeysResponse {
+        let guard = read_lock(&self.state);
+        let keys = guard
+            .tokens
+            .iter()
+            .rev()
+            .map(|rec| KeyInfo {
+                key_id: rec.token_id.clone(),
+                agent_id: rec.agent_id.clone(),
+                workspace_id: rec.group_id.clone(),
+                group_id: rec.group_id.clone(),
+                roles: rec.roles.clone(),
+                require_delegation: !rec.ambient,
+                created_at_ns: rec.created_at_ns,
+                expires_at_ns: rec.expires_at_ns,
+                revoked: rec.revoked,
+                status: token_lifecycle_status(rec, now_ns).to_string(),
+                note: rec.note.clone(),
+            })
+            .collect();
+        ListKeysResponse { keys }
+    }
+
+    /// Primary `/v1/keys/{key_id}` revocation handler.
+    pub(crate) fn revoke_key(
+        &self,
+        key_id: &str,
+        log: &BatchLog,
+    ) -> Result<RevokeKeyResponse, ApiError> {
+        let rev = self.revoke_token(key_id, log)?;
+        Ok(RevokeKeyResponse {
+            key_id: rev.token_id,
+            revoked: rev.revoked,
+        })
+    }
+
+    /// Legacy `/v1/tokens` creation compatibility handler.
+    pub(crate) fn create_token(
+        &self,
+        req: CreateTokenRequest,
+        validated_roles: Vec<String>,
+        now_ns: i64,
+        log: &BatchLog,
+    ) -> Result<CreateTokenResponse, ApiError> {
+        let require_delegation = req.require_delegation.unwrap_or(false) || !req.ambient;
+        let (rec, plaintext) = self.issue_internal(
+            &req.agent_id,
+            &req.group_id,
+            require_delegation,
+            req.ttl_secs,
+            req.note,
+            validated_roles,
+            now_ns,
+            log,
+        )?;
+        Ok(CreateTokenResponse {
+            token_id: rec.token_id,
+            token: plaintext,
+            agent_id: rec.agent_id,
+            group_id: rec.group_id,
+            ambient: rec.ambient,
+            created_at_ns: rec.created_at_ns,
+            expires_at_ns: rec.expires_at_ns,
+            note: rec.note,
+            roles: rec.roles,
+        })
+    }
+
+    /// Legacy `/v1/tokens` list compatibility handler.
     pub(crate) fn list_tokens(&self, now_ns: i64) -> ListTokensResponse {
         let guard = read_lock(&self.state);
         let tokens = guard
             .tokens
             .iter()
             .rev()
-            .map(|rec| {
-                let status = if rec.revoked {
-                    "revoked"
-                } else if rec.expires_at_ns.is_some_and(|exp| now_ns >= exp) {
-                    "expired"
-                } else {
-                    "active"
-                };
-                TokenInfo {
-                    token_id: rec.token_id.clone(),
-                    agent_id: rec.agent_id.clone(),
-                    group_id: rec.group_id.clone(),
-                    ambient: rec.ambient,
-                    created_at_ns: rec.created_at_ns,
-                    expires_at_ns: rec.expires_at_ns,
-                    revoked: rec.revoked,
-                    status: status.to_string(),
-                    note: rec.note.clone(),
-                }
+            .map(|rec| TokenInfo {
+                token_id: rec.token_id.clone(),
+                agent_id: rec.agent_id.clone(),
+                group_id: rec.group_id.clone(),
+                ambient: rec.ambient,
+                created_at_ns: rec.created_at_ns,
+                expires_at_ns: rec.expires_at_ns,
+                revoked: rec.revoked,
+                status: token_lifecycle_status(rec, now_ns).to_string(),
+                note: rec.note.clone(),
+                roles: rec.roles.clone(),
             })
             .collect();
         ListTokensResponse { tokens }
     }
 
+    /// Legacy `/v1/tokens/{token_id}` revocation compatibility handler.
     pub(crate) fn revoke_token(
         &self,
         token_id: &str,
@@ -495,7 +620,7 @@ impl DynamicTokenStore {
         let Some(&idx) = guard.by_id.get(token_id) else {
             return Err(ApiError::new(
                 error_code::NOT_FOUND,
-                format!("unknown token_id `{token_id}`"),
+                format!("unknown key_id `{token_id}`"),
             ));
         };
         if !guard.tokens[idx].revoked {
@@ -521,14 +646,15 @@ impl DynamicTokenStore {
         };
         let rec = &guard.tokens[idx];
         if rec.revoked {
-            return DynamicTokenAuth::RevokedOrExpired("token has been revoked");
+            return DynamicTokenAuth::RevokedOrExpired("agent key has been revoked");
         }
         if rec.expires_at_ns.is_some_and(|exp| now_ns >= exp) {
-            return DynamicTokenAuth::RevokedOrExpired("token has expired");
+            return DynamicTokenAuth::RevokedOrExpired("agent key has expired");
         }
         DynamicTokenAuth::Valid {
             identity: NodeIdentity::new(&rec.agent_id, &rec.group_id),
-            ambient: rec.ambient,
+            require_delegation: !rec.ambient,
+            roles: rec.roles.clone(),
         }
     }
 
@@ -541,15 +667,29 @@ impl DynamicTokenStore {
     }
 }
 
+fn token_lifecycle_status(rec: &PersistedDynamicToken, now_ns: i64) -> &'static str {
+    if rec.revoked {
+        "revoked"
+    } else if rec.expires_at_ns.is_some_and(|exp| now_ns >= exp) {
+        "expired"
+    } else {
+        "active"
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Policy Version History Store
+// Unified Security Model Bundle Version History Store
 // ---------------------------------------------------------------------------
 
-/// Archived policy generation snapshot persisted in `META`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Archived `(Registry, Policies)` Security Model Bundle snapshot persisted in `META`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PolicyHistoryEntry {
     pub(crate) generation: u64,
     pub(crate) policy_hash: String,
+    #[serde(default)]
+    pub(crate) registry_hash: String,
+    #[serde(default)]
+    pub(crate) model_hash: String,
     pub(crate) rule_count: usize,
     pub(crate) stable_ids: bool,
     pub(crate) created_at_ns: i64,
@@ -560,6 +700,10 @@ pub(crate) struct PolicyHistoryEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) restored_from: Option<u64>,
     pub(crate) source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) documents: Option<Vec<PersistedPolicyDocument>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) registry: Option<RegistryConfig>,
 }
 
 impl PolicyHistoryEntry {
@@ -567,6 +711,8 @@ impl PolicyHistoryEntry {
         PolicyHistorySummary {
             generation: self.generation,
             policy_hash: self.policy_hash.clone(),
+            model_hash: self.model_hash.clone(),
+            registry_hash: self.registry_hash.clone(),
             rule_count: self.rule_count,
             stable_ids: self.stable_ids,
             created_at_ns: self.created_at_ns,
@@ -580,6 +726,8 @@ impl PolicyHistoryEntry {
         PolicyHistoryVersionResponse {
             generation: self.generation,
             policy_hash: self.policy_hash.clone(),
+            model_hash: self.model_hash.clone(),
+            registry_hash: self.registry_hash.clone(),
             rule_count: self.rule_count,
             stable_ids: self.stable_ids,
             created_at_ns: self.created_at_ns,
@@ -599,7 +747,7 @@ struct PersistedPolicyHistory {
     entries: Vec<PolicyHistoryEntry>,
 }
 
-/// Bounded durable archive of historical policy generations (default 50 versions).
+/// Bounded durable archive of historical Security Model Bundle generations (default 50 versions).
 pub(crate) struct PolicyHistoryStore {
     entries: RwLock<Vec<PolicyHistoryEntry>>,
     max_versions: usize,
@@ -647,7 +795,7 @@ impl PolicyHistoryStore {
             .cloned()
     }
 
-    /// Stages recording an initial policy entry (generation 0) when initializing an empty database.
+    /// Stages recording an initial bundle entry (generation 0) when initializing an empty database.
     pub(crate) fn stage_initial(
         &self,
         entry: PolicyHistoryEntry,

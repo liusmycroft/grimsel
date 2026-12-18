@@ -1078,20 +1078,23 @@ fn e2e_6_example_policies_load_and_validate() {
 async fn e2e_7_bearer_token_auth_separates_admin_and_node() {
     let (_tmp, home) = make_temp_home();
     let admin_token = "admin-secret-token";
-    let node_token = "node-secret-token";
+    let agent_key = "agent-secret-key";
 
     let (pdp_url, pdp_handle, pdp_shutdown) = spawn_pdp_server_with_auth(
         PdpConfig::default(),
         AuthConfig {
             admin_token: Some(admin_token.to_string()),
-            node_token: Some(node_token.to_string()),
-            scoped_tokens: Vec::new(),
+            scoped_tokens: vec![ScopedToken {
+                token: agent_key.to_string(),
+                agent_id: "agent-node".to_string(),
+                group_id: DEFAULT_GROUP_ID.to_string(),
+            }],
         },
     )
     .await;
 
     let unauth_client = make_pdp_client(&pdp_url, None);
-    let node_client = make_pdp_client(&pdp_url, Some(node_token));
+    let node_client = make_pdp_client(&pdp_url, Some(agent_key));
     let admin_client = make_pdp_client(&pdp_url, Some(admin_token));
 
     // Step 1: Requests without a bearer token are rejected with HTTP 401.
@@ -1180,8 +1183,8 @@ async fn e2e_7_bearer_token_auth_separates_admin_and_node() {
         events.events
     );
 
-    let mut cfg = node_config(&pdp_url, "agent-shell", DEFAULT_GROUP_ID, &home, None);
-    cfg.auth_token = Some(node_token.to_string());
+    let mut cfg = node_config(&pdp_url, "agent-node", DEFAULT_GROUP_ID, &home, None);
+    cfg.auth_token = Some(agent_key.to_string());
     let node = DistributedBoxNode::new(cfg).expect("create authenticated node");
     let out = node
         .run_shell("echo authed")
@@ -1514,21 +1517,24 @@ when temporal {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_11_auth_admin_requirement_and_scoped_token_isolation() {
-    // B3: node_token without admin_token fails validation and rejects PUT /v1/policies with 403.
-    let node_only_auth = AuthConfig {
+    // Agent key without admin_token fails validation and rejects PUT /v1/policies with 403.
+    let agent_only_auth = AuthConfig {
         admin_token: None,
-        node_token: Some("node-only-secret".to_string()),
-        scoped_tokens: Vec::new(),
+        scoped_tokens: vec![ScopedToken {
+            token: "agent-only-secret".to_string(),
+            agent_id: "agent-only".to_string(),
+            group_id: DEFAULT_GROUP_ID.to_string(),
+        }],
     };
     assert!(
-        node_only_auth.validate().is_err(),
-        "AuthConfig::validate must reject node_token without admin_token"
+        agent_only_auth.validate().is_err(),
+        "AuthConfig::validate must reject scoped_tokens without admin_token"
     );
 
     let (b3_url, b3_handle, b3_shutdown) =
-        spawn_pdp_server_with_auth(PdpConfig::default(), node_only_auth).await;
+        spawn_pdp_server_with_auth(PdpConfig::default(), agent_only_auth).await;
     let b3_unauth = make_pdp_client(&b3_url, None);
-    let b3_node = make_pdp_client(&b3_url, Some("node-only-secret"));
+    let b3_node = make_pdp_client(&b3_url, Some("agent-only-secret"));
     assert_server_error(
         pdp_blocking(&b3_unauth, |c| {
             c.put_policies(CROSS_AGENT_RISK_EXAMPLE.to_string())
@@ -1536,7 +1542,7 @@ async fn e2e_11_auth_admin_requirement_and_scoped_token_isolation() {
         .await,
         403,
         error_code::FORBIDDEN,
-        "B3 unauthenticated PUT /v1/policies without admin_token",
+        "unauthenticated PUT /v1/policies without admin_token",
     );
     assert_server_error(
         pdp_blocking(&b3_node, |c| {
@@ -1545,16 +1551,15 @@ async fn e2e_11_auth_admin_requirement_and_scoped_token_isolation() {
         .await,
         403,
         error_code::FORBIDDEN,
-        "B3 node-token PUT /v1/policies without admin_token",
+        "agent-key PUT /v1/policies without admin_token",
     );
     drop(b3_unauth);
     drop(b3_node);
     shutdown_server(b3_shutdown, b3_handle).await;
 
-    // B8: admin_token + two distinct scoped tokens bind (agent_id, group_id) end-to-end.
+    // admin_token + two distinct scoped keys bind (agent_id, group_id) end-to-end.
     let auth = AuthConfig {
         admin_token: Some("admin-secret".to_string()),
-        node_token: None,
         scoped_tokens: vec![
             ScopedToken {
                 token: "tok-agent-a".to_string(),

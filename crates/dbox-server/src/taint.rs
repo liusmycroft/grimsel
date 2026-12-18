@@ -10,10 +10,12 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use dbox_proto::{
     ACTION_AGENT_HANDOFF, ACTION_AGENT_MESSAGE, ACTION_FS_DELETE, ACTION_FS_MOVE, ACTION_FS_READ,
     ACTION_FS_WRITE, ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_NET_CONNECT, ACTION_SHELL_SPAWN,
-    ACTION_WEBSOCKET_CONNECT, AdvanceEpochResponse, ApiError, DeclassifyRequest,
-    DeclassifyResponse, EndorseRequest, EndorseResponse, Event, FileObjectMeta, IfcConfig,
+    ACTION_TAINT_DECLASSIFY, ACTION_TAINT_ENDORSE, ACTION_WEBSOCKET_CONNECT, AdvanceEpochResponse,
+    AgentRestriction, AgentRestrictionSource, ApiError, DEFAULT_TASK_ID, DeclassifyRequest,
+    EndorseRequest, Event, FileCompletionRecord, FileObjectMeta, FileReviewStatus,
     IssueApprovalRequest, IssueApprovalResponse, KIND_ERROR, KIND_RESPONSE, PrincipalTaintSummary,
-    RequestEnvelope, TaintLabel, TaintStateResponse, Value, error_code, glob_match, normalize_host,
+    ReleaseAuditItem, RequestEnvelope, RuntimeControlsConfig, StoreOp, TaintAlert, TaintLabel,
+    TaintStateResponse, Value, WorldClassifier, error_code, extract_entity_id, normalize_host,
     normalize_lexical_path, normalize_url_path, random_nonce_hex, tag_matches,
 };
 use ring::hmac::{HMAC_SHA256, Key, sign, verify};
@@ -22,6 +24,8 @@ use serde::{Deserialize, Serialize};
 use crate::NANOS_PER_SEC;
 use crate::engine::{BatchLog, RecoveredTaintState};
 use crate::pdp::{ObjectSnapshot, SecurityBenchOptions, SecuritySnapshot};
+use crate::schema::DboxTransitionCtx;
+use crate::world::RegistryStore;
 
 /// Legacy monolithic durable log metadata key storing serialized IFC taint state.
 pub(crate) const META_TAINT_STATE: &str = "dbox.taint.state";
@@ -39,8 +43,8 @@ pub(crate) const META_TAINT_SEQ: &str = "dbox.taint.seq";
 pub(crate) const TAINT_BUCKET_COUNT: usize = 64;
 
 const TAINT_STATE_VERSION: u8 = 1;
-const DEFAULT_TASK_ID: &str = "default";
-const APPROVAL_DOMAIN_TAG: &[u8] = b"dbox-approval-v1";
+const APPROVAL_DOMAIN_TAG_V2: &[u8] = b"grimsel-release-approval-v2";
+const APPROVAL_DOMAIN_TAG_LEGACY_V1: &[u8] = b"dbox-approval-v1";
 const META_TAG_PREFIX: &str = "meta:";
 const HMAC_LEN: usize = 32;
 const MAX_AUDIT_TRAIL_LEN: usize = 10_000;
@@ -174,6 +178,24 @@ impl StagedTaintCommit {
     pub(crate) fn snapshot_fs_path_object(&self, normalized_path: &str) -> Option<(String, u64)> {
         self.state.snapshot_fs_path_object(normalized_path)
     }
+
+    /// Returns `(canonical_object_ref, object_version, effective_label)` for a completed
+    /// filesystem write/move from the staged post-record state.
+    pub(crate) fn fs_completion_object_info(
+        &self,
+        classifier: &WorldClassifier,
+        normalized_path: &str,
+        file_meta: Option<FileObjectMeta>,
+        file_content_sha256: Option<&str>,
+    ) -> (String, u64, TaintLabel) {
+        fs_object_completion_info_from_state(
+            &self.state,
+            classifier,
+            normalized_path,
+            file_meta,
+            file_content_sha256,
+        )
+    }
 }
 
 /// Read-only IFC inspection computed before Cedar policy evaluation.
@@ -183,10 +205,14 @@ pub(crate) struct TaintInspectOutcome {
     pub(crate) principal_conf: BTreeSet<String>,
     /// Principal integrity defect tags (`context.dbox.integ`).
     pub(crate) principal_integ: BTreeSet<String>,
+    /// Outbound payload confidentiality tags (`context.dbox.payload_conf`).
+    pub(crate) payload_conf: BTreeSet<String>,
+    /// Outbound payload integrity defect tags (`context.dbox.payload_integ`).
+    pub(crate) payload_integ: BTreeSet<String>,
     /// Target resource object confidentiality tags (`context.dbox.res_conf`), when applicable.
     pub(crate) resource_conf: Option<BTreeSet<String>>,
-    /// Whether the target sink permits the combined data label (`context.dbox.flow_ok`).
-    pub(crate) flow_ok: bool,
+    /// Target resource object integrity defect tags (`context.dbox.res_integ`), when applicable.
+    pub(crate) resource_integ: Option<BTreeSet<String>>,
     /// Current taint state version observed for this principal.
     pub(crate) taint_version: u64,
     /// Whether any active task associated with this principal exceeded `max_task_ttl` and is quarantined.
@@ -200,9 +226,46 @@ pub(crate) struct TaintInspectOutcome {
 pub(crate) struct UpstreamTaintSnapshot {
     pub(crate) principal_conf: BTreeSet<String>,
     pub(crate) principal_integ: BTreeSet<String>,
+    pub(crate) payload_conf: BTreeSet<String>,
+    pub(crate) payload_integ: BTreeSet<String>,
     pub(crate) resource_conf: Option<BTreeSet<String>>,
-    pub(crate) flow_ok: bool,
+    pub(crate) resource_integ: Option<BTreeSet<String>>,
     pub(crate) quarantined: bool,
+}
+
+/// Step-1 prepared state for internal PDP evaluation of `taint:declassify` / `taint:endorse`.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedTransition {
+    pub(crate) action: String,
+    pub(crate) workspace_id: String,
+    pub(crate) raw_object_id: String,
+    pub(crate) canonical_object_ref: String,
+    resolved_key: Option<ObjectKey>,
+    pub(crate) path_hints: Vec<String>,
+    pub(crate) expected_version: Option<u64>,
+    pub(crate) content_sha256: String,
+    pub(crate) from_label: TaintLabel,
+    pub(crate) to_label: TaintLabel,
+    pub(crate) pre_send_source_label: Option<TaintLabel>,
+    pub(crate) approver: String,
+    pub(crate) submitter: Option<String>,
+    pub(crate) requester: String,
+    pub(crate) reason: String,
+    pub(crate) provenance: BTreeSet<String>,
+    pub(crate) consumed_nonce: Option<(String, i64)>,
+    pub(crate) principal_conf: BTreeSet<String>,
+    pub(crate) principal_integ: BTreeSet<String>,
+    pub(crate) transition_ctx: DboxTransitionCtx,
+}
+
+/// Result returned by Step-3/4 [`TaintManager::stage_commit_transition`].
+#[derive(Debug, Clone)]
+pub(crate) struct TransitionCommitResult {
+    pub(crate) object_id: String,
+    pub(crate) object_ref: String,
+    pub(crate) version: u64,
+    pub(crate) label: TaintLabel,
+    pub(crate) path_hints: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -259,6 +322,28 @@ struct ObjectRecord {
     content_sha256: Option<String>,
     #[serde(default)]
     explicitly_declassified: bool,
+    /// Authoritative pre-send source label bound to an untracked `ObjectKey::Message(...)`
+    /// record on `taint:declassify`, persisted alongside `provenance` for restart/replay auditing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pre_send_source_label: Option<TaintLabel>,
+}
+
+/// Backward-compatible wire wrapper for persisted alerts so legacy string-only entries
+/// recover losslessly alongside structured [`TaintAlert`] records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum PersistedAlertEntry {
+    Structured(TaintAlert),
+    Legacy(String),
+}
+
+impl From<PersistedAlertEntry> for TaintAlert {
+    fn from(entry: PersistedAlertEntry) -> Self {
+        match entry {
+            PersistedAlertEntry::Structured(alert) => alert,
+            PersistedAlertEntry::Legacy(message) => TaintAlert::legacy(message),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +367,8 @@ struct PendingMove {
 #[allow(dead_code)]
 struct AuditRecord {
     action: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    workspace_id: String,
     object_id: String,
     content_sha256: String,
     from: TaintLabel,
@@ -289,7 +376,17 @@ struct AuditRecord {
     approver: String,
     requester: String,
     reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    model_hash: String,
     ts_ns: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct TransitionOverrideCoverage {
+    #[serde(default)]
+    removed_conf: BTreeSet<String>,
+    #[serde(default)]
+    removed_integ: BTreeSet<String>,
 }
 
 mod btreemap_entries {
@@ -341,6 +438,12 @@ struct TaintPersistedState {
     next_object_version: u64,
     #[serde(default, with = "btreemap_entries")]
     declassified_hashes: BTreeMap<ObjectKey, (String, TaintLabel)>,
+    #[serde(
+        default,
+        with = "btreemap_entries",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    declassified_coverage: BTreeMap<ObjectKey, (String, TransitionOverrideCoverage)>,
     #[serde(default)]
     path_index: BTreeMap<String, ObjectKey>,
     #[serde(default)]
@@ -358,7 +461,7 @@ struct TaintPersistedState {
     #[serde(default)]
     consumed_nonces: BTreeMap<String, i64>,
     #[serde(default)]
-    alerts: Vec<String>,
+    alerts: Vec<PersistedAlertEntry>,
     #[serde(default)]
     audit_trail: Vec<AuditRecord>,
 }
@@ -419,7 +522,7 @@ struct TaintCoreWire {
     #[serde(default)]
     consumed_nonces: BTreeMap<String, i64>,
     #[serde(default)]
-    alerts: Vec<String>,
+    alerts: Vec<PersistedAlertEntry>,
     #[serde(default)]
     audit_trail: Vec<AuditRecord>,
 }
@@ -507,6 +610,12 @@ struct TaintObjectBucket {
     objects: BTreeMap<ObjectKey, ObjectRecord>,
     #[serde(default, with = "btreemap_entries")]
     declassified_hashes: BTreeMap<ObjectKey, (String, TaintLabel)>,
+    #[serde(
+        default,
+        with = "btreemap_entries",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    declassified_coverage: BTreeMap<ObjectKey, (String, TransitionOverrideCoverage)>,
     #[serde(default)]
     path_index: BTreeMap<String, ObjectKey>,
     #[serde(default)]
@@ -529,6 +638,7 @@ impl TaintObjectBucket {
     fn is_empty(&self) -> bool {
         self.objects.is_empty()
             && self.declassified_hashes.is_empty()
+            && self.declassified_coverage.is_empty()
             && self.path_index.is_empty()
             && self.object_index.is_empty()
             && self.principals.is_empty()
@@ -540,7 +650,7 @@ impl TaintObjectBucket {
 struct TaintState {
     core: Arc<TaintCoreState>,
     audit_trail: Arc<VecDeque<AuditRecord>>,
-    alerts: Arc<VecDeque<String>>,
+    alerts: Arc<VecDeque<TaintAlert>>,
     next_object_version: u64,
     buckets: [Arc<TaintObjectBucket>; TAINT_BUCKET_COUNT],
 }
@@ -622,6 +732,10 @@ impl TaintState {
             let idx = bucket_idx_object_key(&key);
             raw_buckets[idx].declassified_hashes.insert(key, val);
         }
+        for (key, val) in persisted.declassified_coverage {
+            let idx = bucket_idx_object_key(&key);
+            raw_buckets[idx].declassified_coverage.insert(key, val);
+        }
         for (path, key) in persisted.path_index {
             let idx = bucket_idx_str(&path);
             raw_buckets[idx].path_index.insert(path, key);
@@ -662,7 +776,7 @@ impl TaintState {
         Self {
             core: Arc::new(core),
             audit_trail: Arc::new(persisted.audit_trail.into_iter().collect()),
-            alerts: Arc::new(persisted.alerts.into_iter().collect()),
+            alerts: Arc::new(persisted.alerts.into_iter().map(TaintAlert::from).collect()),
             next_object_version: persisted.next_object_version,
             buckets,
         }
@@ -676,6 +790,7 @@ impl TaintState {
         let mut principals = BTreeMap::new();
         let mut principal_union_versions = BTreeMap::new();
         let mut declassified_hashes = BTreeMap::new();
+        let mut declassified_coverage = BTreeMap::new();
         let mut path_index = BTreeMap::new();
         let mut object_index = BTreeMap::new();
         for bucket in &self.buckets {
@@ -691,6 +806,9 @@ impl TaintState {
             for (k, v) in &bucket.declassified_hashes {
                 declassified_hashes.insert(k.clone(), v.clone());
             }
+            for (k, v) in &bucket.declassified_coverage {
+                declassified_coverage.insert(k.clone(), v.clone());
+            }
             for (k, v) in &bucket.path_index {
                 path_index.insert(k.clone(), v.clone());
             }
@@ -705,6 +823,7 @@ impl TaintState {
             objects,
             next_object_version: self.next_object_version,
             declassified_hashes,
+            declassified_coverage,
             path_index,
             object_index,
             pending_moves: self.core.pending_moves.clone(),
@@ -713,7 +832,12 @@ impl TaintState {
             closed_tasks: self.core.closed_tasks.clone(),
             quarantined_tasks: self.core.quarantined_tasks.clone(),
             consumed_nonces: self.core.consumed_nonces.clone(),
-            alerts: self.alerts.iter().cloned().collect(),
+            alerts: self
+                .alerts
+                .iter()
+                .cloned()
+                .map(PersistedAlertEntry::Structured)
+                .collect(),
             audit_trail: self.audit_trail.iter().cloned().collect(),
         }
     }
@@ -724,8 +848,13 @@ impl TaintState {
             .get(key)
     }
 
-    fn alerts_contains(&self, alert: &str) -> bool {
+    fn alerts_contains(&self, alert: &TaintAlert) -> bool {
         self.alerts.iter().any(|existing| existing == alert)
+    }
+
+    #[cfg(test)]
+    fn alerts_contains_message(&self, message: &str) -> bool {
+        self.alerts.iter().any(|existing| existing.message == message)
     }
 
     fn object_count(&self) -> usize {
@@ -768,8 +897,37 @@ impl TaintState {
             .get(key)
     }
 
+    fn get_declassified_coverage(
+        &self,
+        key: &ObjectKey,
+    ) -> Option<&(String, TransitionOverrideCoverage)> {
+        self.buckets[bucket_idx_object_key(key)]
+            .declassified_coverage
+            .get(key)
+    }
+
     fn contains_declassified_hash(&self, key: &ObjectKey) -> bool {
         self.get_declassified_hash(key).is_some()
+    }
+
+    fn paths_for_key(&self, key: &ObjectKey) -> Vec<String> {
+        let mut paths = BTreeSet::new();
+        match key {
+            ObjectKey::Path(p) => {
+                paths.insert(p.clone());
+            }
+            ObjectKey::Inode { .. } => {
+                for bucket in &self.buckets {
+                    for (p, target) in &bucket.path_index {
+                        if target == key {
+                            paths.insert(p.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        paths.into_iter().collect()
     }
 
     fn get_path_index(&self, path: &str) -> Option<&ObjectKey> {
@@ -934,7 +1092,7 @@ impl<'a> StagedTaintMut<'a> {
         Arc::make_mut(&mut self.state.audit_trail)
     }
 
-    fn alerts_mut(&mut self) -> &mut VecDeque<String> {
+    fn alerts_mut(&mut self) -> &mut VecDeque<TaintAlert> {
         self.dirty_alerts = true;
         if Arc::strong_count(&self.state.alerts) > 1 {
             self.clone_counter.fetch_add(1, Ordering::Relaxed);
@@ -983,17 +1141,47 @@ impl<'a> StagedTaintMut<'a> {
         }
     }
 
-    fn insert_declassified_hash(&mut self, key: ObjectKey, val: (String, TaintLabel)) {
+    fn insert_declassified_hash_with_coverage(
+        &mut self,
+        key: ObjectKey,
+        sha: String,
+        label: TaintLabel,
+        removed_conf: BTreeSet<String>,
+        removed_integ: BTreeSet<String>,
+    ) {
         let idx = bucket_idx_object_key(&key);
-        self.bucket_mut(idx).declassified_hashes.insert(key, val);
+        let bucket = self.bucket_mut(idx);
+        match bucket.declassified_coverage.get_mut(&key) {
+            Some((existing_sha, existing_cov)) if existing_sha == &sha => {
+                existing_cov.removed_conf.extend(removed_conf);
+                existing_cov.removed_integ.extend(removed_integ);
+            }
+            _ => {
+                bucket.declassified_coverage.insert(
+                    key.clone(),
+                    (
+                        sha.clone(),
+                        TransitionOverrideCoverage {
+                            removed_conf,
+                            removed_integ,
+                        },
+                    ),
+                );
+            }
+        }
+        bucket.declassified_hashes.insert(key, (sha, label));
     }
 
     fn remove_declassified_hash(&mut self, key: &ObjectKey) -> Option<(String, TaintLabel)> {
-        if !self.state.contains_declassified_hash(key) {
+        let idx = bucket_idx_object_key(key);
+        let has_hash = self.state.contains_declassified_hash(key);
+        let has_cov = self.state.get_declassified_coverage(key).is_some();
+        if !has_hash && !has_cov {
             return None;
         }
-        let idx = bucket_idx_object_key(key);
-        self.bucket_mut(idx).declassified_hashes.remove(key)
+        let bucket = self.bucket_mut(idx);
+        bucket.declassified_coverage.remove(key);
+        bucket.declassified_hashes.remove(key)
     }
 
     fn insert_path_index(&mut self, path: String, key: ObjectKey) {
@@ -1226,13 +1414,14 @@ impl<'a> StagedTaintMut<'a> {
                     provenance,
                     content_sha256: None,
                     explicitly_declassified: false,
+                    pre_send_source_label: None,
                 },
             );
             Ok(true)
         }
     }
 
-    fn push_alert(&mut self, alert: String) -> bool {
+    fn push_alert(&mut self, alert: TaintAlert) -> bool {
         if self.state.alerts_contains(&alert) {
             return false;
         }
@@ -1428,14 +1617,14 @@ struct PersistedAuditEnvelope {
 #[derive(Debug, Serialize)]
 struct PersistedAlertsEnvelopeRef<'a> {
     v: u8,
-    alerts: &'a VecDeque<String>,
+    alerts: &'a VecDeque<TaintAlert>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedAlertsEnvelope {
     v: u8,
-    alerts: VecDeque<String>,
+    alerts: VecDeque<PersistedAlertEntry>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1454,7 +1643,17 @@ struct PersistedBucketEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApprovalTokenPayload {
+    #[serde(default = "default_approval_version")]
+    v: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<String>,
     object_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    object_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from_label: Option<TaintLabel>,
     content_sha256: String,
     to_label: TaintLabel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1464,19 +1663,24 @@ struct ApprovalTokenPayload {
     signature: String,
 }
 
+fn default_approval_version() -> u8 {
+    1
+}
+
 /// Stateful cross-agent Information Flow Control (IFC) taint manager.
 ///
-/// Tracks dual-component `(conf, integ)` labels for principals and data objects, enforces
+/// Tracks dual-component `(conf, integ)` labels for principals and data objects, classifies
+/// events uniformly through the live [`RegistryStore`]'s [`WorldClassifier`], enforces
 /// pre-propagation before `decide` returns `Allow`, persists mutations across sharded dirty
 /// metadata buckets (`dbox.taint.core` + `dbox.taint.bucket.00..63`, or legacy monolithic
-/// `dbox.taint.state`) with atomic rollback on storage failure, and validates robust
-/// declassification and transparent endorsement requests.
+/// `dbox.taint.state`) with atomic rollback on storage failure, and executes kernel-verified
+/// `taint:declassify` / `taint:endorse` state transitions.
 pub(crate) struct TaintManager {
-    config: IfcConfig,
+    controls: RuntimeControlsConfig,
+    registry: Arc<RegistryStore>,
     locked: RwLock<LockedTaintState>,
     log: Arc<BatchLog>,
     approval_key: Vec<u8>,
-    non_ambient_agents: BTreeSet<String>,
     bench_options: SecurityBenchOptions,
     persisted_bytes: AtomicU64,
     written_bytes_total: AtomicU64,
@@ -1484,17 +1688,22 @@ pub(crate) struct TaintManager {
 }
 
 impl TaintManager {
+    fn classifier(&self) -> Arc<WorldClassifier> {
+        self.registry.classifier()
+    }
+
     /// Opens a [`TaintManager`] from an optional legacy monolithic blob (unit tests).
     #[cfg(test)]
     pub(crate) fn open(
-        config: IfcConfig,
+        controls: RuntimeControlsConfig,
+        registry: Arc<RegistryStore>,
         persisted_bytes: Option<Vec<u8>>,
         log: impl Into<Arc<BatchLog>>,
         approval_key: Vec<u8>,
-        non_ambient_agents: BTreeSet<String>,
     ) -> Result<Self, String> {
         Self::open_recovered(
-            config,
+            controls,
+            registry,
             RecoveredTaintState {
                 legacy_state: persisted_bytes,
                 core: None,
@@ -1505,7 +1714,6 @@ impl TaintManager {
             },
             log,
             approval_key,
-            non_ambient_agents,
             SecurityBenchOptions::default(),
         )
     }
@@ -1513,14 +1721,14 @@ impl TaintManager {
     /// Opens a [`TaintManager`] from recovered durable metadata (sharded or legacy monolithic),
     /// failing closed whenever any persisted metadata key is corrupt, incompatible, or orphaned.
     pub(crate) fn open_recovered(
-        config: IfcConfig,
+        controls: RuntimeControlsConfig,
+        registry: Arc<RegistryStore>,
         recovered: RecoveredTaintState,
         log: impl Into<Arc<BatchLog>>,
         approval_key: Vec<u8>,
-        non_ambient_agents: BTreeSet<String>,
         bench_options: SecurityBenchOptions,
     ) -> Result<Self, String> {
-        config.validate()?;
+        controls.validate()?;
         let has_any_sharded = recovered.core.is_some()
             || !recovered.buckets.is_empty()
             || recovered.audit.is_some()
@@ -1602,7 +1810,11 @@ impl TaintManager {
                         (deserialize_alerts(&b)?, len, false)
                     }
                     None => {
-                        let migrated: VecDeque<String> = core_wire.alerts.into_iter().collect();
+                        let migrated: VecDeque<TaintAlert> = core_wire
+                            .alerts
+                            .into_iter()
+                            .map(TaintAlert::from)
+                            .collect();
                         let need_sync = !migrated.is_empty();
                         (migrated, 0, need_sync)
                     }
@@ -1737,11 +1949,11 @@ impl TaintManager {
             state.core.nonempty_buckets,
         );
         Ok(Self {
-            config,
+            controls,
+            registry,
             locked: RwLock::new(LockedTaintState { state, tracker }),
             log: log.into(),
             approval_key,
-            non_ambient_agents,
             bench_options,
             persisted_bytes: AtomicU64::new(initial_bytes),
             written_bytes_total: AtomicU64::new(0),
@@ -1997,6 +2209,11 @@ impl TaintManager {
         Ok(())
     }
 
+    /// Returns whether any runtime taint, object, channel, or audit state exists.
+    pub(crate) fn has_any_state(&self) -> bool {
+        !self.read_locked().state.is_empty()
+    }
+
     /// Snapshots the currently tracked `(encoded_object_key, version)` for `normalized_path`.
     pub(crate) fn snapshot_fs_path_object(&self, normalized_path: &str) -> Option<(String, u64)> {
         self.read_locked()
@@ -2072,24 +2289,27 @@ impl TaintManager {
             return false;
         };
         let max_ttl_ns =
-            i128::from(self.config.max_task_ttl_secs).saturating_mul(i128::from(NANOS_PER_SEC));
+            i128::from(self.controls.max_task_ttl_secs).saturating_mul(i128::from(NANOS_PER_SEC));
         i128::from(now_ns) - i128::from(opened_ns) > max_ttl_ns
     }
 
+    /// Computes outbound payload `(payload_conf, payload_integ)` separated from principal taint.
+    ///
+    /// For digest-bound explicitly declassified `agent:message` / `agent:handoff` payloads,
+    /// `payload_conf` reflects the approved payload's confidentiality while ALWAYS preserving
+    /// the sender's integrity defect tags in `payload_integ`. For standard outbound actions
+    /// (`http:request`, `net:connect`, `websocket:connect`, `mcp:call`, etc.), `payload_*`
+    /// defaults to the principal's taint label (joined with any tracked message digest).
     #[allow(clippy::too_many_arguments)]
-    fn evaluate_flow_ok(
+    fn compute_payload_label(
         &self,
         state: &TaintState,
         principal_label: &TaintLabel,
-        quarantined: bool,
         action: &str,
         event: &Event,
         envelope: Option<&RequestEnvelope>,
         allow_message_declass_override: bool,
-    ) -> bool {
-        if quarantined {
-            return false;
-        }
+    ) -> TaintLabel {
         let msg_sha = envelope
             .and_then(|e| e.content_sha256.as_deref())
             .or_else(|| input_str(event, "content_sha256"))
@@ -2098,13 +2318,11 @@ impl TaintManager {
 
         let allow_msg_declass = allow_message_declass_override
             && matches!(action, ACTION_AGENT_HANDOFF | ACTION_AGENT_MESSAGE);
-        let combined = if allow_msg_declass
+        let mut payload = if allow_msg_declass
             && let Some(sha) = msg_sha
             && let Some(msg) = state.get_object(&ObjectKey::Message(sha.to_string()))
             && msg.explicitly_declassified
         {
-            // Explicitly declassified message substitutes confidentiality on A2A actions only
-            // while ALWAYS keeping the sender's integrity defects.
             TaintLabel {
                 conf: msg.label.conf.clone(),
                 integ: principal_label
@@ -2122,63 +2340,12 @@ impl TaintManager {
             }
             merged
         };
-
-        if self.bench_options.disable_precision_escapes() && is_outbound_action(action) {
-            return combined.flow_ok(&[], &[]);
-        }
-
-        // Strict first-match sink resolution.
-        // Explicit `net:connect` rules always have highest priority. When `action == net:connect`
-        // and no explicit `net:connect` rule matches, scan `http:request` / `*` rules whose L4
-        // `(host, port)` projection matches:
-        // - Pure L4 host/port rules (`!has_l7_http_selectors()`) are authoritative first-match
-        // terminal verdicts for the whole host.
-        // - Rules with L7 selectors (`path`/`method`/etc.) allow L4 connection establishment if
-        // they allow the label (deferring exact L7 enforcement to `http:request`), or continue
-        // scanning subsequent rules if they deny.
-        if action == ACTION_NET_CONNECT {
-            if let Some(sink) = self.config.sinks.iter().find(|rule| {
-                rule.action_name() == ACTION_NET_CONNECT && rule.matches(action, event)
-            }) {
-                return combined.flow_ok(&sink.clear, &sink.tol);
-            }
-            for sink in &self.config.sinks {
-                if !matches!(sink.action_name(), ACTION_HTTP_REQUEST | "*") {
-                    continue;
-                }
-                if !sink.matches_l4_projection(event) {
-                    continue;
-                }
-                let allowed = combined.flow_ok(&sink.clear, &sink.tol);
-                if !sink.has_l7_http_selectors() {
-                    return allowed;
-                }
-                if allowed {
-                    return true;
-                }
-            }
-            return combined.conf.is_empty()
-                && (!self.bench_options.fail_closed_unmatched_integ || combined.integ.is_empty());
-        }
-
-        if let Some(sink) = self.config.matching_sink(action, event) {
-            combined.flow_ok(&sink.clear, &sink.tol)
-        } else if is_outbound_action(action) {
-            // Default fail-closed on confidentiality for unmatched external outbound sinks;
-            // additionally fail closed on integrity when `fail_closed_unmatched_integ` is set.
-            combined.conf.is_empty()
-                && (!self.bench_options.fail_closed_unmatched_integ || combined.integ.is_empty())
-        } else if is_a2a_action(action) {
-            // Internal A2A channels propagate confidentiality to the peer (or downgrade via
-            // typed channels); `fail_closed_unmatched_integ` only blocks integrity defects.
-            !self.bench_options.fail_closed_unmatched_integ || combined.integ.is_empty()
-        } else {
-            true
-        }
+        payload.normalize();
+        payload
     }
 
-    /// Computes read-only IFC context (`conf`, `integ`, `res_conf`, `flow_ok`, `taint_version`,
-    /// `quarantined`) for `(agent_id, action, event)` before Cedar evaluation.
+    /// Computes read-only IFC context (`conf`, `integ`, `payload_*`, `res_conf`, `res_integ`,
+    /// `taint_version`, `quarantined`) for `(agent_id, action, event)` before Cedar evaluation.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn inspect_decide(
@@ -2207,6 +2374,7 @@ impl TaintManager {
     pub(crate) fn stage_quarantine_tasks(
         &self,
         agent_id: &str,
+        workspace_id: Option<&str>,
         task_ids: &[&str],
         now_ns: i64,
     ) -> Result<(Vec<String>, Option<StagedTaintCommit>), ApiError> {
@@ -2244,9 +2412,14 @@ impl TaintManager {
                 && staged.core_mut().quarantined_tasks.insert(tid.clone())
             {
                 changed = true;
-                staged.push_alert(format!(
-                    "task '{tid}' exceeded max_task_ttl ({}s) and entered quarantine",
-                    self.config.max_task_ttl_secs
+                staged.push_alert(TaintAlert::new(
+                    format!(
+                        "task '{tid}' exceeded max_task_ttl ({}s) and entered quarantine",
+                        self.controls.max_task_ttl_secs
+                    ),
+                    Some(agent_id.to_string()),
+                    workspace_id.map(ToString::to_string),
+                    Some(tid.clone()),
                 ));
                 agents.insert(agent_id.to_string());
                 for a in staged.state.agents_in_task(tid) {
@@ -2257,7 +2430,7 @@ impl TaintManager {
         if !changed {
             return Ok((Vec::new(), None));
         }
-        staged.prune_bounded(now_ns, self.config.max_task_ttl_secs);
+        staged.prune_bounded(now_ns, self.controls.max_task_ttl_secs);
         let commit = self.finalize_staged(staged, &tracker)?;
         Ok((agents.into_iter().collect(), Some(commit)))
     }
@@ -2305,8 +2478,10 @@ impl TaintManager {
         envelope: Option<&RequestEnvelope>,
         task_ids: T,
         allow_message_declass_override: bool,
+        extra_source: Option<&TaintLabel>,
     ) -> Result<Option<u64>, ApiError> {
         validate_fs_event_paths(action, event, envelope)?;
+        let classifier = self.classifier();
         let norm_tasks = task_ids.into_normalized_task_ids();
         let locked = self.read_locked();
         let state = &locked.state;
@@ -2314,6 +2489,7 @@ impl TaintManager {
             state.ensure_task_not_closed(tid)?;
         }
         Ok(self.prepropagate_would_be_noop(
+            &classifier,
             state,
             agent_id,
             &norm_tasks,
@@ -2321,13 +2497,14 @@ impl TaintManager {
             event,
             envelope,
             allow_message_declass_override,
+            extra_source,
         ))
     }
 
     /// Returns `true` only when an `fs:read` of `event`'s path is provably label-free: the
     /// read's IFC delta is empty, no tracked object, path index entry, declassification digest,
-    /// or labeled mount covers the path or `envelope.file_meta`, and no configured static source
-    /// rule matches the request or globs the path. Any parse failure returns `false`.
+    /// or labeled mount covers the path or `envelope.file_meta`, and no configured registry
+    /// selector or legacy source rule matches the path. Any parse failure returns `false`.
     pub(crate) fn fs_read_is_label_free(
         &self,
         action: &str,
@@ -2340,21 +2517,13 @@ impl TaintManager {
         let Some(path) = input_str(event, "path").and_then(normalize_path) else {
             return false;
         };
-        if !self.config.matching_sources(action, event).is_empty() {
+        let classifier = self.classifier();
+        if classifier.is_dynamic_fs_path(&path) {
             return false;
         }
-        for src in &self.config.sources {
-            let Ok(scope) = src.parsed_scope() else {
-                return false;
-            };
-            if (scope.action == ACTION_FS_READ || scope.action == "*")
-                && scope
-                    .selectors
-                    .get("path")
-                    .is_some_and(|pattern| glob_match(pattern, &path))
-            {
-                return false;
-            }
+        let ev_cls = classifier.classify_event(action, event, envelope);
+        if !ev_cls.content_label.is_empty() || !ev_cls.metadata_label.is_empty() || !ev_cls.res_tags.is_empty() {
+            return false;
         }
         let locked = self.read_locked();
         let state = &locked.state;
@@ -2374,12 +2543,13 @@ impl TaintManager {
         {
             return false;
         }
-        self.compute_fs_read_delta(state, action, event, envelope)
+        self.compute_fs_read_delta(&classifier, state, action, event, envelope, None)
             .is_empty()
     }
 
     /// Read-only pre-check for  read-lock fast path on `/v1/record`: returns `Ok(true)`
     /// when `stage_apply_on_record` would be a zero-mutation no-op.
+    #[cfg(test)]
     pub(crate) fn record_is_noop<T: TaskIdsArg>(
         &self,
         agent_id: &str,
@@ -2389,7 +2559,23 @@ impl TaintManager {
         envelope: Option<&RequestEnvelope>,
         task_ids: T,
     ) -> Result<bool, ApiError> {
+        self.record_is_noop_with_source(agent_id, action, kind, event, envelope, task_ids, None)
+    }
+
+    /// Read-only pre-check for `/v1/record`, accounting for dynamic resource-group source labels.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_is_noop_with_source<T: TaskIdsArg>(
+        &self,
+        agent_id: &str,
+        action: &str,
+        kind: &str,
+        event: &Event,
+        envelope: Option<&RequestEnvelope>,
+        task_ids: T,
+        extra_source: Option<&TaintLabel>,
+    ) -> Result<bool, ApiError> {
         validate_fs_event_paths(action, event, envelope)?;
+        let classifier = self.classifier();
         let norm_tasks = task_ids.into_normalized_task_ids();
         let locked = self.read_locked();
         let state = &locked.state;
@@ -2413,7 +2599,17 @@ impl TaintManager {
         ) {
             return Ok(true);
         }
-        Ok(self.record_would_be_noop(state, agent_id, &norm_tasks, action, event, envelope, None))
+        Ok(self.record_would_be_noop(
+            &classifier,
+            state,
+            agent_id,
+            &norm_tasks,
+            action,
+            event,
+            envelope,
+            None,
+            extra_source,
+        ))
     }
 
     /// Computes read-only IFC context after any newly triggered TTL quarantines have already
@@ -2429,9 +2625,11 @@ impl TaintManager {
         task_ids: &[&str],
         now_ns: i64,
         allow_message_declass_override: bool,
+        extra_source: Option<&TaintLabel>,
     ) -> Result<TaintInspectOutcome, ApiError> {
         let _ = group_id;
         validate_fs_event_paths(action, event, envelope)?;
+        let classifier = self.classifier();
         let explicit_tasks = normalize_task_id_list(task_ids.iter().copied());
         let locked = self.read_locked();
         let state = &locked.state;
@@ -2447,11 +2645,11 @@ impl TaintManager {
             .iter()
             .any(|tid| self.task_exceeded_ttl(state, tid, now_ns));
         let (principal_label, taint_version) = state.principal_active_union(agent_id);
-        let (res_label, has_res_obj) = self.inspect_resource_label(state, action, event, envelope);
-        let flow_ok = self.evaluate_flow_ok(
+        let (res_label, has_res_obj) =
+            self.inspect_resource_label(&classifier, state, action, event, envelope, extra_source);
+        let payload_label = self.compute_payload_label(
             state,
             &principal_label,
-            quarantined,
             action,
             event,
             envelope,
@@ -2463,12 +2661,19 @@ impl TaintManager {
         } else {
             None
         };
+        let resource_integ = if has_res_obj || !res_label.integ.is_empty() {
+            Some(res_label.integ)
+        } else {
+            None
+        };
 
         Ok(TaintInspectOutcome {
             principal_conf: principal_label.conf,
             principal_integ: principal_label.integ,
+            payload_conf: payload_label.conf,
+            payload_integ: payload_label.integ,
             resource_conf,
-            flow_ok,
+            resource_integ,
             taint_version,
             quarantined,
             newly_quarantined_agents: Vec::new(),
@@ -2490,7 +2695,7 @@ impl TaintManager {
         now_ns: i64,
     ) -> Result<TaintInspectOutcome, ApiError> {
         let (newly_quarantined_agents, staged) =
-            self.stage_quarantine_tasks(agent_id, task_ids, now_ns)?;
+            self.stage_quarantine_tasks(agent_id, Some(group_id), task_ids, now_ns)?;
         if let Some(mut commit) = staged {
             let entries = commit.take_meta_entries();
             self.log
@@ -2499,7 +2704,7 @@ impl TaintManager {
             self.commit_staged_taint(commit);
         }
         let mut outcome = self.inspect_decide_readonly(
-            agent_id, group_id, action, event, envelope, task_ids, now_ns, true,
+            agent_id, group_id, action, event, envelope, task_ids, now_ns, true, None,
         )?;
         outcome.newly_quarantined_agents = newly_quarantined_agents;
         Ok(outcome)
@@ -2518,7 +2723,9 @@ impl TaintManager {
         task_id: &str,
         now_ns: i64,
         allow_message_declass_override: bool,
+        extra_source: Option<&TaintLabel>,
     ) -> UpstreamTaintSnapshot {
+        let classifier = self.classifier();
         let locked = self.read_locked();
         let state = &locked.state;
         let norm_task = normalize_task_id(task_id);
@@ -2530,11 +2737,11 @@ impl TaintManager {
                 .any(|tid| self.task_exceeded_ttl(state, tid, now_ns));
         }
         let (principal_label, _) = state.principal_active_union(up_agent);
-        let (res_label, has_res_obj) = self.inspect_resource_label(state, action, event, envelope);
-        let flow_ok = self.evaluate_flow_ok(
+        let (res_label, has_res_obj) =
+            self.inspect_resource_label(&classifier, state, action, event, envelope, extra_source);
+        let payload_label = self.compute_payload_label(
             state,
             &principal_label,
-            quarantined,
             action,
             event,
             envelope,
@@ -2545,30 +2752,48 @@ impl TaintManager {
         } else {
             None
         };
+        let resource_integ = if has_res_obj || !res_label.integ.is_empty() {
+            Some(res_label.integ)
+        } else {
+            None
+        };
         UpstreamTaintSnapshot {
             principal_conf: principal_label.conf,
             principal_integ: principal_label.integ,
+            payload_conf: payload_label.conf,
+            payload_integ: payload_label.integ,
             resource_conf,
-            flow_ok,
+            resource_integ,
             quarantined,
         }
     }
 
     fn inspect_resource_label(
         &self,
+        classifier: &WorldClassifier,
         state: &TaintState,
         action: &str,
         event: &Event,
         envelope: Option<&RequestEnvelope>,
+        extra_source: Option<&TaintLabel>,
     ) -> (TaintLabel, bool) {
         let mut label = TaintLabel::empty();
+        let ev_cls = classifier.classify_event(action, event, envelope);
+
         if is_fs_action(action) {
-            let path = input_str(event, "path").and_then(normalize_path);
+            let path = if action == ACTION_FS_MOVE {
+                envelope
+                    .and_then(|e| e.move_src.as_deref())
+                    .or_else(|| input_str(event, "path"))
+                    .and_then(normalize_path)
+            } else {
+                input_str(event, "path").and_then(normalize_path)
+            };
             let file_sha = envelope
                 .and_then(|e| e.file_content_sha256.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let (tracked, matched_declass) = lookup_fs_object_with_declass(
+            let (tracked, matched_declass, declass_coverage) = lookup_fs_object_with_declass(
                 state,
                 path.as_deref(),
                 envelope.and_then(|e| e.file_meta),
@@ -2579,16 +2804,19 @@ impl TaintManager {
                 && is_metadata_only_read(event);
             if metadata_only {
                 label.join_in_place(&filter_meta_only(&tracked));
-                for src in self.config.matching_sources(action, event) {
-                    label.join_in_place(&src.metadata_label());
+                label.join_in_place(&ev_cls.metadata_label);
+                if let Some(extra) = extra_source {
+                    label.join_in_place(&filter_meta_only(extra));
                 }
             } else {
                 label.join_in_place(&tracked);
-                if !matched_declass {
-                    for src in self.config.matching_sources(action, event) {
-                        label.join_in_place(&src.content_label());
-                    }
-                }
+                apply_static_fs_label_with_declass(
+                    &mut label,
+                    &ev_cls.content_label,
+                    extra_source,
+                    matched_declass,
+                    declass_coverage.as_ref(),
+                );
             }
             return (label, true);
         }
@@ -2600,17 +2828,15 @@ impl TaintManager {
                     label.conf.insert(format!("secret:cred:{trimmed}"));
                 }
             }
-            for src in self.config.matching_sources(action, event) {
-                label.join_in_place(&src.content_label());
-            }
+            label.join_in_place(&ev_cls.content_label);
             label.normalize();
             return (label, false);
         }
 
         if action == ACTION_MCP_CALL {
-            label.join_in_place(&self.mcp_server_label(event));
-            for src in self.config.matching_sources(action, event) {
-                label.join_in_place(&src.content_label());
+            label.join_in_place(&ev_cls.content_label);
+            if let Some(extra) = extra_source {
+                label.join_in_place(extra);
             }
             label.normalize();
             return (label, false);
@@ -2621,9 +2847,7 @@ impl TaintManager {
         {
             let norm_host = normalize_host(host);
             let norm_path = normalize_http_path(input_str(event, "path").unwrap_or("/"));
-            if let Some(store) = self.config.find_external_store(host, &norm_path)
-                && input_str(event, "method")
-                    .is_some_and(|m| method_in_list(m, &store.read_methods))
+            if let Some((_, StoreOp::Read)) = ev_cls.external_store
                 && let Some(rec) = state.get_object(&ObjectKey::External {
                     host: norm_host,
                     path: norm_path,
@@ -2631,8 +2855,14 @@ impl TaintManager {
             {
                 label.join_in_place(&rec.label);
             }
-            for src in self.config.matching_sources(action, event) {
-                label.join_in_place(&src.content_label());
+            label.join_in_place(&ev_cls.content_label);
+            if let Some(extra) = extra_source {
+                label.join_in_place(extra);
+            }
+        } else if matches!(action, ACTION_NET_CONNECT | ACTION_WEBSOCKET_CONNECT) {
+            label.join_in_place(&ev_cls.content_label);
+            if let Some(extra) = extra_source {
+                label.join_in_place(extra);
             }
         }
 
@@ -2651,59 +2881,77 @@ impl TaintManager {
 
     fn compute_fs_read_delta_with_match(
         &self,
+        classifier: &WorldClassifier,
         state: &TaintState,
         action: &str,
         event: &Event,
         envelope: Option<&RequestEnvelope>,
+        extra_source: Option<&TaintLabel>,
     ) -> (TaintLabel, bool) {
         let path = input_str(event, "path").and_then(normalize_path);
         let file_sha = envelope
             .and_then(|e| e.file_content_sha256.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let (tracked, matched_declass) = lookup_fs_object_with_declass(
+        let (tracked, matched_declass, declass_coverage) = lookup_fs_object_with_declass(
             state,
             path.as_deref(),
             envelope.and_then(|e| e.file_meta),
             file_sha,
         );
+        let ev_cls = classifier.classify_event(action, event, envelope);
         let mut delta = TaintLabel::empty();
         if !self.bench_options.disable_precision_escapes() && is_metadata_only_read(event) {
             delta.join_in_place(&filter_meta_only(&tracked));
-            for src in self.config.matching_sources(action, event) {
-                delta.join_in_place(&src.metadata_label());
+            delta.join_in_place(&ev_cls.metadata_label);
+            if let Some(extra) = extra_source {
+                delta.join_in_place(&filter_meta_only(extra));
             }
         } else {
             delta.join_in_place(&tracked);
-            if !matched_declass {
-                for src in self.config.matching_sources(action, event) {
-                    delta.join_in_place(&src.content_label());
-                }
-            }
+            apply_static_fs_label_with_declass(
+                &mut delta,
+                &ev_cls.content_label,
+                extra_source,
+                matched_declass,
+                declass_coverage.as_ref(),
+            );
         }
         (delta, matched_declass)
     }
 
     fn compute_fs_read_delta(
         &self,
+        classifier: &WorldClassifier,
         state: &TaintState,
         action: &str,
         event: &Event,
         envelope: Option<&RequestEnvelope>,
+        extra_source: Option<&TaintLabel>,
     ) -> TaintLabel {
-        self.compute_fs_read_delta_with_match(state, action, event, envelope)
-            .0
+        self.compute_fs_read_delta_with_match(
+            classifier,
+            state,
+            action,
+            event,
+            envelope,
+            extra_source,
+        )
+        .0
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn inspect_fs_read_record_drift(
         &self,
+        classifier: &WorldClassifier,
         state: &TaintState,
         agent_id: &str,
         norm_tasks: &[String],
         action: &str,
         event: &Event,
         envelope: Option<&RequestEnvelope>,
-    ) -> (TaintLabel, Option<String>) {
+        extra_source: Option<&TaintLabel>,
+    ) -> (TaintLabel, Option<TaintAlert>) {
         let file_sha = envelope
             .and_then(|e| e.file_content_sha256.as_deref())
             .map(str::trim)
@@ -2714,13 +2962,25 @@ impl TaintManager {
         }
         let file_meta = envelope.and_then(|e| e.file_meta);
         let (delta, matched_declass) = if drift_unverifiable {
-            // Conservatively re-evaluate without matching `declassified_hashes` so full base and
-            // static source taint are recovered when post-read hashing could not complete.
             let mut conservative_env = envelope.cloned().unwrap_or_default();
             conservative_env.file_content_sha256 = None;
-            self.compute_fs_read_delta_with_match(state, action, event, Some(&conservative_env))
+            self.compute_fs_read_delta_with_match(
+                classifier,
+                state,
+                action,
+                event,
+                Some(&conservative_env),
+                extra_source,
+            )
         } else {
-            self.compute_fs_read_delta_with_match(state, action, event, envelope)
+            self.compute_fs_read_delta_with_match(
+                classifier,
+                state,
+                action,
+                event,
+                envelope,
+                extra_source,
+            )
         };
         let path = input_str(event, "path").and_then(normalize_path);
         let meta_key = file_meta.map(ObjectKey::from);
@@ -2744,8 +3004,13 @@ impl TaintManager {
                 .first()
                 .map(String::as_str)
                 .unwrap_or(DEFAULT_TASK_ID);
-            Some(format!(
-                "fs_read_declass_toctou: agent '{agent_id}' task '{primary_task}' path '{path_display}' post-read hash drift detected"
+            Some(TaintAlert::new(
+                format!(
+                    "fs_read_declass_toctou: agent '{agent_id}' task '{primary_task}' path '{path_display}' post-read hash drift detected"
+                ),
+                Some(agent_id.to_string()),
+                extract_entity_id(event, "resource"),
+                Some(primary_task.to_string()),
             ))
         } else {
             None
@@ -2753,7 +3018,12 @@ impl TaintManager {
         (delta, alert)
     }
 
-    fn compute_shell_spawn_delta(&self, action: &str, event: &Event) -> TaintLabel {
+    fn compute_shell_spawn_delta(
+        &self,
+        classifier: &WorldClassifier,
+        action: &str,
+        event: &Event,
+    ) -> TaintLabel {
         let mut delta = TaintLabel::empty();
         for cred in input_string_list(event, "credential_reads") {
             let trimmed = cred.trim();
@@ -2761,9 +3031,8 @@ impl TaintManager {
                 delta.conf.insert(format!("secret:cred:{trimmed}"));
             }
         }
-        for src in self.config.matching_sources(action, event) {
-            delta.join_in_place(&src.content_label());
-        }
+        let ev_cls = classifier.classify_event(action, event, None);
+        delta.join_in_place(&ev_cls.content_label);
         if !delta.is_empty() {
             delta.normalize();
         }
@@ -2773,6 +3042,7 @@ impl TaintManager {
     #[allow(clippy::too_many_arguments)]
     fn prepropagate_would_be_noop(
         &self,
+        classifier: &WorldClassifier,
         state: &TaintState,
         agent_id: &str,
         norm_tasks: &[String],
@@ -2780,14 +3050,23 @@ impl TaintManager {
         event: &Event,
         envelope: Option<&RequestEnvelope>,
         allow_message_declass_override: bool,
+        extra_source: Option<&TaintLabel>,
     ) -> Option<u64> {
         if !tasks_and_principal_ready(state, agent_id, norm_tasks) {
             return None;
         }
         let ver = state.principal_active_union(agent_id).1;
+        let ev_cls = classifier.classify_event(action, event, envelope);
         match action {
             ACTION_FS_READ => {
-                let delta = self.compute_fs_read_delta(state, action, event, envelope);
+                let delta = self.compute_fs_read_delta(
+                    classifier,
+                    state,
+                    action,
+                    event,
+                    envelope,
+                    extra_source,
+                );
                 principal_tasks_already_hold(state, agent_id, norm_tasks, &delta).then_some(ver)
             }
             ACTION_FS_WRITE => {
@@ -2800,7 +3079,11 @@ impl TaintManager {
                 if !state.principal_active_union_label(agent_id).is_empty() {
                     return None;
                 }
-                let meta_key = envelope.and_then(|e| e.file_meta).map(ObjectKey::from);
+                let meta = envelope.and_then(|e| e.file_meta);
+                if meta.is_some() && fs_path_has_static_tags(classifier, &path) {
+                    return None;
+                }
+                let meta_key = meta.map(ObjectKey::from);
                 let path_key = ObjectKey::Path(path.clone());
                 let indexed_key = state.get_path_index(&path);
                 let has_existing = meta_key.as_ref().is_some_and(|k| {
@@ -2812,17 +3095,16 @@ impl TaintManager {
                 (!has_existing).then_some(ver)
             }
             ACTION_HTTP_REQUEST => {
-                let mut src_delta = TaintLabel::empty();
-                for src in self.config.matching_sources(action, event) {
-                    src_delta.join_in_place(&src.content_label());
+                let mut src_delta = ev_cls.content_label;
+                if let Some(extra) = extra_source {
+                    src_delta.join_in_place(extra);
                 }
                 if !principal_tasks_already_hold(state, agent_id, norm_tasks, &src_delta) {
                     return None;
                 }
                 if let Some(host) = input_str(event, "host") {
                     let sender_label = state.principal_active_union_label(agent_id);
-                    let port = input_u16(event, "port");
-                    if let Some(peer) = self.config.find_peer(host, port) {
+                    if let Some(ref peer) = ev_cls.peer {
                         if !tasks_and_principal_ready(state, &peer.agent_id, norm_tasks)
                             || !principal_tasks_already_hold(
                                 state,
@@ -2840,15 +3122,12 @@ impl TaintManager {
                     }
                     let norm_host = normalize_host(host);
                     let norm_path = normalize_http_path(input_str(event, "path").unwrap_or("/"));
-                    if let Some(store) = self.config.find_external_store(host, &norm_path)
-                        && let Some(method) = input_str(event, "method")
-                    {
+                    if let Some((_, store_op)) = ev_cls.external_store {
                         let ext_key = ObjectKey::External {
                             host: norm_host,
                             path: norm_path,
                         };
-                        if method_in_list(method, &store.write_methods) && !sender_label.is_empty()
-                        {
+                        if store_op == StoreOp::Write && !sender_label.is_empty() {
                             let mut norm_sender = sender_label.clone();
                             norm_sender.normalize();
                             let already = state.get_object(&ext_key).is_some_and(|rec| {
@@ -2858,7 +3137,7 @@ impl TaintManager {
                                 return None;
                             }
                         }
-                        if method_in_list(method, &store.read_methods)
+                        if store_op == StoreOp::Read
                             && let Some(rec) = state.get_object(&ext_key)
                             && !rec.label.is_empty()
                             && !principal_tasks_already_hold(
@@ -2872,7 +3151,7 @@ impl TaintManager {
                 Some(ver)
             }
             ACTION_SHELL_SPAWN => {
-                let delta = self.compute_shell_spawn_delta(action, event);
+                let delta = self.compute_shell_spawn_delta(classifier, action, event);
                 if !principal_tasks_already_hold(state, agent_id, norm_tasks, &delta) {
                     return None;
                 }
@@ -2891,18 +3170,19 @@ impl TaintManager {
                 all_mounts_unchanged.then_some(ver)
             }
             ACTION_MCP_CALL => {
-                let mut delta = self.mcp_server_label(event);
-                for src in self.config.matching_sources(action, event) {
-                    delta.join_in_place(&src.content_label());
+                let mut delta = ev_cls.content_label;
+                if let Some(extra) = extra_source {
+                    delta.join_in_place(extra);
                 }
                 principal_tasks_already_hold(state, agent_id, norm_tasks, &delta).then_some(ver)
             }
             ACTION_AGENT_HANDOFF | ACTION_AGENT_MESSAGE => {
-                let mut src_delta = TaintLabel::empty();
-                for src in self.config.matching_sources(action, event) {
-                    src_delta.join_in_place(&src.content_label());
-                }
-                if !principal_tasks_already_hold(state, agent_id, norm_tasks, &src_delta) {
+                if !principal_tasks_already_hold(
+                    state,
+                    agent_id,
+                    norm_tasks,
+                    &ev_cls.content_label,
+                ) {
                     return None;
                 }
                 let sender_label = state.principal_active_union_label(agent_id);
@@ -2981,34 +3261,24 @@ impl TaintManager {
                     return None;
                 }
 
-                // Never skip typed channel bit-budget metering on fast path.
-                if !self.bench_options.disable_precision_escapes() {
-                    let channel_name = envelope
-                        .and_then(|e| e.typed_channel.as_deref())
-                        .or_else(|| input_str(event, "channel"))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let (Some(ch_name), Some(enum_size)) =
-                        (channel_name, envelope.and_then(|e| e.typed_enum_size))
-                        && let Some(rule) = self.config.find_typed_channel(ch_name)
-                        && enum_size >= 2
-                        && enum_size <= rule.max_enum_size
-                    {
-                        let bits = f64::from(enum_size).log2();
-                        let ch_key = TypedChannelKey {
-                            agent_id: agent_id.to_string(),
-                            epoch: state.current_epoch(agent_id),
-                            channel: ch_name.to_string(),
-                        };
-                        let used = state
-                            .core
-                            .typed_channel_bits
-                            .get(&ch_key)
-                            .copied()
-                            .unwrap_or(0.0);
-                        if used + bits <= rule.max_bits {
-                            return None;
-                        }
+                if !self.bench_options.disable_precision_escapes()
+                    && let Some((ch_name, bits, max_bits)) =
+                        resolve_typed_channel_bits(classifier, event, envelope, &payload_label)
+                    && bits > 0.0
+                {
+                    let ch_key = TypedChannelKey {
+                        agent_id: agent_id.to_string(),
+                        epoch: state.current_epoch(agent_id),
+                        channel: ch_name,
+                    };
+                    let used = state
+                        .core
+                        .typed_channel_bits
+                        .get(&ch_key)
+                        .copied()
+                        .unwrap_or(0.0);
+                    if used + bits <= max_bits {
+                        return None;
                     }
                 }
 
@@ -3016,19 +3286,15 @@ impl TaintManager {
                     .then_some(ver)
             }
             ACTION_FS_MOVE => None,
-            _ => {
-                let mut delta = TaintLabel::empty();
-                for src in self.config.matching_sources(action, event) {
-                    delta.join_in_place(&src.content_label());
-                }
-                principal_tasks_already_hold(state, agent_id, norm_tasks, &delta).then_some(ver)
-            }
+            _ => principal_tasks_already_hold(state, agent_id, norm_tasks, &ev_cls.content_label)
+                .then_some(ver),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn apply_prepropagate_mutations(
         &self,
+        classifier: &WorldClassifier,
         staged: &mut StagedTaintMut<'_>,
         agent_id: &str,
         norm_tasks: &[String],
@@ -3037,6 +3303,7 @@ impl TaintManager {
         envelope: Option<&RequestEnvelope>,
         now_ns: i64,
         allow_message_declass_override: bool,
+        extra_source: Option<&TaintLabel>,
     ) -> Result<bool, ApiError> {
         let mut changed = false;
         for tid in norm_tasks {
@@ -3045,10 +3312,18 @@ impl TaintManager {
                 changed |= staged.ensure_principal(agent_id, tid, now_ns)?;
             }
         }
+        let ev_cls = classifier.classify_event(action, event, envelope);
 
         match action {
             ACTION_FS_READ => {
-                let delta = self.compute_fs_read_delta(&staged.state, action, event, envelope);
+                let delta = self.compute_fs_read_delta(
+                    classifier,
+                    &staged.state,
+                    action,
+                    event,
+                    envelope,
+                    extra_source,
+                );
                 if !delta.is_empty() {
                     changed |= staged.join_principal_tasks(agent_id, norm_tasks, &delta, now_ns)?;
                 }
@@ -3059,10 +3334,11 @@ impl TaintManager {
                 {
                     let p_label = staged.state.principal_active_union_label(agent_id);
                     let meta = envelope.and_then(|e| e.file_meta);
-                    if !p_label.is_empty() {
+                    let static_tagged = meta.is_some() && fs_path_has_static_tags(classifier, &path);
+                    if !p_label.is_empty() || static_tagged {
                         changed |= write_fs_object(
                             staged,
-                            self.config.max_objects,
+                            self.controls.max_objects,
                             &path,
                             meta,
                             &p_label,
@@ -3070,9 +3346,6 @@ impl TaintManager {
                             now_ns,
                         )?;
                     } else {
-                        // Writing even from a clean principal invalidates cached file digest /
-                        // hash-bound declassifications and advances monotonic object version on
-                        // any overwritten tracked object.
                         let mut existing_keys = BTreeSet::new();
                         if let Some(m) = meta {
                             existing_keys.insert(ObjectKey::from(m));
@@ -3099,10 +3372,11 @@ impl TaintManager {
                 }
             }
             ACTION_FS_MOVE => {
-                changed |= self.propagate_fs_move(staged, agent_id, event, envelope, now_ns)?;
+                changed |=
+                    self.propagate_fs_move(classifier, staged, agent_id, event, envelope, now_ns)?;
             }
             ACTION_SHELL_SPAWN => {
-                let delta = self.compute_shell_spawn_delta(action, event);
+                let delta = self.compute_shell_spawn_delta(classifier, action, event);
                 if !delta.is_empty() {
                     changed |= staged.join_principal_tasks(agent_id, norm_tasks, &delta, now_ns)?;
                 }
@@ -3110,7 +3384,7 @@ impl TaintManager {
                 if !p_label.is_empty() {
                     for root in collect_shell_spawn_mounts(event, envelope) {
                         changed |= staged.insert_or_join_object(
-                            self.config.max_objects,
+                            self.controls.max_objects,
                             ObjectKey::Mount(root),
                             &p_label,
                             Some(agent_id),
@@ -3123,6 +3397,7 @@ impl TaintManager {
             }
             ACTION_AGENT_HANDOFF | ACTION_AGENT_MESSAGE => {
                 changed |= self.propagate_a2a(
+                    classifier,
                     staged,
                     agent_id,
                     norm_tasks,
@@ -3134,25 +3409,34 @@ impl TaintManager {
                 )?;
             }
             ACTION_HTTP_REQUEST => {
-                changed |= self
-                    .propagate_http_request(staged, agent_id, norm_tasks, action, event, now_ns)?;
+                changed |= self.propagate_http_request(
+                    classifier,
+                    staged,
+                    agent_id,
+                    norm_tasks,
+                    action,
+                    event,
+                    now_ns,
+                    extra_source,
+                )?;
             }
             ACTION_MCP_CALL => {
-                let mut delta = self.mcp_server_label(event);
-                for src in self.config.matching_sources(action, event) {
-                    delta.join_in_place(&src.content_label());
+                let mut delta = ev_cls.content_label;
+                if let Some(extra) = extra_source {
+                    delta.join_in_place(extra);
                 }
                 if !delta.is_empty() {
                     changed |= staged.join_principal_tasks(agent_id, norm_tasks, &delta, now_ns)?;
                 }
             }
             _ => {
-                let mut delta = TaintLabel::empty();
-                for src in self.config.matching_sources(action, event) {
-                    delta.join_in_place(&src.content_label());
-                }
-                if !delta.is_empty() {
-                    changed |= staged.join_principal_tasks(agent_id, norm_tasks, &delta, now_ns)?;
+                if !ev_cls.content_label.is_empty() {
+                    changed |= staged.join_principal_tasks(
+                        agent_id,
+                        norm_tasks,
+                        &ev_cls.content_label,
+                        now_ns,
+                    )?;
                 }
             }
         }
@@ -3178,7 +3462,7 @@ impl TaintManager {
         now_ns: i64,
     ) -> Result<(u64, Option<StagedTaintCommit>), ApiError> {
         self.stage_prepropagate_on_allow_with_override(
-            agent_id, group_id, action, event, envelope, task_ids, now_ns, true,
+            agent_id, group_id, action, event, envelope, task_ids, now_ns, true, None,
         )
     }
 
@@ -3193,9 +3477,11 @@ impl TaintManager {
         task_ids: T,
         now_ns: i64,
         allow_message_declass_override: bool,
+        extra_source: Option<&TaintLabel>,
     ) -> Result<(u64, Option<StagedTaintCommit>), ApiError> {
         let _ = group_id;
         validate_fs_event_paths(action, event, envelope)?;
+        let classifier = self.classifier();
         let norm_tasks = task_ids.into_normalized_task_ids();
 
         let locked = self.read_locked();
@@ -3204,9 +3490,8 @@ impl TaintManager {
             state.ensure_task_not_closed(tid)?;
         }
 
-        // Zero-clone, zero-write fast path whenever no principal/task/object/mount/budget state
-        // would change across both `"default"` and non-default tasks.
         if let Some(ver) = self.prepropagate_would_be_noop(
+            &classifier,
             state,
             agent_id,
             &norm_tasks,
@@ -3214,6 +3499,7 @@ impl TaintManager {
             event,
             envelope,
             allow_message_declass_override,
+            extra_source,
         ) {
             return Ok((ver, None));
         }
@@ -3223,6 +3509,7 @@ impl TaintManager {
         drop(locked);
 
         let changed = self.apply_prepropagate_mutations(
+            &classifier,
             &mut staged,
             agent_id,
             &norm_tasks,
@@ -3231,6 +3518,7 @@ impl TaintManager {
             envelope,
             now_ns,
             allow_message_declass_override,
+            extra_source,
         )?;
 
         let version = staged.state.principal_active_union(agent_id).1;
@@ -3238,7 +3526,7 @@ impl TaintManager {
             return Ok((version, None));
         }
 
-        staged.prune_bounded(now_ns, self.config.max_task_ttl_secs);
+        staged.prune_bounded(now_ns, self.controls.max_task_ttl_secs);
         let commit = self.finalize_staged(staged, &tracker)?;
         Ok((version, Some(commit)))
     }
@@ -3261,7 +3549,7 @@ impl TaintManager {
         now_ns: i64,
     ) -> Result<u64, ApiError> {
         let (version, staged) = self.stage_prepropagate_on_allow_with_override(
-            agent_id, group_id, action, event, envelope, task_ids, now_ns, true,
+            agent_id, group_id, action, event, envelope, task_ids, now_ns, true, None,
         )?;
         if let Some(mut commit) = staged {
             let entries = commit.take_meta_entries();
@@ -3275,6 +3563,7 @@ impl TaintManager {
 
     fn propagate_fs_move(
         &self,
+        classifier: &WorldClassifier,
         staged: &mut StagedTaintMut<'_>,
         agent_id: &str,
         event: &Event,
@@ -3330,7 +3619,7 @@ impl TaintManager {
                 if src_key.is_none() {
                     src_key = key;
                 }
-                let static_src = source_label_for_fs_path(&self.config, sp);
+                let static_src = source_label_for_fs_path(classifier, sp);
                 merged_label.join_in_place(&static_src);
             } else if let Some(ref ep) = ev_path
                 && effective_dst.as_deref() != Some(ep.as_str())
@@ -3345,7 +3634,7 @@ impl TaintManager {
                 if src_key.is_none() {
                     src_key = key;
                 }
-                let static_src = source_label_for_fs_path(&self.config, ep);
+                let static_src = source_label_for_fs_path(classifier, ep);
                 merged_label.join_in_place(&static_src);
             }
 
@@ -3389,7 +3678,7 @@ impl TaintManager {
                             .unwrap_or_else(|| ObjectKey::Path(dp.clone())),
                     };
                     changed |= staged.insert_or_join_object(
-                        self.config.max_objects,
+                        self.controls.max_objects,
                         target_key.clone(),
                         &merged_label,
                         Some(agent_id),
@@ -3413,25 +3702,24 @@ impl TaintManager {
             return Ok(changed);
         }
 
-        // Fail-closed fallback when `move_id` is absent: attach mover label + source/parent
-        // directory supremum label conservatively to the target object.
         let mut conservative = mover_label;
         if let Some(ref sp) = move_src {
             conservative.join_in_place(&lookup_fs_object_label(&staged.state, Some(sp), file_meta));
-            conservative.join_in_place(&source_label_for_fs_path(&self.config, sp));
+            conservative.join_in_place(&source_label_for_fs_path(classifier, sp));
             conservative.join_in_place(&parent_dir_supremum_label(&staged.state, sp));
         }
         if let Some(ref ep) = ev_path {
             conservative.join_in_place(&lookup_fs_object_label(&staged.state, Some(ep), file_meta));
-            conservative.join_in_place(&source_label_for_fs_path(&self.config, ep));
+            conservative.join_in_place(&source_label_for_fs_path(classifier, ep));
             conservative.join_in_place(&parent_dir_supremum_label(&staged.state, ep));
         }
-        if !conservative.is_empty()
-            && let Some(target_path) = move_dst.or(ev_path)
+        if let Some(target_path) = move_dst.or(ev_path)
+            && (!conservative.is_empty()
+                || (file_meta.is_some() && fs_path_has_static_tags(classifier, &target_path)))
         {
             changed |= write_fs_object(
                 staged,
-                self.config.max_objects,
+                self.controls.max_objects,
                 &target_path,
                 file_meta,
                 &conservative,
@@ -3445,6 +3733,7 @@ impl TaintManager {
     #[allow(clippy::too_many_arguments)]
     fn propagate_a2a(
         &self,
+        classifier: &WorldClassifier,
         staged: &mut StagedTaintMut<'_>,
         agent_id: &str,
         task_ids: &[String],
@@ -3455,12 +3744,10 @@ impl TaintManager {
         allow_message_declass_override: bool,
     ) -> Result<bool, ApiError> {
         let mut changed = false;
-        let mut src_delta = TaintLabel::empty();
-        for src in self.config.matching_sources(action, event) {
-            src_delta.join_in_place(&src.content_label());
-        }
-        if !src_delta.is_empty() {
-            changed |= staged.join_principal_tasks(agent_id, task_ids, &src_delta, now_ns)?;
+        let ev_cls = classifier.classify_event(action, event, envelope);
+        if !ev_cls.content_label.is_empty() {
+            changed |=
+                staged.join_principal_tasks(agent_id, task_ids, &ev_cls.content_label, now_ns)?;
         }
 
         let sender_label = staged.state.principal_active_union_label(agent_id);
@@ -3482,8 +3769,6 @@ impl TaintManager {
         let mut payload_label = if let Some(sha) = content_sha
             && is_explicit_declass_msg
         {
-            // Explicitly declassified message carries its approved `conf` instead of the
-            // sender's PC `conf`, while ALWAYS preserving the sender's integrity defects.
             let existing = staged
                 .state
                 .get_object(&ObjectKey::Message(sha.to_string()))
@@ -3513,7 +3798,7 @@ impl TaintManager {
             let msg_key = ObjectKey::Message(sha.to_string());
             if !payload_label.is_empty() && !is_explicit_declass_msg {
                 changed |= staged.insert_or_join_object(
-                    self.config.max_objects,
+                    self.controls.max_objects,
                     msg_key.clone(),
                     &payload_label,
                     Some(agent_id),
@@ -3565,41 +3850,12 @@ impl TaintManager {
             }
         }
 
-        // Low-bandwidth typed channel (§7.3 #4): omit `conf` while within `(agent_id, epoch, channel)`
-        // bit budget so switching `task_id` cannot reset the cumulative release cap.
-        // Metered ONCE per message even when propagating across multiple active tasks.
         let mut typed_channel_applied = false;
-        let channel_name = envelope
-            .and_then(|e| e.typed_channel.as_deref())
-            .or_else(|| input_str(event, "channel"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
         if !self.bench_options.disable_precision_escapes()
-            && let (Some(ch_name), Some(enum_size)) =
-                (channel_name, envelope.and_then(|e| e.typed_enum_size))
-            && let Some(rule) = self.config.find_typed_channel(ch_name)
-            && enum_size >= 2
-            && enum_size <= rule.max_enum_size
+            && let Some((ch_name, bits, max_bits)) =
+                resolve_typed_channel_bits(classifier, event, envelope, &payload_label)
         {
-            let bits = f64::from(enum_size).log2();
-            let ch_key = TypedChannelKey {
-                agent_id: agent_id.to_string(),
-                epoch: staged.state.current_epoch(agent_id),
-                channel: ch_name.to_string(),
-            };
-            let used = staged
-                .state
-                .core
-                .typed_channel_bits
-                .get(&ch_key)
-                .copied()
-                .unwrap_or(0.0);
-            if used + bits <= rule.max_bits {
-                staged
-                    .core_mut()
-                    .typed_channel_bits
-                    .insert(ch_key, used + bits);
-                changed = true;
+            if bits == 0.0 {
                 typed_channel_applied = true;
                 let integ_only = TaintLabel {
                     conf: BTreeSet::new(),
@@ -3613,6 +3869,39 @@ impl TaintManager {
                         now_ns,
                     )?;
                 }
+            } else {
+                let ch_key = TypedChannelKey {
+                    agent_id: agent_id.to_string(),
+                    epoch: staged.state.current_epoch(agent_id),
+                    channel: ch_name,
+                };
+                let used = staged
+                    .state
+                    .core
+                    .typed_channel_bits
+                    .get(&ch_key)
+                    .copied()
+                    .unwrap_or(0.0);
+                if used + bits <= max_bits {
+                    staged
+                        .core_mut()
+                        .typed_channel_bits
+                        .insert(ch_key, used + bits);
+                    changed = true;
+                    typed_channel_applied = true;
+                    let integ_only = TaintLabel {
+                        conf: BTreeSet::new(),
+                        integ: payload_label.integ.clone(),
+                    };
+                    if !integ_only.is_empty() {
+                        changed |= staged.join_principal_tasks(
+                            to_agent,
+                            &target_tasks,
+                            &integ_only,
+                            now_ns,
+                        )?;
+                    }
+                }
             }
         }
 
@@ -3624,28 +3913,30 @@ impl TaintManager {
         Ok(changed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn propagate_http_request(
         &self,
+        classifier: &WorldClassifier,
         staged: &mut StagedTaintMut<'_>,
         agent_id: &str,
         task_ids: &[String],
         action: &str,
         event: &Event,
         now_ns: i64,
+        extra_source: Option<&TaintLabel>,
     ) -> Result<bool, ApiError> {
         let mut changed = false;
         let sender_label = staged.state.principal_active_union_label(agent_id);
+        let ev_cls = classifier.classify_event(action, event, None);
 
         if let Some(host) = input_str(event, "host") {
-            let port = input_u16(event, "port");
-            if let Some(peer) = self.config.find_peer(host, port) {
+            if let Some(ref peer) = ev_cls.peer {
                 let peer_label = staged.state.principal_active_union_label(&peer.agent_id);
                 for tid in task_ids {
                     if tid != DEFAULT_TASK_ID {
                         changed |= staged.ensure_principal(&peer.agent_id, tid, now_ns)?;
                     }
                 }
-                // Forward edge: caller -> peer.
                 if !sender_label.is_empty() {
                     changed |= staged.join_principal_tasks(
                         &peer.agent_id,
@@ -3654,7 +3945,6 @@ impl TaintManager {
                         now_ns,
                     )?;
                 }
-                // Reverse edge pre-propagated on Allow: peer -> caller.
                 if !peer_label.is_empty() {
                     changed |=
                         staged.join_principal_tasks(agent_id, task_ids, &peer_label, now_ns)?;
@@ -3663,16 +3953,14 @@ impl TaintManager {
 
             let norm_host = normalize_host(host);
             let norm_path = normalize_http_path(input_str(event, "path").unwrap_or("/"));
-            if let Some(store) = self.config.find_external_store(host, &norm_path)
-                && let Some(method) = input_str(event, "method")
-            {
+            if let Some((_, store_op)) = ev_cls.external_store {
                 let ext_key = ObjectKey::External {
                     host: norm_host,
                     path: norm_path,
                 };
-                if method_in_list(method, &store.write_methods) && !sender_label.is_empty() {
+                if store_op == StoreOp::Write && !sender_label.is_empty() {
                     changed |= staged.insert_or_join_object(
-                        self.config.max_objects,
+                        self.controls.max_objects,
                         ext_key.clone(),
                         &sender_label,
                         Some(agent_id),
@@ -3681,7 +3969,7 @@ impl TaintManager {
                         now_ns,
                     )?;
                 }
-                if method_in_list(method, &store.read_methods)
+                if store_op == StoreOp::Read
                     && let Some(obj_label) = staged
                         .state
                         .get_object(&ext_key)
@@ -3694,9 +3982,9 @@ impl TaintManager {
             }
         }
 
-        let mut src_delta = TaintLabel::empty();
-        for src in self.config.matching_sources(action, event) {
-            src_delta.join_in_place(&src.content_label());
+        let mut src_delta = ev_cls.content_label;
+        if let Some(extra) = extra_source {
+            src_delta.join_in_place(extra);
         }
         if !src_delta.is_empty() {
             changed |= staged.join_principal_tasks(agent_id, task_ids, &src_delta, now_ns)?;
@@ -3705,24 +3993,11 @@ impl TaintManager {
         Ok(changed)
     }
 
-    fn mcp_server_label(&self, event: &Event) -> TaintLabel {
-        let Some(server) = input_str(event, "server") else {
-            return TaintLabel::empty();
-        };
-        let Some(rule) = self.config.find_mcp_server(server) else {
-            return TaintLabel::empty();
-        };
-        TaintLabel::from_tags(
-            rule.result_conf.iter().cloned(),
-            rule.result_integ.iter().cloned(),
-        )
-    }
-
     /// Returns the configured peer `agent_id` for an `http:request` event, if any.
     pub(crate) fn find_peer_agent(&self, event: &Event) -> Option<String> {
         let host = input_str(event, "host")?;
         let port = input_u16(event, "port");
-        self.config
+        self.classifier()
             .find_peer(host, port)
             .map(|p| p.agent_id.clone())
     }
@@ -3730,6 +4005,7 @@ impl TaintManager {
     #[allow(clippy::too_many_arguments)]
     fn record_would_be_noop(
         &self,
+        classifier: &WorldClassifier,
         state: &TaintState,
         agent_id: &str,
         norm_tasks: &[String],
@@ -3737,11 +4013,20 @@ impl TaintManager {
         event: &Event,
         envelope: Option<&RequestEnvelope>,
         expected_delete_target: Option<(&str, u64)>,
+        extra_source: Option<&TaintLabel>,
     ) -> bool {
+        let ev_cls = classifier.classify_event(action, event, envelope);
         match action {
             ACTION_FS_READ => {
                 let (delta, alert) = self.inspect_fs_read_record_drift(
-                    state, agent_id, norm_tasks, action, event, envelope,
+                    classifier,
+                    state,
+                    agent_id,
+                    norm_tasks,
+                    action,
+                    event,
+                    envelope,
+                    extra_source,
                 );
                 let needs_join = !delta.is_empty()
                     && !principal_tasks_already_hold(state, agent_id, norm_tasks, &delta);
@@ -3763,6 +4048,7 @@ impl TaintManager {
                         .is_some_and(|r| !r.label.is_empty());
                     if existing_path_tainted
                         || !state.principal_active_union_label(agent_id).is_empty()
+                        || fs_path_has_static_tags(classifier, &path)
                     {
                         return false;
                     }
@@ -3776,6 +4062,10 @@ impl TaintManager {
                     && !state.contains_declassified_hash(&path_key)
             }
             ACTION_FS_DELETE => {
+                if event.kind() != KIND_RESPONSE || output_str(event, "result") != Some("completed")
+                {
+                    return true;
+                }
                 let norm_path = input_str(event, "path").and_then(normalize_path);
                 let meta_key = envelope.and_then(|e| e.file_meta).map(ObjectKey::from);
                 if meta_key.is_none() && expected_delete_target.is_none() {
@@ -3803,31 +4093,38 @@ impl TaintManager {
                 let move_src = envelope
                     .and_then(|e| e.move_src.as_deref())
                     .and_then(normalize_path);
+                let move_dst = envelope
+                    .and_then(|e| e.move_dst.as_deref())
+                    .and_then(normalize_path);
                 let file_meta = envelope.and_then(|e| e.file_meta);
                 let has_meta =
                     file_meta.is_some_and(|m| state.contains_object(&ObjectKey::from(m)));
                 let has_src = move_src.as_deref().is_some_and(|sp| {
                     state.contains_path_index(sp)
                         || state.contains_object(&ObjectKey::Path(sp.to_string()))
-                        || !source_label_for_fs_path(&self.config, sp).is_empty()
+                        || !source_label_for_fs_path(classifier, sp).is_empty()
                 });
                 let has_ev = ev_path.as_deref().is_some_and(|ep| {
                     state.contains_path_index(ep)
                         || state.contains_object(&ObjectKey::Path(ep.to_string()))
                 });
-                !has_meta && !has_src && !has_ev
+                let dst_static_tagged = file_meta.is_some()
+                    && move_dst
+                        .as_deref()
+                        .or(ev_path.as_deref())
+                        .is_some_and(|dp| fs_path_has_static_tags(classifier, dp));
+                !has_meta && !has_src && !has_ev && !dst_static_tagged
             }
             ACTION_HTTP_REQUEST => {
-                let mut src_delta = TaintLabel::empty();
-                for src in self.config.matching_sources(action, event) {
-                    src_delta.join_in_place(&src.content_label());
+                let mut src_delta = ev_cls.content_label;
+                if let Some(extra) = extra_source {
+                    src_delta.join_in_place(extra);
                 }
                 if !principal_tasks_already_hold(state, agent_id, norm_tasks, &src_delta) {
                     return false;
                 }
                 if let Some(host) = input_str(event, "host") {
-                    let port = input_u16(event, "port");
-                    if let Some(peer) = self.config.find_peer(host, port) {
+                    if let Some(ref peer) = ev_cls.peer {
                         let peer_label = state.principal_active_union_label(&peer.agent_id);
                         if !principal_tasks_already_hold(state, agent_id, norm_tasks, &peer_label) {
                             return false;
@@ -3835,9 +4132,7 @@ impl TaintManager {
                     }
                     let norm_host = normalize_host(host);
                     let norm_path = normalize_http_path(input_str(event, "path").unwrap_or("/"));
-                    if let Some(store) = self.config.find_external_store(host, &norm_path)
-                        && input_str(event, "method")
-                            .is_some_and(|m| method_in_list(m, &store.read_methods))
+                    if let Some((_, StoreOp::Read)) = ev_cls.external_store
                         && let Some(rec) = state.get_object(&ObjectKey::External {
                             host: norm_host,
                             path: norm_path,
@@ -3851,9 +4146,9 @@ impl TaintManager {
                 true
             }
             ACTION_MCP_CALL => {
-                let mut delta = self.mcp_server_label(event);
-                for src in self.config.matching_sources(action, event) {
-                    delta.join_in_place(&src.content_label());
+                let mut delta = ev_cls.content_label;
+                if let Some(extra) = extra_source {
+                    delta.join_in_place(extra);
                 }
                 principal_tasks_already_hold(state, agent_id, norm_tasks, &delta)
             }
@@ -3888,6 +4183,7 @@ impl TaintManager {
             expected_delete_target,
             now_ns,
             true,
+            None,
         )
     }
 
@@ -3903,8 +4199,10 @@ impl TaintManager {
         expected_delete_target: Option<(&str, u64)>,
         now_ns: i64,
         allow_message_declass_override: bool,
+        extra_source: Option<&TaintLabel>,
     ) -> Result<Option<StagedTaintCommit>, ApiError> {
         validate_fs_event_paths(action, event, envelope)?;
+        let classifier = self.classifier();
         let norm_tasks = task_ids.into_normalized_task_ids();
         let locked = self.read_locked();
         let state = &locked.state;
@@ -3929,6 +4227,7 @@ impl TaintManager {
                 return Ok(None);
             }
             if self.record_would_be_noop(
+                &classifier,
                 state,
                 agent_id,
                 &norm_tasks,
@@ -3936,6 +4235,7 @@ impl TaintManager {
                 event,
                 envelope,
                 expected_delete_target,
+                extra_source,
             ) {
                 return Ok(None);
             }
@@ -3948,6 +4248,7 @@ impl TaintManager {
         let mut changed = false;
         if post_record_mode {
             changed |= self.apply_prepropagate_mutations(
+                &classifier,
                 &mut staged,
                 agent_id,
                 &norm_tasks,
@@ -3956,17 +4257,21 @@ impl TaintManager {
                 envelope,
                 now_ns,
                 allow_message_declass_override,
+                extra_source,
             )?;
         }
+        let ev_cls = classifier.classify_event(action, event, envelope);
         match action {
             ACTION_FS_READ if !post_record_mode => {
                 let (delta, alert) = self.inspect_fs_read_record_drift(
+                    &classifier,
                     &staged.state,
                     agent_id,
                     &norm_tasks,
                     action,
                     event,
                     envelope,
+                    extra_source,
                 );
                 if !delta.is_empty() {
                     changed |=
@@ -3993,10 +4298,10 @@ impl TaintManager {
                             .unwrap_or_else(TaintLabel::empty);
                         let p_label = staged.state.principal_active_union_label(agent_id);
                         let combined = existing_path_label.join(&p_label);
-                        if !combined.is_empty() {
+                        if !combined.is_empty() || fs_path_has_static_tags(&classifier, &path) {
                             changed |= write_fs_object(
                                 &mut staged,
-                                self.config.max_objects,
+                                self.controls.max_objects,
                                 &path,
                                 Some(m),
                                 &combined,
@@ -4056,7 +4361,9 @@ impl TaintManager {
                     }
                 }
             }
-            ACTION_FS_DELETE => {
+            ACTION_FS_DELETE
+                if kind == KIND_RESPONSE && output_str(event, "result") == Some("completed") =>
+            {
                 let norm_path = input_str(event, "path").and_then(normalize_path);
                 let meta_key = envelope.and_then(|e| e.file_meta).map(ObjectKey::from);
                 let can_reclaim_inode = envelope.and_then(|e| e.nlink_after_delete) == Some(0);
@@ -4178,7 +4485,7 @@ impl TaintManager {
                         merged_prov.extend(rec.provenance.iter().cloned());
                     }
                     if let Some(ref sp) = effective_src {
-                        merged_label.join_in_place(&source_label_for_fs_path(&self.config, sp));
+                        merged_label.join_in_place(&source_label_for_fs_path(&classifier, sp));
                     }
                     if let Some(meta) = file_meta
                         && let Some(rec) = staged.state.get_object(&ObjectKey::from(meta))
@@ -4189,7 +4496,9 @@ impl TaintManager {
                     let dst_existing = lookup_fs_object_label(&staged.state, Some(dst), None);
                     merged_label.join_in_place(&dst_existing);
 
-                    if !merged_label.is_empty() {
+                    if !merged_label.is_empty()
+                        || (file_meta.is_some() && fs_path_has_static_tags(&classifier, dst))
+                    {
                         let target_key = if let Some(meta) = file_meta {
                             ObjectKey::from(meta)
                         } else if let Some(sk @ ObjectKey::Inode { .. }) = src_key.clone() {
@@ -4202,7 +4511,7 @@ impl TaintManager {
                                 .unwrap_or_else(|| ObjectKey::Path(dst.clone()))
                         };
                         changed |= staged.insert_or_join_object(
-                            self.config.max_objects,
+                            self.controls.max_objects,
                             target_key.clone(),
                             &merged_label,
                             Some(agent_id),
@@ -4210,11 +4519,21 @@ impl TaintManager {
                             true,
                             now_ns,
                         )?;
+                        let move_file_sha = envelope
+                            .and_then(|e| e.file_content_sha256.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
                         if let Some(rec) = staged.get_object_mut(&target_key) {
                             for p in merged_prov {
                                 if rec.provenance.insert(p) {
                                     changed = true;
                                 }
+                            }
+                            if let Some(sha) = move_file_sha
+                                && rec.content_sha256.as_deref() != Some(sha)
+                            {
+                                rec.content_sha256 = Some(sha.to_string());
+                                changed = true;
                             }
                         }
                         if staged.state.get_path_index(dst) != Some(&target_key) {
@@ -4275,8 +4594,7 @@ impl TaintManager {
             }
             ACTION_HTTP_REQUEST if !post_record_mode => {
                 if let Some(host) = input_str(event, "host") {
-                    let port = input_u16(event, "port");
-                    if let Some(peer) = self.config.find_peer(host, port) {
+                    if let Some(ref peer) = ev_cls.peer {
                         let peer_label = staged.state.principal_active_union_label(&peer.agent_id);
                         if !peer_label.is_empty() {
                             changed |= staged.join_principal_tasks(
@@ -4289,9 +4607,7 @@ impl TaintManager {
                     }
                     let norm_host = normalize_host(host);
                     let norm_path = normalize_http_path(input_str(event, "path").unwrap_or("/"));
-                    if let Some(store) = self.config.find_external_store(host, &norm_path)
-                        && input_str(event, "method")
-                            .is_some_and(|m| method_in_list(m, &store.read_methods))
+                    if let Some((_, StoreOp::Read)) = ev_cls.external_store
                         && let Some(obj_label) = staged
                             .state
                             .get_object(&ObjectKey::External {
@@ -4309,9 +4625,9 @@ impl TaintManager {
                         )?;
                     }
                 }
-                let mut src_delta = TaintLabel::empty();
-                for src in self.config.matching_sources(action, event) {
-                    src_delta.join_in_place(&src.content_label());
+                let mut src_delta = ev_cls.content_label;
+                if let Some(extra) = extra_source {
+                    src_delta.join_in_place(extra);
                 }
                 if !src_delta.is_empty() {
                     changed |=
@@ -4319,9 +4635,9 @@ impl TaintManager {
                 }
             }
             ACTION_MCP_CALL if !post_record_mode => {
-                let mut delta = self.mcp_server_label(event);
-                for src in self.config.matching_sources(action, event) {
-                    delta.join_in_place(&src.content_label());
+                let mut delta = ev_cls.content_label;
+                if let Some(extra) = extra_source {
+                    delta.join_in_place(extra);
                 }
                 if !delta.is_empty() {
                     changed |=
@@ -4334,7 +4650,7 @@ impl TaintManager {
         if !changed {
             return Ok(None);
         }
-        staged.prune_bounded(now_ns, self.config.max_task_ttl_secs);
+        staged.prune_bounded(now_ns, self.controls.max_task_ttl_secs);
         Ok(Some(self.finalize_staged(staged, &tracker)?))
     }
 
@@ -4446,7 +4762,7 @@ impl TaintManager {
                     },
                 );
             }
-            staged.prune_bounded(now_ns, self.config.max_task_ttl_secs);
+            staged.prune_bounded(now_ns, self.controls.max_task_ttl_secs);
             Ok((
                 true,
                 AdvanceEpochResponse {
@@ -4458,8 +4774,9 @@ impl TaintManager {
         })
     }
 
-    /// Issues an HMAC-SHA256 signed single-use approval token bound to
-    /// `(object_id, content_sha256, to_label, requester, nonce, expires_at_ns)`.
+    /// Issues an HMAC-SHA256 signed single-use Release Approval bound to
+    /// `(action, workspace_id, object_id, object_version, from_label, content_sha256,
+    /// to_label, requester, nonce, expires_at_ns)` under domain tag `grimsel-release-approval-v2`.
     pub(crate) fn issue_approval(
         &self,
         req: IssueApprovalRequest,
@@ -4467,19 +4784,35 @@ impl TaintManager {
     ) -> Result<IssueApprovalResponse, ApiError> {
         if self.approval_key.is_empty() {
             return Err(ApiError::new(
-                error_code::INTERNAL_ERROR,
-                "approval signing key is not configured",
+                error_code::APPROVAL_KEY_NOT_CONFIGURED,
+                "release approval signing key is not configured; start dbox-server with --approval-key / GRIMSEL_APPROVAL_KEY (or --delegation-key / GRIMSEL_DELEGATION_KEY)",
             ));
         }
-        if req.object_id.trim().is_empty()
-            || req.content_sha256.trim().is_empty()
-            || req.ttl_secs == 0
-        {
+        let raw_object_id = req.object_id.trim();
+        let content_sha256 = req.content_sha256.trim().to_string();
+        if raw_object_id.is_empty() || content_sha256.is_empty() || req.ttl_secs == 0 {
             return Err(ApiError::new(
                 error_code::INVALID_EVENT_PAYLOAD,
                 "object_id, content_sha256, and positive ttl_secs are required",
             ));
         }
+        let object_id = canonicalize_approval_object_id(raw_object_id)?;
+        let action = match req.action.as_deref().map(str::trim) {
+            None | Some("") | Some(ACTION_TAINT_DECLASSIFY) => ACTION_TAINT_DECLASSIFY.to_string(),
+            Some(ACTION_TAINT_ENDORSE) => ACTION_TAINT_ENDORSE.to_string(),
+            Some(other) => {
+                return Err(ApiError::new(
+                    error_code::INVALID_EVENT_PAYLOAD,
+                    format!(
+                        "unsupported approval action `{other}`; expected `taint:declassify` or `taint:endorse`"
+                    ),
+                ));
+            }
+        };
+        let workspace_id = req
+            .workspace_id
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty());
         let requester = match req.requester {
             Some(r) => {
                 let trimmed = r.trim();
@@ -4494,6 +4827,10 @@ impl TaintManager {
             None => None,
         };
 
+        let from_label = req.from_label.map(|mut fl| {
+            fl.normalize();
+            fl
+        });
         let mut to_label = req.to_label;
         to_label.normalize();
         let nonce = random_nonce_hex();
@@ -4502,18 +4839,27 @@ impl TaintManager {
             .saturating_mul(NANOS_PER_SEC);
         let expires_at_ns = now_ns.saturating_add(ttl_ns);
 
-        let sig = sign_approval(
+        let sig = sign_approval_v2(
             &self.approval_key,
-            &req.object_id,
-            &req.content_sha256,
+            &action,
+            workspace_id.as_deref(),
+            &object_id,
+            req.object_version,
+            from_label.as_ref(),
+            &content_sha256,
             &to_label,
             requester.as_deref(),
             &nonce,
             expires_at_ns,
         );
         let payload = ApprovalTokenPayload {
-            object_id: req.object_id,
-            content_sha256: req.content_sha256,
+            v: 2,
+            action: Some(action.clone()),
+            workspace_id: workspace_id.clone(),
+            object_id,
+            object_version: req.object_version,
+            from_label,
+            content_sha256,
             to_label,
             requester,
             nonce: nonce.clone(),
@@ -4522,58 +4868,31 @@ impl TaintManager {
         };
         let raw = serde_json::to_vec(&payload)
             .map_err(|err| ApiError::new(error_code::INTERNAL_ERROR, err.to_string()))?;
-        let approval_token = URL_SAFE_NO_PAD.encode(raw);
+        let encoded = URL_SAFE_NO_PAD.encode(raw);
 
         Ok(IssueApprovalResponse {
-            approval_token,
+            release_approval: encoded.clone(),
+            approval_token: encoded,
             nonce,
             expires_at_ns,
+            action: Some(action),
+            workspace_id,
+            object_version: req.object_version,
         })
     }
 
-    /// Performs robust data-object declassification (§7.4, Theorem T4).
-    ///
-    /// Enforces:
-    /// 1. When `approval_token` is absent, `approver` is the scoped caller agent (`ambient=false`,
-    ///    configured [`dbox_proto::DeclassifierRule`]), `approver != req.requester`, and `approver`
-    ///    is absent from the object's provenance chain.
-    /// 2. When `approval_token` is present, `approver` is `"admin"`, the single-use signed token
-    ///    must match `(object_id, content_sha256, to_label, requester)`, and the real HTTP
-    ///    `submitter` is still checked for active integrity defects without falsely rejecting
-    ///    legitimate object holders redeeming an admin-approved token.
-    /// 3. `approver`, `submitter`, `req.requester`, and ALL subjects in `combined_provenance`
-    ///    must have empty active integrity defect sets (`D = ∅`).
-    /// 4. Declassification never strips integrity defects (`effective_from.integ ⊆ to_label.integ`),
-    ///    even with a valid `approval_token`.
-    /// 5. Updates only the target data object (or hash-bound file override) and never lowers any
-    ///    principal's PC label.
-    #[cfg(test)]
-    pub(crate) fn declassify(
+    /// Step 1 (Prepare) for `POST /v1/taint/declassify`: resolves real object identity,
+    /// verifies optimistic `object_version` (`409 Conflict`) and recorded `content_sha256`,
+    /// computes T4 `provenance_clean`, verifies optional `release_approval`, and constructs
+    /// the trusted [`DboxTransitionCtx`] for Step 2 internal PDP evaluation.
+    pub(crate) fn prepare_declassify(
         &self,
         approver_agent: &str,
         submitter_agent: Option<&str>,
+        workspace_id: &str,
         req: DeclassifyRequest,
         now_ns: i64,
-    ) -> Result<DeclassifyResponse, ApiError> {
-        let (resp, mut staged) =
-            self.stage_declassify(approver_agent, submitter_agent, req, now_ns)?;
-        let entries = staged.take_meta_entries();
-        self.log
-            .set_meta_batch(entries)
-            .map_err(|err| ApiError::new(error_code::STORAGE_UNAVAILABLE, err))?;
-        self.commit_staged_taint(staged);
-        Ok(resp)
-    }
-
-    /// Stages robust data-object declassification without writing to disk or publishing to memory,
-    /// allowing `PdpService` to commit taint metadata and the audit event in a single transaction.
-    pub(crate) fn stage_declassify(
-        &self,
-        approver_agent: &str,
-        submitter_agent: Option<&str>,
-        req: DeclassifyRequest,
-        now_ns: i64,
-    ) -> Result<(DeclassifyResponse, StagedTaintCommit), ApiError> {
+    ) -> Result<PreparedTransition, ApiError> {
         if self.bench_options.disable_declassify() {
             let reason = if self.bench_options.disable_boundary_controls {
                 "declassify is disabled under disable_boundary_controls ablation"
@@ -4582,20 +4901,33 @@ impl TaintManager {
             };
             return Err(ApiError::new(error_code::DECLASSIFY_FORBIDDEN, reason));
         }
+
         let DeclassifyRequest {
             object_id,
+            object_version,
+            workspace_id: req_ws,
             content_sha256,
             mut from_label,
             mut to_label,
             requester,
             reason,
-            approval_token,
+            release_approval,
+            delegation_permit: _,
         } = req;
         let approver = approver_agent.trim();
-        let submitter = submitter_agent.map(str::trim).filter(|s| !s.is_empty());
+        let submitter = submitter_agent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let requester = requester.trim();
         let object_id = object_id.trim();
         let content_sha256 = content_sha256.trim();
+        let effective_ws = req_ws
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(workspace_id)
+            .to_string();
 
         if approver.is_empty()
             || requester.is_empty()
@@ -4605,178 +4937,289 @@ impl TaintManager {
             return Err(ApiError::new(
                 error_code::INVALID_EVENT_PAYLOAD,
                 "approver, requester, object_id, and content_sha256 must be non-empty",
-            ));
-        }
-        if requester == approver {
-            return Err(ApiError::new(
-                error_code::DECLASSIFY_FORBIDDEN,
-                "self-declassification is forbidden",
             ));
         }
 
         from_label.normalize();
         to_label.normalize();
 
-        self.stage_mutate(|staged| {
-            let resolved = resolve_object_key(&staged.state, object_id, content_sha256);
-            let combined_provenance =
-                collect_object_provenance(&staged.state, resolved.as_ref(), object_id);
+        let locked = self.read_locked();
+        let state = &locked.state;
 
-            // Theorem T4 (robust declassification): approver, HTTP submitter, requester, and
-            // every provenance subject must carry NO active integrity defects.
-            if staged.state.has_any_active_integrity_defect(approver)
-                || submitter.is_some_and(|s| staged.state.has_any_active_integrity_defect(s))
-                || staged.state.has_any_active_integrity_defect(requester)
-                || combined_provenance
-                    .iter()
-                    .any(|p| staged.state.has_any_active_integrity_defect(p))
-            {
+        let classifier = self.classifier();
+        let mut resolved = resolve_object_key(state, object_id, content_sha256);
+        let mut canonical_object_ref = resolved
+            .as_ref()
+            .map(format_object_key)
+            .unwrap_or_else(|| object_id.to_string());
+        let path_hints = collect_object_paths(state, resolved.as_ref(), Some(object_id));
+
+        if let Some(k @ ObjectKey::Inode { .. }) = resolved.as_ref()
+            && (!state.contains_object(k) || path_hints.is_empty())
+        {
+            return Err(ApiError::new(
+                error_code::DECLASSIFY_FORBIDDEN,
+                format!(
+                    "untracked inode reference `{canonical_object_ref}` requires a tracked path binding or an explicit `path:<normalized_path>` reference"
+                ),
+            ));
+        }
+
+        let existing_rec = resolved.as_ref().and_then(|k| state.get_object(k));
+        let current_version = existing_rec.map_or(0, |r| r.version);
+        if let Some(expected_ver) = object_version
+            && current_version != expected_ver
+        {
+            return Err(ApiError::new(
+                error_code::OBJECT_VERSION_CONFLICT,
+                format!(
+                    "object_version mismatch for `{canonical_object_ref}`: expected {expected_ver}, actual {current_version}"
+                ),
+            ));
+        }
+
+        if let Some(key @ (ObjectKey::Inode { .. } | ObjectKey::Path(_))) = resolved.as_ref()
+            && let Some(real_sha) = state
+                .get_object(key)
+                .and_then(|r| r.content_sha256.as_deref())
+            && real_sha != content_sha256
+        {
+            return Err(ApiError::new(
+                error_code::DECLASSIFY_FORBIDDEN,
+                "file content_sha256 does not match recorded file digest",
+            ));
+        }
+
+        let mut combined_provenance = collect_object_provenance(state, resolved.as_ref(), object_id);
+
+        let existing_label = match resolved.as_ref() {
+            Some(k) => effective_object_label_for_sha(
+                state,
+                &classifier,
+                k,
+                content_sha256,
+                &path_hints,
+            ),
+            None => static_label_for_paths(&classifier, &path_hints),
+        };
+
+        /// Authoritative source-of-truth contract for `taint:declassify` `from_label` resolution:
+        /// - Tracked objects (existing `ObjectRecord` or static/tracked label) MUST derive `from`
+        ///   strictly from tracked taint state; declared `from_label` cannot assert unseen tags.
+        /// - Untracked pre-send messages (`ObjectKey::Message(content_sha256)`) require a non-empty
+        ///   confidentiality `from_label` (empty `integ`) backed by either requester-held active
+        ///   taint state or a verified `ReleaseApproval`, and are bound to
+        ///   `ObjectKey::Message(content_sha256)` with `requester` persisted in `provenance` and
+        ///   `pre_send_source_label` persisted on the message record for restart/replay auditing.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum DeclassifySourceOfTruth {
+            TrackedState,
+            PreSendRequesterHeld,
+            PreSendApproved,
+        }
+
+        let (effective_from, source_of_truth) = if existing_rec.is_some()
+            || !existing_label.is_empty()
+        {
+            if !from_label.is_empty() && !from_label.leq(&existing_label) {
                 return Err(ApiError::new(
                     error_code::DECLASSIFY_FORBIDDEN,
-                    "robust declassification denied: caller, requester, or provenance carries integrity defects",
+                    format!(
+                        "requested from_label contains tags not present in tracked taint state for `{canonical_object_ref}`"
+                    ),
                 ));
             }
-
-            if combined_provenance.contains(approver) {
+            if existing_label.is_empty() && release_approval.is_none() {
                 return Err(ApiError::new(
                     error_code::DECLASSIFY_FORBIDDEN,
-                    "declassifier must not appear in the target object provenance chain",
+                    format!(
+                        "declassification source label is empty for `{canonical_object_ref}`"
+                    ),
                 ));
             }
-
-            let existing_label = resolved
-                .as_ref()
-                .and_then(|k| staged.state.get_object(k))
-                .map_or_else(TaintLabel::empty, |r| r.label.clone());
-            let effective_from = existing_label.join(&from_label);
-
-            // Never permit declassify to silently erase integrity defects, even under approval_token.
-            if !effective_from.integ.is_subset(&to_label.integ) {
+            (existing_label, DeclassifySourceOfTruth::TrackedState)
+        } else if matches!(resolved, None | Some(ObjectKey::Message(_))) {
+            if from_label.conf.is_empty() {
                 return Err(ApiError::new(
                     error_code::DECLASSIFY_FORBIDDEN,
-                    "declassify cannot strip integrity defects; use endorse instead",
+                    format!(
+                        "untracked pre-send message `{canonical_object_ref}` requires a non-empty confidentiality from_label"
+                    ),
                 ));
             }
-
-            let consumed_nonce = if let Some(ref token_str) = approval_token {
-                let verified = self.verify_approval(
-                    token_str,
-                    object_id,
-                    content_sha256,
-                    &to_label,
-                    requester,
-                    now_ns,
-                    &staged.state.core.consumed_nonces,
-                )?;
-                Some((verified.nonce, verified.expires_at_ns))
+            if !from_label.integ.is_empty() {
+                return Err(ApiError::new(
+                    error_code::DECLASSIFY_FORBIDDEN,
+                    format!(
+                        "untracked pre-send message `{canonical_object_ref}` cannot declare integrity defect tags in from_label"
+                    ),
+                ));
+            }
+            let requester_holds_from =
+                from_label.leq(&state.principal_active_union_label(requester));
+            let source_kind = if requester_holds_from {
+                DeclassifySourceOfTruth::PreSendRequesterHeld
+            } else if release_approval.is_some() {
+                DeclassifySourceOfTruth::PreSendApproved
             } else {
-                if !self.non_ambient_agents.contains(approver) {
-                    return Err(ApiError::new(
-                        error_code::DECLASSIFY_FORBIDDEN,
-                        format!("declassifier '{approver}' must be configured as ambient=false"),
-                    ));
-                }
-                let rule = self.config.find_declassifier(approver).ok_or_else(|| {
-                    ApiError::new(
-                        error_code::DECLASSIFY_FORBIDDEN,
-                        format!("agent '{approver}' is not an authorized declassifier"),
-                    )
-                })?;
-                if rule.from_conf.is_empty() {
-                    return Err(ApiError::new(
-                        error_code::DECLASSIFY_FORBIDDEN,
-                        format!("declassifier '{approver}' has no from_conf authority"),
-                    ));
-                }
-                if !effective_from.conf_covered_by(&rule.from_conf)
-                    || !to_label.conf_covered_by(&rule.to_conf)
-                {
-                    return Err(ApiError::new(
-                        error_code::DECLASSIFY_FORBIDDEN,
-                        "requested declassification transition exceeds configured authority",
-                    ));
-                }
-                None
+                return Err(ApiError::new(
+                    error_code::DECLASSIFY_FORBIDDEN,
+                    format!(
+                        "requested from_label contains tags not present in tracked taint state for `{canonical_object_ref}`"
+                    ),
+                ));
             };
+            // Bind the pending pre-send message to `ObjectKey::Message(content_sha256)` and
+            // record `requester` provenance so replay and subsequent transitions observe it.
+            let msg_key = ObjectKey::Message(content_sha256.to_string());
+            canonical_object_ref = format_object_key(&msg_key);
+            resolved = Some(msg_key);
+            combined_provenance.insert(requester.to_string());
+            (from_label, source_kind)
+        } else if !from_label.is_empty() {
+            return Err(ApiError::new(
+                error_code::DECLASSIFY_FORBIDDEN,
+                format!(
+                    "requested from_label contains tags not present in tracked taint state for `{canonical_object_ref}`"
+                ),
+            ));
+        } else if release_approval.is_some() {
+            (existing_label, DeclassifySourceOfTruth::TrackedState)
+        } else {
+            return Err(ApiError::new(
+                error_code::DECLASSIFY_FORBIDDEN,
+                format!("declassification source label is empty for `{canonical_object_ref}`"),
+            ));
+        };
 
-            let audit_from = if existing_label.is_empty() {
-                from_label
-            } else {
-                existing_label
-            };
-            let new_version = commit_object_transition(
-                staged,
-                self.config.max_objects,
-                resolved,
-                ObjectTransition {
-                    action: "taint:declassify",
-                    object_id,
-                    content_sha256,
-                    from: audit_from,
-                    to: to_label.clone(),
-                    approver,
-                    requester,
-                    reason,
-                    provenance: combined_provenance,
-                    consumed_nonce,
-                    now_ns,
-                },
+        let pre_send_source_label = match source_of_truth {
+            DeclassifySourceOfTruth::TrackedState => None,
+            DeclassifySourceOfTruth::PreSendRequesterHeld
+            | DeclassifySourceOfTruth::PreSendApproved => Some(effective_from.clone()),
+        };
+
+        let provenance_clean = requester != approver
+            && !state.has_any_active_integrity_defect(approver)
+            && !submitter
+                .as_deref()
+                .is_some_and(|s| state.has_any_active_integrity_defect(s))
+            && !state.has_any_active_integrity_defect(requester)
+            && !combined_provenance
+                .iter()
+                .any(|p| state.has_any_active_integrity_defect(p))
+            && !combined_provenance.contains(approver);
+
+        let (approval_verified, consumed_nonce) = if let Some(ref approval_str) = release_approval {
+            let verified = self.verify_approval(
+                approval_str,
+                ACTION_TAINT_DECLASSIFY,
+                &effective_ws,
+                object_id,
+                &canonical_object_ref,
+                &path_hints,
+                current_version,
+                &effective_from,
+                content_sha256,
+                &to_label,
+                requester,
+                now_ns,
+                &state.core.consumed_nonces,
             )?;
-            staged.prune_bounded(now_ns, self.config.max_task_ttl_secs);
+            (true, Some((verified.nonce, verified.expires_at_ns)))
+        } else {
+            (false, None)
+        };
 
-            Ok(DeclassifyResponse {
-                object_id: object_id.to_string(),
-                version: new_version,
-                label: to_label,
-            })
+        let removed_conf: BTreeSet<String> = effective_from
+            .conf
+            .difference(&to_label.conf)
+            .cloned()
+            .collect();
+        let removed_integ: BTreeSet<String> = effective_from
+            .integ
+            .difference(&to_label.integ)
+            .cloned()
+            .collect();
+
+        let caller_for_pc = submitter.as_deref().unwrap_or(approver);
+        let (principal_label, _) = state.principal_active_union(caller_for_pc);
+
+        let transition_ctx = DboxTransitionCtx {
+            object_version: i64::try_from(current_version).unwrap_or(i64::MAX),
+            from_conf: effective_from.conf.clone(),
+            to_conf: to_label.conf.clone(),
+            removed_conf,
+            from_integ: effective_from.integ.clone(),
+            to_integ: to_label.integ.clone(),
+            removed_integ,
+            provenance_clean,
+            approval_verified,
+            submitter: submitter.clone().unwrap_or_else(|| approver.to_string()),
+            requester: requester.to_string(),
+            approver: approver.to_string(),
+        };
+
+        Ok(PreparedTransition {
+            action: ACTION_TAINT_DECLASSIFY.to_string(),
+            workspace_id: effective_ws,
+            raw_object_id: object_id.to_string(),
+            canonical_object_ref,
+            resolved_key: resolved,
+            path_hints,
+            expected_version: object_version.or_else(|| existing_rec.map(|r| r.version)),
+            content_sha256: content_sha256.to_string(),
+            from_label: effective_from,
+            to_label,
+            pre_send_source_label,
+            approver: approver.to_string(),
+            submitter,
+            requester: requester.to_string(),
+            reason,
+            provenance: combined_provenance,
+            consumed_nonce,
+            principal_conf: principal_label.conf,
+            principal_integ: principal_label.integ,
+            transition_ctx,
         })
     }
 
-    /// Performs transparent data-object integrity endorsement (§7.4 #4).
-    ///
-    /// Requires `approver`, `submitter`, `requester`, and all subjects in `combined_provenance`
-    /// to carry no active integrity defects, forbids `approver` from appearing in the object's
-    /// provenance chain, enforces `remove_defects` authority, and satisfies `clearance ⊒ object.conf`.
-    #[cfg(test)]
-    pub(crate) fn endorse(
+    /// Step 1 (Prepare) for `POST /v1/taint/endorse`: resolves real object identity,
+    /// verifies optimistic `object_version` (`409 Conflict`) and recorded `content_sha256`,
+    /// computes T4 `provenance_clean`, verifies optional `release_approval`, and constructs
+    /// the trusted [`DboxTransitionCtx`] for Step 2 internal PDP evaluation.
+    pub(crate) fn prepare_endorse(
         &self,
         approver_agent: &str,
         submitter_agent: Option<&str>,
+        workspace_id: &str,
         req: EndorseRequest,
         now_ns: i64,
-    ) -> Result<EndorseResponse, ApiError> {
-        let (resp, mut staged) =
-            self.stage_endorse(approver_agent, submitter_agent, req, now_ns)?;
-        let entries = staged.take_meta_entries();
-        self.log
-            .set_meta_batch(entries)
-            .map_err(|err| ApiError::new(error_code::STORAGE_UNAVAILABLE, err))?;
-        self.commit_staged_taint(staged);
-        Ok(resp)
-    }
-
-    /// Stages transparent data-object integrity endorsement without writing to disk or publishing
-    /// to memory, allowing `PdpService` to commit metadata and audit event atomically.
-    pub(crate) fn stage_endorse(
-        &self,
-        approver_agent: &str,
-        submitter_agent: Option<&str>,
-        req: EndorseRequest,
-        now_ns: i64,
-    ) -> Result<(EndorseResponse, StagedTaintCommit), ApiError> {
+    ) -> Result<PreparedTransition, ApiError> {
         let EndorseRequest {
             object_id,
+            object_version,
+            workspace_id: req_ws,
             content_sha256,
             remove_defects,
             requester,
             reason,
-            approval_token,
+            release_approval,
+            delegation_permit: _,
         } = req;
         let approver = approver_agent.trim();
-        let submitter = submitter_agent.map(str::trim).filter(|s| !s.is_empty());
+        let submitter = submitter_agent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let requester = requester.trim();
         let object_id = object_id.trim();
         let content_sha256 = content_sha256.trim();
+        let effective_ws = req_ws
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(workspace_id)
+            .to_string();
 
         if approver.is_empty()
             || requester.is_empty()
@@ -4788,13 +5231,6 @@ impl TaintManager {
                 "approver, requester, object_id, and content_sha256 must be non-empty",
             ));
         }
-        if requester == approver {
-            return Err(ApiError::new(
-                error_code::DECLASSIFY_FORBIDDEN,
-                "self-endorsement is forbidden",
-            ));
-        }
-
         let remove_patterns: Vec<String> = remove_defects
             .iter()
             .map(|s| s.trim().to_string())
@@ -4807,137 +5243,413 @@ impl TaintManager {
             ));
         }
 
-        self.stage_mutate(|staged| {
-            let resolved = resolve_object_key(&staged.state, object_id, content_sha256);
-            let combined_provenance =
-                collect_object_provenance(&staged.state, resolved.as_ref(), object_id);
+        let locked = self.read_locked();
+        let state = &locked.state;
 
-            // approver, HTTP submitter, requester, and ALL provenance subjects must carry
-            // no active integrity defects.
-            if staged.state.has_any_active_integrity_defect(approver)
-                || submitter.is_some_and(|s| staged.state.has_any_active_integrity_defect(s))
-                || staged.state.has_any_active_integrity_defect(requester)
-                || combined_provenance
+        let classifier = self.classifier();
+        let resolved = resolve_object_key(state, object_id, content_sha256);
+        let canonical_object_ref = resolved
+            .as_ref()
+            .map(format_object_key)
+            .unwrap_or_else(|| object_id.to_string());
+        let path_hints = collect_object_paths(state, resolved.as_ref(), Some(object_id));
+
+        if let Some(k @ ObjectKey::Inode { .. }) = resolved.as_ref()
+            && (!state.contains_object(k) || path_hints.is_empty())
+        {
+            return Err(ApiError::new(
+                error_code::DECLASSIFY_FORBIDDEN,
+                format!(
+                    "untracked inode reference `{canonical_object_ref}` requires a tracked path binding or an explicit `path:<normalized_path>` reference"
+                ),
+            ));
+        }
+
+        let existing_rec = resolved.as_ref().and_then(|k| state.get_object(k));
+        let current_version = existing_rec.map_or(0, |r| r.version);
+        if let Some(expected_ver) = object_version
+            && current_version != expected_ver
+        {
+            return Err(ApiError::new(
+                error_code::OBJECT_VERSION_CONFLICT,
+                format!(
+                    "object_version mismatch for `{canonical_object_ref}`: expected {expected_ver}, actual {current_version}"
+                ),
+            ));
+        }
+
+        if let Some(key @ (ObjectKey::Inode { .. } | ObjectKey::Path(_))) = resolved.as_ref()
+            && let Some(real_sha) = state
+                .get_object(key)
+                .and_then(|r| r.content_sha256.as_deref())
+            && real_sha != content_sha256
+        {
+            return Err(ApiError::new(
+                error_code::DECLASSIFY_FORBIDDEN,
+                "file content_sha256 does not match recorded file digest",
+            ));
+        }
+
+        let combined_provenance = collect_object_provenance(state, resolved.as_ref(), object_id);
+        let provenance_clean = requester != approver
+            && !state.has_any_active_integrity_defect(approver)
+            && !submitter
+                .as_deref()
+                .is_some_and(|s| state.has_any_active_integrity_defect(s))
+            && !combined_provenance.contains(approver);
+
+        let current_label = match resolved.as_ref() {
+            Some(k) => effective_object_label_for_sha(
+                state,
+                &classifier,
+                k,
+                content_sha256,
+                &path_hints,
+            ),
+            None => static_label_for_paths(&classifier, &path_hints),
+        };
+
+        let mut new_label = current_label.clone();
+        new_label
+            .integ
+            .retain(|tag| !remove_patterns.iter().any(|pat| tag_matches(pat, tag)));
+        new_label.normalize();
+
+        let (approval_verified, consumed_nonce) = if let Some(ref approval_str) = release_approval {
+            let verified = self.verify_approval(
+                approval_str,
+                ACTION_TAINT_ENDORSE,
+                &effective_ws,
+                object_id,
+                &canonical_object_ref,
+                &path_hints,
+                current_version,
+                &current_label,
+                content_sha256,
+                &new_label,
+                requester,
+                now_ns,
+                &state.core.consumed_nonces,
+            )?;
+            (true, Some((verified.nonce, verified.expires_at_ns)))
+        } else {
+            (false, None)
+        };
+
+        let removed_conf: BTreeSet<String> = current_label
+            .conf
+            .difference(&new_label.conf)
+            .cloned()
+            .collect();
+        let removed_integ: BTreeSet<String> = current_label
+            .integ
+            .difference(&new_label.integ)
+            .cloned()
+            .collect();
+
+        let caller_for_pc = submitter.as_deref().unwrap_or(approver);
+        let (principal_label, _) = state.principal_active_union(caller_for_pc);
+
+        let transition_ctx = DboxTransitionCtx {
+            object_version: i64::try_from(current_version).unwrap_or(i64::MAX),
+            from_conf: current_label.conf.clone(),
+            to_conf: new_label.conf.clone(),
+            removed_conf,
+            from_integ: current_label.integ.clone(),
+            to_integ: new_label.integ.clone(),
+            removed_integ,
+            provenance_clean,
+            approval_verified,
+            submitter: submitter.clone().unwrap_or_else(|| approver.to_string()),
+            requester: requester.to_string(),
+            approver: approver.to_string(),
+        };
+
+        Ok(PreparedTransition {
+            action: ACTION_TAINT_ENDORSE.to_string(),
+            workspace_id: effective_ws,
+            raw_object_id: object_id.to_string(),
+            canonical_object_ref,
+            resolved_key: resolved,
+            path_hints,
+            expected_version: object_version.or_else(|| existing_rec.map(|r| r.version)),
+            content_sha256: content_sha256.to_string(),
+            from_label: current_label,
+            to_label: new_label,
+            pre_send_source_label: None,
+            approver: approver.to_string(),
+            submitter,
+            requester: requester.to_string(),
+            reason,
+            provenance: combined_provenance,
+            consumed_nonce,
+            principal_conf: principal_label.conf,
+            principal_integ: principal_label.integ,
+            transition_ctx,
+        })
+    }
+
+    /// Steps 3 & 4 (Kernel Invariant Verify & Atomic Stage) after Step 2 internal PDP
+    /// returned `Decision::Allow`:
+    /// - Hard kernel invariants:
+    ///   - `taint:declassify`: `C_after ⊆ C_before && D_after == D_before`
+    ///   - `taint:endorse`: `C_after == C_before && D_after ⊆ D_before`
+    /// - Caller / submitter must not be task-TTL quarantined.
+    /// - Object version must still match `prepared.expected_version` (`409 Conflict` if raced).
+    /// - Approval nonce must still be unconsumed (`403` if raced).
+    pub(crate) fn stage_commit_transition(
+        &self,
+        prepared: PreparedTransition,
+        model_hash: String,
+        now_ns: i64,
+    ) -> Result<(TransitionCommitResult, StagedTaintCommit), ApiError> {
+        let is_declassify = prepared.action == ACTION_TAINT_DECLASSIFY;
+        if is_declassify {
+            if !prepared.to_label.conf.is_subset(&prepared.from_label.conf) {
+                return Err(ApiError::new(
+                    error_code::DECLASSIFY_FORBIDDEN,
+                    "kernel invariant violated: declassify to_conf must be a subset of from_conf",
+                ));
+            }
+            if prepared.to_label.integ != prepared.from_label.integ {
+                return Err(ApiError::new(
+                    error_code::DECLASSIFY_FORBIDDEN,
+                    "kernel invariant violated: declassify must not alter integrity defects",
+                ));
+            }
+        } else {
+            if prepared.to_label.conf != prepared.from_label.conf {
+                return Err(ApiError::new(
+                    error_code::DECLASSIFY_FORBIDDEN,
+                    "kernel invariant violated: endorse must not alter confidentiality tags",
+                ));
+            }
+            if !prepared.to_label.integ.is_subset(&prepared.from_label.integ) {
+                return Err(ApiError::new(
+                    error_code::DECLASSIFY_FORBIDDEN,
+                    "kernel invariant violated: endorse to_integ must be a subset of from_integ",
+                ));
+            }
+        }
+
+        self.stage_mutate(|staged| {
+            // Check task-TTL quarantine on approver and submitter.
+            let check_quarantined = |agent: &str| -> bool {
+                staged
+                    .state
+                    .active_tasks_for_agent(agent)
                     .iter()
-                    .any(|p| staged.state.has_any_active_integrity_defect(p))
+                    .any(|tid| self.task_exceeded_ttl(&staged.state, tid, now_ns))
+            };
+            if check_quarantined(&prepared.approver)
+                || prepared.submitter.as_deref().is_some_and(check_quarantined)
             {
                 return Err(ApiError::new(
                     error_code::DECLASSIFY_FORBIDDEN,
-                    "endorsement denied: caller, requester, or provenance carries active integrity defects",
+                    "transition denied: caller is under task TTL quarantine",
                 ));
             }
 
-            if combined_provenance.contains(approver) {
+            // Re-verify optimistic object_version under lock to catch concurrent writes.
+            let live_resolved = resolve_object_key(
+                &staged.state,
+                &prepared.raw_object_id,
+                &prepared.content_sha256,
+            )
+            .or_else(|| prepared.resolved_key.clone());
+            if let Some(expected_ver) = prepared.expected_version {
+                let live_ver = live_resolved
+                    .as_ref()
+                    .and_then(|k| staged.state.get_object(k))
+                    .map_or(0, |r| r.version);
+                if live_ver != expected_ver {
+                    return Err(ApiError::new(
+                        error_code::OBJECT_VERSION_CONFLICT,
+                        format!(
+                            "concurrent write detected for `{}`: expected version {expected_ver}, actual {live_ver}",
+                            prepared.canonical_object_ref
+                        ),
+                    ));
+                }
+            }
+
+            if let Some((ref nonce, _)) = prepared.consumed_nonce
+                && staged.state.core.consumed_nonces.contains_key(nonce)
+            {
                 return Err(ApiError::new(
                     error_code::DECLASSIFY_FORBIDDEN,
-                    "endorser must not appear in the target object provenance chain",
+                    "release approval nonce has already been consumed",
                 ));
             }
 
-            let current_label = resolved
+            let canonical_ref = live_resolved
                 .as_ref()
-                .map(|k| {
-                    if let Some((approved_sha, override_label)) =
-                        staged.state.get_declassified_hash(k)
-                        && approved_sha == content_sha256
-                    {
-                        override_label.clone()
-                    } else {
-                        staged
-                            .state
-                            .get_object(k)
-                            .map_or_else(TaintLabel::empty, |r| r.label.clone())
-                    }
-                })
-                .unwrap_or_else(TaintLabel::empty);
-
-            let mut new_label = current_label.clone();
-            new_label.integ.retain(|tag| {
-                !remove_patterns
-                    .iter()
-                    .any(|pat| tag_matches(pat, tag))
-            });
-            new_label.normalize();
-
-            let consumed_nonce = if let Some(ref token_str) = approval_token {
-                let verified = self.verify_approval(
-                    token_str,
-                    object_id,
-                    content_sha256,
-                    &new_label,
-                    requester,
-                    now_ns,
-                    &staged.state.core.consumed_nonces,
-                )?;
-                Some((verified.nonce, verified.expires_at_ns))
-            } else {
-                if !self.non_ambient_agents.contains(approver) {
-                    return Err(ApiError::new(
-                        error_code::DECLASSIFY_FORBIDDEN,
-                        format!("endorser '{approver}' must be configured as ambient=false"),
-                    ));
-                }
-                let rule = self.config.find_declassifier(approver).ok_or_else(|| {
-                    ApiError::new(
-                        error_code::DECLASSIFY_FORBIDDEN,
-                        format!("agent '{approver}' is not an authorized endorser"),
-                    )
-                })?;
-                if rule.endorse_defects.is_empty()
-                    || !remove_patterns.iter().all(|req_pat| {
-                        rule.endorse_defects
-                            .iter()
-                            .any(|allowed| tag_matches(allowed, req_pat))
-                    })
-                {
-                    return Err(ApiError::new(
-                        error_code::DECLASSIFY_FORBIDDEN,
-                        "requested defect removal exceeds configured endorse_defects authority",
-                    ));
-                }
-                // Transparent endorsement (§7.4 #4): clearance ⊒ object.conf.
-                if !current_label.conf_covered_by(&rule.clearance) {
-                    return Err(ApiError::new(
-                        error_code::DECLASSIFY_FORBIDDEN,
-                        "transparent endorsement denied: endorser clearance does not cover object confidentiality",
-                    ));
-                }
-                None
-            };
+                .map(format_object_key)
+                .unwrap_or_else(|| prepared.canonical_object_ref.clone());
 
             let new_version = commit_object_transition(
                 staged,
-                self.config.max_objects,
-                resolved,
+                self.controls.max_objects,
+                live_resolved,
                 ObjectTransition {
-                    action: "taint:endorse",
-                    object_id,
-                    content_sha256,
-                    from: current_label,
-                    to: new_label.clone(),
-                    approver,
-                    requester,
-                    reason,
-                    provenance: combined_provenance,
-                    consumed_nonce,
+                    action: &prepared.action,
+                    workspace_id: &prepared.workspace_id,
+                    object_id: &prepared.raw_object_id,
+                    content_sha256: &prepared.content_sha256,
+                    from: prepared.from_label.clone(),
+                    to: prepared.to_label.clone(),
+                    pre_send_source_label: prepared.pre_send_source_label.clone(),
+                    approver: &prepared.approver,
+                    requester: &prepared.requester,
+                    reason: prepared.reason.clone(),
+                    model_hash,
+                    provenance: prepared.provenance.clone(),
+                    consumed_nonce: prepared.consumed_nonce.clone(),
                     now_ns,
                 },
             )?;
-            staged.prune_bounded(now_ns, self.config.max_task_ttl_secs);
+            staged.prune_bounded(now_ns, self.controls.max_task_ttl_secs);
 
-            Ok(EndorseResponse {
-                object_id: object_id.to_string(),
+            Ok(TransitionCommitResult {
+                object_id: prepared.raw_object_id,
+                object_ref: canonical_ref,
                 version: new_version,
-                label: new_label,
+                label: prepared.to_label,
+                path_hints: prepared.path_hints,
             })
         })
+    }
+
+    /// Returns `(canonical_object_ref, object_version, effective_label)` for a filesystem object
+    /// from the live committed state (used when a `POST /v1/record` had no taint mutation).
+    pub(crate) fn fs_completion_object_info(
+        &self,
+        normalized_path: &str,
+        file_meta: Option<FileObjectMeta>,
+        file_content_sha256: Option<&str>,
+    ) -> (String, u64, TaintLabel) {
+        let locked = self.read_locked();
+        let classifier = self.classifier();
+        fs_object_completion_info_from_state(
+            &locked.state,
+            &classifier,
+            normalized_path,
+            file_meta,
+            file_content_sha256,
+        )
+    }
+
+    /// Returns active `task_ttl` [`AgentRestriction`] entries for `agent_id` at `now_ns`.
+    pub(crate) fn task_ttl_restrictions(
+        &self,
+        agent_id: &str,
+        now_ns: i64,
+    ) -> Vec<AgentRestriction> {
+        let locked = self.read_locked();
+        let state = &locked.state;
+        let mut out = Vec::new();
+        for tid in state.active_tasks_for_agent(agent_id) {
+            if self.task_exceeded_ttl(state, &tid, now_ns) {
+                out.push(AgentRestriction {
+                    source: AgentRestrictionSource::TaskTtl,
+                    reason: format!(
+                        "task `{tid}` exceeded max_task_ttl ({}s)",
+                        self.controls.max_task_ttl_secs
+                    ),
+                    scope: Some(tid),
+                    expires_at_ns: None,
+                });
+            }
+        }
+        out
+    }
+
+    /// Returns `true` if `agent_id` has any active task currently under task-TTL quarantine.
+    pub(crate) fn is_agent_task_ttl_quarantined(&self, agent_id: &str, now_ns: i64) -> bool {
+        let locked = self.read_locked();
+        let state = &locked.state;
+        state
+            .active_tasks_for_agent(agent_id)
+            .iter()
+            .any(|tid| self.task_exceeded_ttl(state, tid, now_ns))
+    }
+
+    /// Returns `true` if `agent_id` still has any active task under task-TTL quarantine inside
+    /// a staged (post-mutation) taint commit.
+    pub(crate) fn is_agent_task_ttl_quarantined_in_staged(
+        &self,
+        staged: &StagedTaintCommit,
+        agent_id: &str,
+        now_ns: i64,
+    ) -> bool {
+        staged
+            .state
+            .active_tasks_for_agent(agent_id)
+            .iter()
+            .any(|tid| self.task_exceeded_ttl(&staged.state, tid, now_ns))
+    }
+
+    /// Returns persisted release transition audits matching active (non-superseded) completions
+    /// by `(workspace_id, object_ref/path, content_sha256)`, optionally scoped to
+    /// `enforced_workspace` (used by `GET /v1/operations/{request_id}`).
+    pub(crate) fn release_audits_for_completions(
+        &self,
+        completions: &[FileCompletionRecord],
+        enforced_workspace: Option<&str>,
+    ) -> Vec<ReleaseAuditItem> {
+        let locked = self.read_locked();
+        locked
+            .state
+            .audit_trail
+            .iter()
+            .filter(|rec| {
+                enforced_workspace
+                    .is_none_or(|ws| !rec.workspace_id.is_empty() && rec.workspace_id == ws)
+            })
+            .filter(|rec| {
+                !rec.content_sha256.is_empty()
+                    && completions.iter().any(|comp| {
+                        if comp.review_status == FileReviewStatus::Superseded
+                            || comp.content_sha256.is_empty()
+                            || rec.content_sha256 != comp.content_sha256
+                        {
+                            return false;
+                        }
+                        if !rec.workspace_id.is_empty() && rec.workspace_id != comp.workspace_id {
+                            return false;
+                        }
+                        let path_ref = (!comp.path.is_empty()).then(|| format!("path:{}", comp.path));
+                        rec.object_id == comp.object_ref
+                            || (!comp.path.is_empty() && rec.object_id == comp.path)
+                            || path_ref.as_deref() == Some(rec.object_id.as_str())
+                    })
+            })
+            .map(|rec| ReleaseAuditItem {
+                action: rec.action.clone(),
+                object_id: rec.object_id.clone(),
+                content_sha256: rec.content_sha256.clone(),
+                from: rec.from.clone(),
+                to: rec.to.clone(),
+                approver: rec.approver.clone(),
+                requester: rec.requester.clone(),
+                reason: rec.reason.clone(),
+                model_hash: rec.model_hash.clone(),
+                ts_ns: rec.ts_ns,
+            })
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
     fn verify_approval(
         &self,
         token_str: &str,
+        expected_action: &str,
+        expected_workspace: &str,
         object_id: &str,
+        canonical_object_ref: &str,
+        path_hints: &[String],
+        current_version: u64,
+        effective_from: &TaintLabel,
         content_sha256: &str,
         expected_to_label: &TaintLabel,
         requester: &str,
@@ -4953,64 +5665,145 @@ impl TaintManager {
         let raw = URL_SAFE_NO_PAD.decode(token_str).map_err(|_| {
             ApiError::new(
                 error_code::DECLASSIFY_FORBIDDEN,
-                "invalid approval token encoding",
+                "invalid release approval encoding",
             )
         })?;
         let mut payload: ApprovalTokenPayload = serde_json::from_slice(&raw).map_err(|_| {
             ApiError::new(
                 error_code::DECLASSIFY_FORBIDDEN,
-                "invalid approval token payload",
+                "invalid release approval payload",
             )
         })?;
         payload.to_label.normalize();
+        if let Some(ref mut fl) = payload.from_label {
+            fl.normalize();
+        }
 
         let sig_bytes = hex::decode(&payload.signature).map_err(|_| {
             ApiError::new(
                 error_code::DECLASSIFY_FORBIDDEN,
-                "invalid approval token signature",
+                "invalid release approval signature",
             )
         })?;
         if sig_bytes.len() != HMAC_LEN {
             return Err(ApiError::new(
                 error_code::DECLASSIFY_FORBIDDEN,
-                "invalid approval token signature length",
+                "invalid release approval signature length",
             ));
         }
 
-        let msg = build_approval_message(
-            &payload.object_id,
-            &payload.content_sha256,
-            &payload.to_label,
-            payload.requester.as_deref(),
-            &payload.nonce,
-            payload.expires_at_ns,
-        );
+        if payload.v < 2 && expected_action != ACTION_TAINT_DECLASSIFY {
+            return Err(ApiError::new(
+                error_code::DECLASSIFY_FORBIDDEN,
+                "legacy v1 release approvals are not valid for taint:endorse",
+            ));
+        }
+        let msg = if payload.v >= 2 {
+            let act = payload
+                .action
+                .as_deref()
+                .unwrap_or(ACTION_TAINT_DECLASSIFY);
+            build_approval_message_v2(
+                act,
+                payload.workspace_id.as_deref(),
+                &payload.object_id,
+                payload.object_version,
+                payload.from_label.as_ref(),
+                &payload.content_sha256,
+                &payload.to_label,
+                payload.requester.as_deref(),
+                &payload.nonce,
+                payload.expires_at_ns,
+            )
+        } else {
+            build_approval_message_v1(
+                &payload.object_id,
+                &payload.content_sha256,
+                &payload.to_label,
+                payload.requester.as_deref(),
+                &payload.nonce,
+                payload.expires_at_ns,
+            )
+        };
         verify(&Key::new(HMAC_SHA256, &self.approval_key), &msg, &sig_bytes).map_err(|_| {
             ApiError::new(
                 error_code::DECLASSIFY_FORBIDDEN,
-                "approval token HMAC verification failed",
+                "release approval HMAC verification failed",
             )
         })?;
 
         if payload.expires_at_ns <= now_ns {
             return Err(ApiError::new(
                 error_code::DECLASSIFY_FORBIDDEN,
-                "approval token has expired",
+                "release approval has expired",
             ));
         }
         if consumed_nonces.contains_key(&payload.nonce) {
             return Err(ApiError::new(
                 error_code::DECLASSIFY_FORBIDDEN,
-                "approval token nonce has already been consumed",
+                "release approval nonce has already been consumed",
             ));
         }
-        if payload.object_id != object_id
+        if let Some(ref bound_action) = payload.action
+            && bound_action != expected_action
+        {
+            return Err(ApiError::new(
+                error_code::DECLASSIFY_FORBIDDEN,
+                format!(
+                    "release approval action `{bound_action}` does not match `{expected_action}`"
+                ),
+            ));
+        }
+        if let Some(ref bound_ws) = payload.workspace_id
+            && bound_ws != expected_workspace
+        {
+            return Err(ApiError::new(
+                error_code::DECLASSIFY_FORBIDDEN,
+                format!(
+                    "release approval workspace `{bound_ws}` does not match `{expected_workspace}`"
+                ),
+            ));
+        }
+        if let Some(bound_ver) = payload.object_version
+            && bound_ver != current_version
+        {
+            return Err(ApiError::new(
+                error_code::OBJECT_VERSION_CONFLICT,
+                format!(
+                    "release approval object_version {bound_ver} does not match current version {current_version}"
+                ),
+            ));
+        }
+        if let Some(ref bound_from) = payload.from_label
+            && bound_from != effective_from
+        {
+            return Err(ApiError::new(
+                error_code::DECLASSIFY_FORBIDDEN,
+                "release approval from_label does not match current object label",
+            ));
+        }
+        let path_hint_matches = payload
+            .object_id
+            .strip_prefix("path:")
+            .and_then(normalize_path)
+            .or_else(|| {
+                (payload.object_id.starts_with('/')
+                    || payload.object_id == "~"
+                    || payload.object_id.starts_with("~/"))
+                .then(|| normalize_path(&payload.object_id))
+                .flatten()
+            })
+            .is_some_and(|bound_path| path_hints.iter().any(|hint| hint == &bound_path));
+        let object_matches = payload.object_id == object_id
+            || payload.object_id == canonical_object_ref
+            || path_hint_matches;
+        if !object_matches
             || payload.content_sha256 != content_sha256
             || &payload.to_label != expected_to_label
         {
             return Err(ApiError::new(
                 error_code::DECLASSIFY_FORBIDDEN,
-                "approval token binding does not match request",
+                "release approval binding does not match request",
             ));
         }
         if let Some(ref expected_req) = payload.requester
@@ -5018,7 +5811,7 @@ impl TaintManager {
         {
             return Err(ApiError::new(
                 error_code::DECLASSIFY_FORBIDDEN,
-                "approval token requester does not match request",
+                "release approval requester does not match request",
             ));
         }
         Ok(payload)
@@ -5030,6 +5823,14 @@ impl TaintManager {
         self.read_locked()
             .state
             .has_any_active_integrity_defect(agent_id)
+    }
+
+    /// Returns the active union [`TaintLabel`] held by `agent_id` across active tasks in its
+    /// current epoch.
+    pub(crate) fn principal_active_union_label(&self, agent_id: &str) -> TaintLabel {
+        self.read_locked()
+            .state
+            .principal_active_union_label(agent_id)
     }
 
     /// Returns `true` if `agent_id` carries any active integrity defect (alias kept for tests).
@@ -5158,20 +5959,24 @@ impl TaintManager {
             tainted_principal_count as f64 / principal_count as f64
         };
 
-        let mut alerts: Vec<String> = state.alerts.iter().cloned().collect();
-        if tainted_principal_count > 0 && taint_spread >= self.config.spread_alert_threshold {
-            let spread_alert = format!(
+        let mut structured_alerts: Vec<TaintAlert> = state.alerts.iter().cloned().collect();
+        if tainted_principal_count > 0 && taint_spread >= self.controls.spread_alert_threshold {
+            let spread_alert = TaintAlert::legacy(format!(
                 "taint_spread {:.2} reached alert threshold {:.2} ({tainted_principal_count}/{principal_count})",
-                taint_spread, self.config.spread_alert_threshold
-            );
-            if !alerts.contains(&spread_alert) {
-                alerts.push(spread_alert);
+                taint_spread, self.controls.spread_alert_threshold
+            ));
+            if !structured_alerts.contains(&spread_alert) {
+                structured_alerts.push(spread_alert);
             }
         }
-        if alerts.len() > MAX_ALERTS_LEN {
-            let excess = alerts.len() - MAX_ALERTS_LEN;
-            alerts.drain(..excess);
+        if structured_alerts.len() > MAX_ALERTS_LEN {
+            let excess = structured_alerts.len() - MAX_ALERTS_LEN;
+            structured_alerts.drain(..excess);
         }
+        let alerts: Vec<String> = structured_alerts
+            .iter()
+            .map(|a| a.message.clone())
+            .collect();
 
         TaintStateResponse {
             principal_count,
@@ -5179,6 +5984,7 @@ impl TaintManager {
             object_count: state.object_count(),
             taint_spread,
             alerts,
+            structured_alerts,
             principals,
         }
     }
@@ -5225,7 +6031,7 @@ impl TaintManager {
                 staged.bump_principal_union_version(&agent, epoch);
             }
         }
-        staged.prune_bounded(now_ns, self.config.max_task_ttl_secs);
+        staged.prune_bounded(now_ns, self.controls.max_task_ttl_secs);
 
         Ok(Some(self.finalize_staged(staged, &tracker)?))
     }
@@ -5267,7 +6073,7 @@ fn serialize_audit(audit_trail: &VecDeque<AuditRecord>) -> Result<Vec<u8>, Strin
     .map_err(|err| format!("failed to serialize taint audit trail: {err}"))
 }
 
-fn serialize_alerts(alerts: &VecDeque<String>) -> Result<Vec<u8>, String> {
+fn serialize_alerts(alerts: &VecDeque<TaintAlert>) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&PersistedAlertsEnvelopeRef {
         v: TAINT_STATE_VERSION,
         alerts,
@@ -5389,7 +6195,7 @@ fn deserialize_audit(bytes: &[u8]) -> Result<VecDeque<AuditRecord>, String> {
     Ok(env.audit_trail)
 }
 
-fn deserialize_alerts(bytes: &[u8]) -> Result<VecDeque<String>, String> {
+fn deserialize_alerts(bytes: &[u8]) -> Result<VecDeque<TaintAlert>, String> {
     if bytes.is_empty() {
         return Err("corrupt persisted taint state: empty alerts payload".to_string());
     }
@@ -5401,7 +6207,7 @@ fn deserialize_alerts(bytes: &[u8]) -> Result<VecDeque<String>, String> {
             env.v
         ));
     }
-    Ok(env.alerts)
+    Ok(env.alerts.into_iter().map(TaintAlert::from).collect())
 }
 
 fn deserialize_seq(bytes: &[u8]) -> Result<u64, String> {
@@ -5439,6 +6245,13 @@ fn deserialize_bucket(bytes: &[u8], expected_idx: usize) -> Result<TaintObjectBu
         if bucket_idx_object_key(key) != expected_idx {
             return Err(format!(
                 "corrupt persisted taint state: misplaced declassified_hashes key in bucket {expected_idx:02}"
+            ));
+        }
+    }
+    for key in env.bucket.declassified_coverage.keys() {
+        if bucket_idx_object_key(key) != expected_idx {
+            return Err(format!(
+                "corrupt persisted taint state: misplaced declassified_coverage key in bucket {expected_idx:02}"
             ));
         }
     }
@@ -5635,17 +6448,6 @@ fn normalize_task_id_list<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<Str
 
 fn is_fs_action(action: &str) -> bool {
     action.starts_with("fs:")
-}
-
-fn is_outbound_action(action: &str) -> bool {
-    matches!(
-        action,
-        ACTION_HTTP_REQUEST | ACTION_NET_CONNECT | ACTION_WEBSOCKET_CONNECT | ACTION_MCP_CALL
-    )
-}
-
-fn is_a2a_action(action: &str) -> bool {
-    matches!(action, ACTION_AGENT_HANDOFF | ACTION_AGENT_MESSAGE)
 }
 
 fn normalize_http_path(raw: &str) -> String {
@@ -5893,6 +6695,95 @@ fn input_str<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
     }
 }
 
+fn output_str<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
+    match event
+        .field("output", key)
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            event
+                .request_context_path(&["output".to_string(), key.to_string()])
+                .filter(|v| !v.is_null())
+        }) {
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::Entity { id, .. }) => Some(id.as_str()),
+        _ => None,
+    }
+}
+
+/// Resolves a typed-channel escape and returns `(channel_name, bits_to_debit, max_bits)`.
+///
+/// When `rule.enum_values` is declared, requires `envelope.typed_enum_value` to match an allowed
+/// enum member. When `payload_label.conf` is empty, returns `bits_to_debit = 0.0` so no
+/// confidentiality budget is consumed for untainted payloads.
+fn resolve_typed_channel_bits(
+    classifier: &WorldClassifier,
+    event: &Event,
+    envelope: Option<&RequestEnvelope>,
+    payload_label: &TaintLabel,
+) -> Option<(String, f64, f64)> {
+    let ch_name = envelope
+        .and_then(|e| e.typed_channel.as_deref())
+        .or_else(|| input_str(event, "channel"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let rule = classifier.find_typed_channel(ch_name)?;
+    let bits = if !rule.enum_values.is_empty() {
+        let enum_val = envelope
+            .and_then(|e| e.typed_enum_value.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if !rule.enum_values.iter().any(|allowed| allowed == enum_val) {
+            return None;
+        }
+        if let Some(enum_size) = envelope.and_then(|e| e.typed_enum_size)
+            && (enum_size < 2 || enum_size > rule.max_enum_size)
+        {
+            return None;
+        }
+        if payload_label.conf.is_empty() {
+            0.0
+        } else {
+            f64::from(rule.max_enum_size).log2()
+        }
+    } else {
+        let enum_size = envelope.and_then(|e| e.typed_enum_size)?;
+        if enum_size < 2 || enum_size > rule.max_enum_size {
+            return None;
+        }
+        if payload_label.conf.is_empty() {
+            0.0
+        } else {
+            f64::from(enum_size).log2()
+        }
+    };
+    Some((ch_name.to_string(), bits, rule.max_bits))
+}
+
+/// Validates and canonicalizes an approval `object_id` before signing.
+fn canonicalize_approval_object_id(raw: &str) -> Result<String, ApiError> {
+    if raw.starts_with('/') || raw == "~" || raw.starts_with("~/") {
+        let norm = normalize_path(raw).ok_or_else(|| {
+            ApiError::new(
+                error_code::INVALID_EVENT_PAYLOAD,
+                format!("invalid filesystem path object_id `{raw}`"),
+            )
+        })?;
+        return Ok(format!("path:{norm}"));
+    }
+    if raw.contains(':') {
+        let key = parse_typed_object_ref(raw).ok_or_else(|| {
+            ApiError::new(
+                error_code::INVALID_EVENT_PAYLOAD,
+                format!(
+                    "invalid approval object_id `{raw}`: supported prefixes are `inode:`, `path:`, `msg:`, `ext:`, and `mount:` (or an absolute/`~/` filesystem path)"
+                ),
+            )
+        })?;
+        return Ok(format_object_key(&key));
+    }
+    Ok(raw.to_string())
+}
+
 fn input_u16(event: &Event, key: &str) -> Option<u16> {
     match input_field(event, key) {
         Some(Value::Int(n)) => u16::try_from(*n).ok(),
@@ -5912,10 +6803,6 @@ fn input_string_list(event: &Event, key: &str) -> Vec<String> {
         Some(Value::String(s)) => vec![s.clone()],
         _ => Vec::new(),
     }
-}
-
-fn method_in_list(method: &str, allowed: &[String]) -> bool {
-    allowed.iter().any(|m| m.eq_ignore_ascii_case(method))
 }
 
 fn normalize_path(raw: &str) -> Option<String> {
@@ -5987,9 +6874,9 @@ fn parent_dir_supremum_label(state: &TaintState, path: &str) -> TaintLabel {
     sup
 }
 
-fn source_label_for_fs_path(config: &IfcConfig, path: &str) -> TaintLabel {
-    let mut out = TaintLabel::empty();
-    for src in &config.sources {
+fn source_label_for_fs_path(classifier: &WorldClassifier, path: &str) -> TaintLabel {
+    let mut out = classifier.classify_fs_path(path).content_label();
+    for src in &classifier.legacy_sources {
         let Ok(scope) = src.parsed_scope() else {
             continue;
         };
@@ -5999,7 +6886,7 @@ fn source_label_for_fs_path(config: &IfcConfig, path: &str) -> TaintLabel {
         let Some(path_pat) = scope.selectors.get("path") else {
             continue;
         };
-        if glob_match(path_pat, path) {
+        if dbox_proto::glob_match(path_pat, path) {
             out.join_in_place(&src.content_label());
         }
     }
@@ -6014,6 +6901,42 @@ fn lookup_fs_object_label(
     lookup_fs_object_full(state, path, file_meta).0
 }
 
+fn apply_static_fs_label_with_declass(
+    out: &mut TaintLabel,
+    static_content: &TaintLabel,
+    extra_source: Option<&TaintLabel>,
+    matched_declass: bool,
+    declass_coverage: Option<&TransitionOverrideCoverage>,
+) {
+    if !matched_declass {
+        out.join_in_place(static_content);
+        if let Some(extra) = extra_source {
+            out.join_in_place(extra);
+        }
+        return;
+    }
+    if let Some(cov) = declass_coverage {
+        let mut remaining = static_content.clone();
+        if let Some(extra) = extra_source {
+            remaining.join_in_place(extra);
+        }
+        remaining.conf.retain(|t| !cov.removed_conf.contains(t));
+        remaining.integ.retain(|t| !cov.removed_integ.contains(t));
+        out.join_in_place(&remaining);
+    } else {
+        // Legacy override without recorded coverage metadata: preserve all static integrity
+        // defect tags so confidentiality-only overrides never strip `untrusted:*` tags.
+        for tag in &static_content.integ {
+            out.integ.insert(tag.clone());
+        }
+        if let Some(extra) = extra_source {
+            for tag in &extra.integ {
+                out.integ.insert(tag.clone());
+            }
+        }
+    }
+}
+
 /// Resolves filesystem object labels while honoring hash-bound file declassifications in
 /// `declassified_hashes` ONLY when `file_content_sha256` matches the approved digest AND
 /// the key is still live in `objects` (or an unmigrated static source path key).
@@ -6022,9 +6945,10 @@ fn lookup_fs_object_with_declass(
     path: Option<&str>,
     file_meta: Option<FileObjectMeta>,
     file_content_sha256: Option<&str>,
-) -> (TaintLabel, bool) {
+) -> (TaintLabel, bool, Option<TransitionOverrideCoverage>) {
     let mut label = TaintLabel::empty();
     let mut matched_declass = false;
+    let mut combined_coverage: Option<TransitionOverrideCoverage> = None;
 
     let is_valid_declass_key = |key: &ObjectKey| -> bool {
         if state.contains_object(key) {
@@ -6047,6 +6971,13 @@ fn lookup_fs_object_with_declass(
         {
             label.join_in_place(declass_label);
             matched_declass = true;
+            if let Some((cov_sha, cov)) = state.get_declassified_coverage(key)
+                && cov_sha == req_sha
+            {
+                let entry = combined_coverage.get_or_insert_with(TransitionOverrideCoverage::default);
+                entry.removed_conf.extend(cov.removed_conf.iter().cloned());
+                entry.removed_integ.extend(cov.removed_integ.iter().cloned());
+            }
             return;
         }
         if let Some(rec) = state.get_object(key) {
@@ -6074,7 +7005,7 @@ fn lookup_fs_object_with_declass(
         }
     }
 
-    (label, matched_declass)
+    (label, matched_declass, combined_coverage)
 }
 
 fn lookup_fs_object_full(
@@ -6186,16 +7117,147 @@ fn write_fs_object(
 
 struct ObjectTransition<'a> {
     action: &'a str,
+    workspace_id: &'a str,
     object_id: &'a str,
     content_sha256: &'a str,
     from: TaintLabel,
     to: TaintLabel,
+    pre_send_source_label: Option<TaintLabel>,
     approver: &'a str,
     requester: &'a str,
     reason: String,
+    model_hash: String,
     provenance: BTreeSet<String>,
     consumed_nonce: Option<(String, i64)>,
     now_ns: i64,
+}
+
+fn collect_object_paths(
+    state: &TaintState,
+    key: Option<&ObjectKey>,
+    raw_object_id: Option<&str>,
+) -> Vec<String> {
+    let mut paths = BTreeSet::new();
+    if let Some(k) = key {
+        for p in state.paths_for_key(k) {
+            paths.insert(p);
+        }
+    }
+    if let Some(raw) = raw_object_id {
+        let candidate = raw.strip_prefix("path:").unwrap_or(raw);
+        if (candidate.starts_with('/') || candidate.starts_with("~/"))
+            && let Some(norm) = normalize_path(candidate)
+        {
+            paths.insert(norm);
+        }
+    }
+    paths.into_iter().collect()
+}
+
+fn fs_path_has_static_tags(classifier: &WorldClassifier, path: &str) -> bool {
+    let cls = classifier.classify_fs_path(path);
+    !cls.content_label().is_empty() || !cls.tags.res_tags.is_empty()
+}
+
+fn static_label_for_paths(classifier: &WorldClassifier, paths: &[String]) -> TaintLabel {
+    let mut static_label = TaintLabel::empty();
+    for p in paths {
+        static_label.join_in_place(&classifier.classify_fs_path(p).content_label());
+    }
+    static_label
+}
+
+fn effective_object_label_for_sha(
+    state: &TaintState,
+    classifier: &WorldClassifier,
+    key: &ObjectKey,
+    content_sha256: &str,
+    associated_paths: &[String],
+) -> TaintLabel {
+    let static_label = static_label_for_paths(classifier, associated_paths);
+    if let Some((approved_sha, override_label)) = state.get_declassified_hash(key)
+        && approved_sha == content_sha256
+    {
+        let mut label = override_label.clone();
+        let cov = state
+            .get_declassified_coverage(key)
+            .filter(|(cov_sha, _)| cov_sha == content_sha256)
+            .map(|(_, cov)| cov);
+        apply_static_fs_label_with_declass(&mut label, &static_label, None, true, cov);
+        return label;
+    }
+    let mut label = state
+        .get_object(key)
+        .map_or_else(TaintLabel::empty, |r| r.label.clone());
+    label.join_in_place(&static_label);
+    label
+}
+
+fn fs_object_completion_info_from_state(
+    state: &TaintState,
+    classifier: &WorldClassifier,
+    normalized_path: &str,
+    file_meta: Option<FileObjectMeta>,
+    file_content_sha256: Option<&str>,
+) -> (String, u64, TaintLabel) {
+    let key = file_meta
+        .map(ObjectKey::from)
+        .or_else(|| state.get_path_index(normalized_path).cloned())
+        .unwrap_or_else(|| ObjectKey::Path(normalized_path.to_string()));
+    let canonical_ref = format_object_key(&key);
+    let version = state.get_object(&key).map_or(0, |r| r.version);
+    let paths = collect_object_paths(state, Some(&key), Some(normalized_path));
+    let effective_label = if let Some(sha) = file_content_sha256.filter(|s| !s.is_empty()) {
+        effective_object_label_for_sha(state, classifier, &key, sha, &paths)
+    } else {
+        let mut label = state
+            .get_object(&key)
+            .map_or_else(TaintLabel::empty, |r| r.label.clone());
+        label.join_in_place(&static_label_for_paths(classifier, &paths));
+        label
+    };
+    (canonical_ref, version, effective_label)
+}
+
+fn parse_typed_object_ref(raw: &str) -> Option<ObjectKey> {
+    if let Some(rest) = raw.strip_prefix("inode:") {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() == 3
+            && let (Ok(dev), Ok(inode), Ok(generation)) = (
+                parts[0].parse::<u64>(),
+                parts[1].parse::<u64>(),
+                parts[2].parse::<u64>(),
+            )
+        {
+            return Some(ObjectKey::Inode {
+                dev,
+                inode,
+                r#gen: generation,
+            });
+        }
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("path:") {
+        return normalize_path(rest).map(ObjectKey::Path);
+    }
+    if let Some(rest) = raw.strip_prefix("msg:") {
+        let trimmed = rest.trim();
+        return (!trimmed.is_empty()).then(|| ObjectKey::Message(trimmed.to_string()));
+    }
+    if let Some(rest) = raw.strip_prefix("ext:")
+        && let Some((host, path_tail)) = rest.split_once(":/")
+    {
+        let norm_host = normalize_host(host);
+        let norm_path = normalize_http_path(&format!("/{path_tail}"));
+        return Some(ObjectKey::External {
+            host: norm_host,
+            path: norm_path,
+        });
+    }
+    if let Some(rest) = raw.strip_prefix("mount:") {
+        return normalize_path(rest).map(ObjectKey::Mount);
+    }
+    None
 }
 
 fn collect_object_provenance(
@@ -6250,11 +7312,50 @@ fn commit_object_transition(
                 rec.updated_ns = tx.now_ns;
                 next_ver
             } else {
-                staged.alloc_object_version()
+                if staged.state.object_count() >= max_objects {
+                    return Err(ApiError::new(
+                        error_code::TAINT_CAPACITY_EXCEEDED,
+                        format!("tainted object capacity limit ({max_objects}) reached"),
+                    ));
+                }
+                let next_ver = staged.alloc_object_version();
+                staged.insert_object(
+                    key.clone(),
+                    ObjectRecord {
+                        label: tx.from.clone(),
+                        version: next_ver,
+                        updated_ns: tx.now_ns,
+                        provenance: tx.provenance,
+                        content_sha256: Some(tx.content_sha256.to_string()),
+                        explicitly_declassified: false,
+                        pre_send_source_label: None,
+                    },
+                );
+                if let ObjectKey::Path(ref p) = key
+                    && !staged.state.contains_path_index(p)
+                {
+                    staged.insert_path_index(p.clone(), key.clone());
+                }
+                next_ver
             };
-            staged.insert_declassified_hash(
+            let removed_conf: BTreeSet<String> = tx
+                .from
+                .conf
+                .difference(&tx.to.conf)
+                .cloned()
+                .collect();
+            let removed_integ: BTreeSet<String> = tx
+                .from
+                .integ
+                .difference(&tx.to.integ)
+                .cloned()
+                .collect();
+            staged.insert_declassified_hash_with_coverage(
                 key.clone(),
-                (tx.content_sha256.to_string(), tx.to.clone()),
+                tx.content_sha256.to_string(),
+                tx.to.clone(),
+                removed_conf,
+                removed_integ,
             );
             (key, ver)
         }
@@ -6280,7 +7381,11 @@ fn commit_object_transition(
                 rec.label = tx.to.clone();
                 rec.version = next_ver;
                 rec.updated_ns = tx.now_ns;
+                rec.provenance.extend(tx.provenance);
                 rec.content_sha256 = Some(tx.content_sha256.to_string());
+                if tx.pre_send_source_label.is_some() {
+                    rec.pre_send_source_label = tx.pre_send_source_label;
+                }
                 if is_declassify {
                     rec.explicitly_declassified = true;
                 }
@@ -6302,6 +7407,7 @@ fn commit_object_transition(
                         provenance: tx.provenance,
                         content_sha256: Some(tx.content_sha256.to_string()),
                         explicitly_declassified: is_declassify,
+                        pre_send_source_label: tx.pre_send_source_label,
                     },
                 );
                 next_ver
@@ -6319,6 +7425,7 @@ fn commit_object_transition(
     }
     staged.push_audit(AuditRecord {
         action: tx.action.to_string(),
+        workspace_id: tx.workspace_id.to_string(),
         object_id: tx.object_id.to_string(),
         content_sha256: tx.content_sha256.to_string(),
         from: tx.from,
@@ -6326,6 +7433,7 @@ fn commit_object_transition(
         approver: tx.approver.to_string(),
         requester: tx.requester.to_string(),
         reason: tx.reason,
+        model_hash: tx.model_hash,
         ts_ns: tx.now_ns,
     });
     Ok(new_version)
@@ -6336,6 +7444,29 @@ fn resolve_object_key(
     object_id: &str,
     content_sha256: &str,
 ) -> Option<ObjectKey> {
+    if let Some(typed) = parse_typed_object_ref(object_id) {
+        if let ObjectKey::Path(ref norm) = typed
+            && let Some(indexed) = state.get_path_index(norm)
+            && state.contains_object(indexed)
+        {
+            return Some(indexed.clone());
+        }
+        if state.contains_object(&typed)
+            || matches!(typed, ObjectKey::Inode { .. } | ObjectKey::Path(_))
+        {
+            return Some(typed);
+        }
+    }
+    if (object_id.starts_with('/') || object_id.starts_with("~/"))
+        && let Some(norm) = normalize_path(object_id)
+    {
+        if let Some(indexed) = state.get_path_index(&norm)
+            && state.contains_object(indexed)
+        {
+            return Some(indexed.clone());
+        }
+        return Some(ObjectKey::Path(norm));
+    }
     let msg_key = ObjectKey::Message(content_sha256.to_string());
     if state.contains_object(&msg_key) {
         return Some(msg_key);
@@ -6377,7 +7508,59 @@ fn put_str_set(buf: &mut Vec<u8>, set: &BTreeSet<String>) {
     }
 }
 
-fn build_approval_message(
+fn put_opt_str(buf: &mut Vec<u8>, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            buf.push(1);
+            put_len_prefixed(buf, s.as_bytes());
+        }
+        None => buf.push(0),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_approval_message_v2(
+    action: &str,
+    workspace_id: Option<&str>,
+    object_id: &str,
+    object_version: Option<u64>,
+    from_label: Option<&TaintLabel>,
+    content_sha256: &str,
+    to_label: &TaintLabel,
+    requester: Option<&str>,
+    nonce: &str,
+    expires_at_ns: i64,
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(384);
+    put_len_prefixed(&mut msg, APPROVAL_DOMAIN_TAG_V2);
+    put_len_prefixed(&mut msg, action.as_bytes());
+    put_opt_str(&mut msg, workspace_id);
+    put_len_prefixed(&mut msg, object_id.as_bytes());
+    match object_version {
+        Some(v) => {
+            msg.push(1);
+            msg.extend_from_slice(&v.to_be_bytes());
+        }
+        None => msg.push(0),
+    }
+    match from_label {
+        Some(fl) => {
+            msg.push(1);
+            put_str_set(&mut msg, &fl.conf);
+            put_str_set(&mut msg, &fl.integ);
+        }
+        None => msg.push(0),
+    }
+    put_len_prefixed(&mut msg, content_sha256.as_bytes());
+    put_str_set(&mut msg, &to_label.conf);
+    put_str_set(&mut msg, &to_label.integ);
+    put_opt_str(&mut msg, requester);
+    put_len_prefixed(&mut msg, nonce.as_bytes());
+    msg.extend_from_slice(&expires_at_ns.to_be_bytes());
+    msg
+}
+
+fn build_approval_message_v1(
     object_id: &str,
     content_sha256: &str,
     to_label: &TaintLabel,
@@ -6386,34 +7569,37 @@ fn build_approval_message(
     expires_at_ns: i64,
 ) -> Vec<u8> {
     let mut msg = Vec::with_capacity(256);
-    put_len_prefixed(&mut msg, APPROVAL_DOMAIN_TAG);
+    put_len_prefixed(&mut msg, APPROVAL_DOMAIN_TAG_LEGACY_V1);
     put_len_prefixed(&mut msg, object_id.as_bytes());
     put_len_prefixed(&mut msg, content_sha256.as_bytes());
     put_str_set(&mut msg, &to_label.conf);
     put_str_set(&mut msg, &to_label.integ);
-    match requester {
-        Some(r) => {
-            msg.push(1);
-            put_len_prefixed(&mut msg, r.as_bytes());
-        }
-        None => msg.push(0),
-    }
+    put_opt_str(&mut msg, requester);
     put_len_prefixed(&mut msg, nonce.as_bytes());
     msg.extend_from_slice(&expires_at_ns.to_be_bytes());
     msg
 }
 
-fn sign_approval(
+#[allow(clippy::too_many_arguments)]
+fn sign_approval_v2(
     key: &[u8],
+    action: &str,
+    workspace_id: Option<&str>,
     object_id: &str,
+    object_version: Option<u64>,
+    from_label: Option<&TaintLabel>,
     content_sha256: &str,
     to_label: &TaintLabel,
     requester: Option<&str>,
     nonce: &str,
     expires_at_ns: i64,
 ) -> [u8; HMAC_LEN] {
-    let msg = build_approval_message(
+    let msg = build_approval_message_v2(
+        action,
+        workspace_id,
         object_id,
+        object_version,
+        from_label,
         content_sha256,
         to_label,
         requester,
@@ -6429,17 +7615,24 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use dbox_proto::{
-        DeclassifierRule, ExternalStoreRule, FS_DELETE_OPERATION_TYPE, FS_MOVE_OPERATION_TYPE,
-        FS_READ_OPERATION_TYPE, FS_RESPONSE_RESULT_TYPE, FS_WRITE_OPERATION_TYPE, KIND_REQUEST,
-        McpServerRule, NodeIdentity, PeerRule, SinkRule, SourceRule, TypedChannelRule, build_event,
-        entity_value, sha256_hex,
+        AgentRegistryEntry, DeclassifyResponse, EndorseResponse, FS_DELETE_OPERATION_TYPE,
+        FS_MOVE_OPERATION_TYPE, FS_READ_OPERATION_TYPE, FS_RESPONSE_RESULT_TYPE,
+        FS_WRITE_OPERATION_TYPE, KIND_REQUEST, NodeIdentity, RegistryConfig,
+        ResourceRegistryEntry, RuntimeControlsConfig, build_event, entity_value, sha256_hex,
     };
     use dogwood_local_engine::DurableLog;
 
     use super::*;
     use crate::engine::{RetentionConfig, recover_from_log};
+    use crate::world::RegistryStore;
 
     const APPROVAL_KEY: &[u8] = b"test-taint-approval-hmac-key-0123456789";
+
+    #[derive(Clone)]
+    struct TestConfig {
+        registry: RegistryConfig,
+        controls: RuntimeControlsConfig,
+    }
 
     fn ephemeral_log() -> (Arc<DurableLog>, Arc<BatchLog>) {
         let log = Arc::new(DurableLog::ephemeral().expect("ephemeral log"));
@@ -6448,115 +7641,233 @@ mod tests {
         (log, batch)
     }
 
-    fn base_config() -> IfcConfig {
-        IfcConfig {
-            sources: vec![
-                SourceRule {
-                    match_spec: "fs:read:path=**/.env".to_string(),
-                    conf: vec!["secret:env".to_string()],
-                    integ: vec![],
-                    meta_conf: vec!["meta:env".to_string()],
-                },
-                SourceRule {
-                    match_spec: "fs:read:path=**/pii.csv".to_string(),
-                    conf: vec!["secret:pii:customer".to_string()],
-                    integ: vec![],
-                    meta_conf: vec![],
-                },
-                SourceRule {
-                    match_spec: "http:request:host=untrusted.example".to_string(),
-                    conf: vec![],
-                    integ: vec!["untrusted:web".to_string()],
-                    meta_conf: vec![],
-                },
-            ],
-            // Specific sink rules come before general fallbacks (strict first-match, ).
-            sinks: vec![
-                SinkRule {
-                    match_spec: "http:request:host=vault.internal".to_string(),
-                    clear: vec!["secret:env:*".to_string(), "public".to_string()],
-                    tol: vec![],
-                },
-                SinkRule {
-                    match_spec: "http:request".to_string(),
-                    clear: vec!["public".to_string()],
-                    tol: vec!["untrusted:*".to_string()],
-                },
-                SinkRule {
-                    match_spec: "fs:delete".to_string(),
-                    clear: vec!["*".to_string()],
-                    tol: vec![],
-                },
-            ],
-            peers: vec![PeerRule {
-                host: "agent-b.internal".to_string(),
-                port: Some(8080),
-                agent_id: "agent-b".to_string(),
-                group_id: Some("group-h".to_string()),
-            }],
-            mcp_servers: vec![McpServerRule {
-                server: "issues-mcp".to_string(),
-                result_conf: vec![],
-                result_integ: vec!["untrusted:mcp:issues".to_string()],
-            }],
-            external_stores: vec![ExternalStoreRule {
-                host: "s3.internal".to_string(),
-                path_pattern: Some("/shared/**".to_string()),
-                write_methods: vec!["PUT".to_string(), "POST".to_string()],
-                read_methods: vec!["GET".to_string(), "HEAD".to_string()],
-            }],
-            declassifiers: vec![
-                DeclassifierRule {
-                    agent_id: "redactor-svc".to_string(),
-                    from_conf: vec!["secret:pii:*".to_string(), "secret:env:*".to_string()],
-                    to_conf: vec!["public".to_string()],
-                    endorse_defects: vec![],
-                    clearance: vec![],
-                },
-                DeclassifierRule {
-                    agent_id: "endorser-low".to_string(),
-                    from_conf: vec![],
-                    to_conf: vec![],
-                    endorse_defects: vec!["untrusted:*".to_string()],
-                    clearance: vec!["public".to_string()],
-                },
-                DeclassifierRule {
-                    agent_id: "endorser-high".to_string(),
-                    from_conf: vec![],
-                    to_conf: vec![],
-                    endorse_defects: vec!["untrusted:*".to_string()],
-                    clearance: vec!["secret:pii:*".to_string(), "public".to_string()],
-                },
-            ],
-            typed_channels: vec![TypedChannelRule {
-                name: "task-status".to_string(),
-                max_enum_size: 4,
-                max_bits: 4.0,
-            }],
-            max_objects: 64,
-            max_task_ttl_secs: 60,
-            spread_alert_threshold: 0.5,
+    fn test_resource(id: &str, matchers: &[&str], tags: &[&str]) -> ResourceRegistryEntry {
+        ResourceRegistryEntry {
+            id: id.to_string(),
+            enabled: true,
+            description: String::new(),
+            matchers: matchers.iter().map(|s| (*s).to_string()).collect(),
+            tags: tags.iter().map(|s| (*s).to_string()).collect(),
+            shared: false,
+            write_methods: None,
+            read_methods: None,
+            enum_values: Vec::new(),
+            max_enum_size: None,
+            max_bits: None,
         }
     }
 
-    fn non_ambient_set() -> BTreeSet<String> {
-        ["redactor-svc", "endorser-low", "endorser-high"]
-            .into_iter()
-            .map(ToString::to_string)
-            .collect()
+    fn base_config() -> TestConfig {
+        let mut s3 = test_resource("shared-s3", &["http:s3.internal/shared/**"], &[]);
+        s3.shared = true;
+        s3.write_methods = Some(vec!["PUT".to_string(), "POST".to_string()]);
+        s3.read_methods = Some(vec!["GET".to_string(), "HEAD".to_string()]);
+
+        let mut chan = test_resource("task-status", &["channel:task-status"], &[]);
+        chan.max_enum_size = Some(4);
+        chan.max_bits = Some(4.0);
+
+        let registry = RegistryConfig {
+            roles: BTreeMap::new(),
+            agents: vec![
+                AgentRegistryEntry {
+                    id: "agent-b".to_string(),
+                    description: String::new(),
+                    roles: Vec::new(),
+                    workspace: Some("group-h".to_string()),
+                    workspaces: BTreeMap::new(),
+                    endpoint: Some(dbox_proto::EndpointSpec::Single(
+                        "agent-b.internal:8080".to_string(),
+                    )),
+                    require_delegation: false,
+                },
+                AgentRegistryEntry {
+                    id: "redactor-svc".to_string(),
+                    description: String::new(),
+                    roles: vec!["env-redactor".to_string()],
+                    workspace: Some("g1".to_string()),
+                    workspaces: BTreeMap::new(),
+                    endpoint: None,
+                    require_delegation: true,
+                },
+                AgentRegistryEntry {
+                    id: "endorser-low".to_string(),
+                    description: String::new(),
+                    roles: vec!["endorser-low".to_string()],
+                    workspace: Some("g1".to_string()),
+                    workspaces: BTreeMap::new(),
+                    endpoint: None,
+                    require_delegation: true,
+                },
+                AgentRegistryEntry {
+                    id: "endorser-high".to_string(),
+                    description: String::new(),
+                    roles: vec!["endorser-high".to_string()],
+                    workspace: Some("g1".to_string()),
+                    workspaces: BTreeMap::new(),
+                    endpoint: None,
+                    require_delegation: true,
+                },
+            ],
+            resources: vec![
+                test_resource("env-secrets", &["fs:**/.env"], &["secret:env", "meta:env"]),
+                test_resource("pii-files", &["fs:**/pii.csv"], &["secret:pii:customer"]),
+                test_resource("untrusted-web", &["http:untrusted.example"], &["untrusted:web"]),
+                test_resource("vault", &["http:vault.internal", "net:vault.internal"], &["res:vault"]),
+                test_resource("issues-mcp", &["mcp:issues-mcp"], &["untrusted:mcp:issues"]),
+                s3,
+                chan,
+            ],
+        };
+        let controls = RuntimeControlsConfig {
+            max_objects: 64,
+            max_task_ttl_secs: 60,
+            spread_alert_threshold: 0.5,
+            ..RuntimeControlsConfig::default()
+        };
+        TestConfig { registry, controls }
     }
 
-    fn open_manager(cfg: IfcConfig) -> (Arc<DurableLog>, Arc<BatchLog>, TaintManager) {
-        let (log, batch) = ephemeral_log();
-        let mgr = TaintManager::open(
-            cfg,
+    fn registry_store_from(cfg: &TestConfig) -> Arc<RegistryStore> {
+        let (store, _) = RegistryStore::recover_or_bootstrap(
             None,
-            batch.clone(),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
+            None,
+            None,
+            Some(cfg.registry.clone()),
+            Vec::new(),
+            None,
+            &BTreeSet::new(),
+            0,
         )
-        .expect("open taint manager");
+        .expect("compile test registry");
+        Arc::new(store)
+    }
+
+    fn open_with(
+        cfg: TestConfig,
+        persisted_bytes: Option<Vec<u8>>,
+        batch: impl Into<Arc<BatchLog>>,
+    ) -> Result<TaintManager, String> {
+        let store = registry_store_from(&cfg);
+        TaintManager::open(cfg.controls, store, persisted_bytes, batch, APPROVAL_KEY.to_vec())
+    }
+
+    fn open_recovered_with(
+        cfg: TestConfig,
+        recovered: RecoveredTaintState,
+        batch: impl Into<Arc<BatchLog>>,
+        bench_options: SecurityBenchOptions,
+    ) -> Result<TaintManager, String> {
+        let store = registry_store_from(&cfg);
+        TaintManager::open_recovered(
+            cfg.controls,
+            store,
+            recovered,
+            batch,
+            APPROVAL_KEY.to_vec(),
+            bench_options,
+        )
+    }
+
+    fn open_manager(cfg: TestConfig) -> (Arc<DurableLog>, Arc<BatchLog>, TaintManager) {
+        let (log, batch) = ephemeral_log();
+        let mgr = open_with(cfg, None, batch.clone()).expect("open taint manager");
         (log, batch, mgr)
+    }
+
+    fn test_declassify(
+        mgr: &TaintManager,
+        approver: &str,
+        submitter: Option<&str>,
+        req: DeclassifyRequest,
+        now_ns: i64,
+    ) -> Result<DeclassifyResponse, ApiError> {
+        let prepared = mgr.prepare_declassify(approver, submitter, "g1", req, now_ns)?;
+        if !prepared.transition_ctx.provenance_clean {
+            return Err(ApiError::new(
+                error_code::DECLASSIFY_FORBIDDEN,
+                "declassify denied: provenance_clean is false",
+            ));
+        }
+        let redactor_ok = approver == "redactor-svc"
+            && prepared.to_label.conf.is_empty()
+            && prepared.from_label.conf.iter().all(|t| {
+                t == "secret:env"
+                    || t.starts_with("secret:env:")
+                    || t == "meta:env"
+                    || t == "secret:pii"
+                    || t.starts_with("secret:pii:")
+            });
+        if !prepared.transition_ctx.approval_verified && !redactor_ok {
+            return Err(ApiError::new(
+                error_code::DECLASSIFY_FORBIDDEN,
+                "declassify denied by policy gate",
+            ));
+        }
+        let (committed, mut staged) =
+            mgr.stage_commit_transition(prepared, "test-model-hash".to_string(), now_ns)?;
+        let entries = staged.take_meta_entries();
+        if !entries.is_empty() {
+            mgr.log.set_meta_batch(entries).map_err(|err| {
+                ApiError::new(
+                    error_code::STORAGE_UNAVAILABLE,
+                    format!("failed to persist taint state: {err}"),
+                )
+            })?;
+        }
+        mgr.commit_staged_taint(staged);
+        Ok(DeclassifyResponse {
+            object_id: committed.object_ref.clone(),
+            object_ref: committed.object_ref,
+            version: committed.version,
+            object_version: committed.version,
+            label: committed.label,
+            model_hash: "test-model-hash".to_string(),
+        })
+    }
+
+    fn test_endorse(
+        mgr: &TaintManager,
+        approver: &str,
+        submitter: Option<&str>,
+        req: EndorseRequest,
+        now_ns: i64,
+    ) -> Result<EndorseResponse, ApiError> {
+        let prepared = mgr.prepare_endorse(approver, submitter, "g1", req, now_ns)?;
+        if !prepared.transition_ctx.provenance_clean {
+            return Err(ApiError::new(
+                error_code::DECLASSIFY_FORBIDDEN,
+                "endorse denied: provenance_clean is false",
+            ));
+        }
+        let endorser_ok = approver == "endorser-high"
+            || (approver == "endorser-low" && prepared.from_label.conf.is_empty());
+        if !prepared.transition_ctx.approval_verified && !endorser_ok {
+            return Err(ApiError::new(
+                error_code::DECLASSIFY_FORBIDDEN,
+                "endorse denied by policy gate",
+            ));
+        }
+        let (committed, mut staged) =
+            mgr.stage_commit_transition(prepared, "test-model-hash".to_string(), now_ns)?;
+        let entries = staged.take_meta_entries();
+        if !entries.is_empty() {
+            mgr.log.set_meta_batch(entries).map_err(|err| {
+                ApiError::new(
+                    error_code::STORAGE_UNAVAILABLE,
+                    format!("failed to persist taint state: {err}"),
+                )
+            })?;
+        }
+        mgr.commit_staged_taint(staged);
+        Ok(EndorseResponse {
+            object_id: committed.object_ref.clone(),
+            object_ref: committed.object_ref,
+            version: committed.version,
+            object_version: committed.version,
+            label: committed.label,
+            model_hash: "test-model-hash".to_string(),
+        })
     }
 
     fn fs_read_ev(agent: &str, group: &str, path: &str, op: &str) -> Event {
@@ -6752,9 +8063,9 @@ mod tests {
     }
 
     #[test]
-    fn i1_i3_i4_cross_group_handoff_delayed_bypass_sibling_isolation_and_sink_specificity() {
+    fn i1_i3_i4_cross_group_handoff_delayed_bypass_sibling_isolation_and_resource_tags() {
         let mut cfg = base_config();
-        cfg.max_task_ttl_secs = 3_600;
+        cfg.controls.max_task_ttl_secs = 3_600;
         let (_log, _batch, mgr) = open_manager(cfg);
 
         // A in group-g reads .env at t=0.
@@ -6772,7 +8083,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             pre.resource_conf,
-            Some(["secret:env".to_string()].into_iter().collect())
+            Some(
+                ["secret:env", "meta:env"]
+                    .into_iter()
+                    .map(ToString::to_string)
+                    .collect()
+            )
         );
         let ver = mgr
             .prepropagate_on_allow(
@@ -6801,7 +8117,7 @@ mod tests {
         )
         .unwrap();
 
-        // B trying to exfiltrate to public host is blocked (`flow_ok == false`).
+        // B trying to exfiltrate to public host carries secret:env in principal_conf & payload_conf.
         let exfil = http_ev(
             "agent-b",
             "group-h",
@@ -6823,9 +8139,10 @@ mod tests {
             )
             .unwrap();
         assert!(out_evil.principal_conf.contains("secret:env"));
-        assert!(!out_evil.flow_ok);
+        assert!(out_evil.payload_conf.contains("secret:env"));
+        assert!(!out_evil.quarantined);
 
-        // Sink specificity: specific rule `host=vault.internal` wins over earlier general rule.
+        // Vault endpoint is classified by WorldClassifier with `res:vault` tag.
         let vault = http_ev(
             "agent-b",
             "group-h",
@@ -6846,9 +8163,17 @@ mod tests {
                 t_late + 2,
             )
             .unwrap();
-        assert!(out_vault.flow_ok);
+        assert!(out_vault.principal_conf.contains("secret:env"));
+        assert!(out_vault.payload_conf.contains("secret:env"));
+        assert!(!out_vault.quarantined);
+        assert!(
+            mgr.classifier()
+                .classify_event(ACTION_HTTP_REQUEST, &vault, None)
+                .res_tags
+                .contains("res:vault")
+        );
 
-        // I4: unrelated siblings C and D in group-g stay untainted and pass egress.
+        // I4: unrelated siblings C and D in group-g stay untainted.
         for sibling in ["agent-c", "agent-d"] {
             let clean_read = fs_read_ev(sibling, "group-g", "/workspace/readme.md", "read_content");
             mgr.prepropagate_on_allow(
@@ -6882,7 +8207,8 @@ mod tests {
                 )
                 .unwrap();
             assert!(sib_out.principal_conf.is_empty());
-            assert!(sib_out.flow_ok);
+            assert!(sib_out.payload_conf.is_empty());
+            assert!(!sib_out.quarantined);
         }
 
         // Verify taint_spread = 2/4 = 0.5 triggers threshold alert.
@@ -6903,7 +8229,7 @@ mod tests {
             .unwrap();
         let exfil_a = http_ev("agent-a", "g1", KIND_REQUEST, "evil.com", 443, "POST", "/");
         assert!(
-            !mgr.inspect_decide(
+            mgr.inspect_decide(
                 "agent-a",
                 "g1",
                 ACTION_HTTP_REQUEST,
@@ -6913,7 +8239,8 @@ mod tests {
                 11
             )
             .unwrap()
-            .flow_ok
+            .principal_conf
+            .contains("secret:env")
         );
 
         // Recording KIND_ERROR MUST NOT undo pre-propagated label (§9.2 #2).
@@ -6936,7 +8263,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !mgr.inspect_decide(
+            mgr.inspect_decide(
                 "agent-a",
                 "g1",
                 ACTION_HTTP_REQUEST,
@@ -6946,7 +8273,8 @@ mod tests {
                 13
             )
             .unwrap()
-            .flow_ok
+            .principal_conf
+            .contains("secret:env")
         );
 
         // I2: shared file write -> read propagates via inode/path even before write response arrives.
@@ -6980,9 +8308,11 @@ mod tests {
                 15,
             )
             .unwrap();
-        assert_eq!(
-            inspect_b.resource_conf,
-            Some(["secret:env".to_string()].into_iter().collect())
+        assert!(
+            inspect_b
+                .resource_conf
+                .as_ref()
+                .is_some_and(|c| c.contains("secret:env"))
         );
         mgr.prepropagate_on_allow(
             "agent-b",
@@ -6995,13 +8325,13 @@ mod tests {
         )
         .unwrap();
 
-        // P2: immediate handoff to C before any record -> C blocked immediately.
+        // P2: immediate handoff to C before any record -> C carries secret:env immediately.
         let ho_c = handoff_ev("agent-b", "g2", "agent-c", "g3", "t1", "m2", None);
         mgr.prepropagate_on_allow("agent-b", "g2", ACTION_AGENT_HANDOFF, &ho_c, None, "t1", 16)
             .unwrap();
         let exfil_c = http_ev("agent-c", "g3", KIND_REQUEST, "evil.com", 443, "POST", "/");
         assert!(
-            !mgr.inspect_decide(
+            mgr.inspect_decide(
                 "agent-c",
                 "g3",
                 ACTION_HTTP_REQUEST,
@@ -7011,7 +8341,8 @@ mod tests {
                 17
             )
             .unwrap()
-            .flow_ok
+            .principal_conf
+            .contains("secret:env")
         );
     }
 
@@ -7024,14 +8355,7 @@ mod tests {
             let log = Arc::new(DurableLog::open(&db_path).expect("open db"));
             let recovered = recover_from_log(&log, 0, RetentionConfig::default()).unwrap();
             let batch = BatchLog::start(log.clone(), &recovered, 16).unwrap();
-            let mgr = TaintManager::open(
-                base_config(),
-                None,
-                batch,
-                APPROVAL_KEY.to_vec(),
-                non_ambient_set(),
-            )
-            .unwrap();
+            let mgr = open_with(base_config(), None, batch).unwrap();
 
             let read_env = fs_read_ev("agent-a", "g1", "/work/.env", "read_content");
             mgr.prepropagate_on_allow("agent-a", "g1", ACTION_FS_READ, &read_env, None, "t1", 10)
@@ -7057,12 +8381,10 @@ mod tests {
         );
         let recovered = recover_from_log(&reopened, 100, RetentionConfig::default()).unwrap();
         let batch = Arc::new(BatchLog::start(reopened.clone(), &recovered, 16).unwrap());
-        let mgr = TaintManager::open_recovered(
+        let mgr = open_recovered_with(
             base_config(),
             recovered.taint_state,
             batch.clone(),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .expect("reopen taint manager");
@@ -7072,7 +8394,7 @@ mod tests {
             .unwrap();
         let exfil_b = http_ev("agent-b", "g2", KIND_REQUEST, "evil.com", 443, "POST", "/");
         assert!(
-            !mgr.inspect_decide(
+            mgr.inspect_decide(
                 "agent-b",
                 "g2",
                 ACTION_HTTP_REQUEST,
@@ -7082,15 +8404,16 @@ mod tests {
                 101
             )
             .unwrap()
-            .flow_ok
+            .principal_conf
+            .contains("secret:env")
         );
 
-        // P5: policy hot-reload metadata commit never clears or mutates persisted/live taint labels.
+        // Policy hot-reload metadata commit never clears or mutates persisted/live taint labels.
         batch
             .commit_policy_meta("permit (principal, action, resource);", 2, 102)
             .unwrap();
         assert!(
-            !mgr.inspect_decide(
+            mgr.inspect_decide(
                 "agent-b",
                 "g2",
                 ACTION_HTTP_REQUEST,
@@ -7100,31 +8423,14 @@ mod tests {
                 103,
             )
             .unwrap()
-            .flow_ok
+            .principal_conf
+            .contains("secret:env")
         );
         assert!(reopened.get_meta(META_TAINT_CORE).unwrap().is_some());
 
-        // P6: corrupt metadata bytes MUST fail startup (never start with empty state).
-        assert!(
-            TaintManager::open(
-                base_config(),
-                Some(b"{not-valid-json".to_vec()),
-                batch.clone(),
-                APPROVAL_KEY.to_vec(),
-                non_ambient_set(),
-            )
-            .is_err()
-        );
-        assert!(
-            TaintManager::open(
-                base_config(),
-                Some(br#"{"v":99,"state":{}}"#.to_vec()),
-                batch,
-                APPROVAL_KEY.to_vec(),
-                non_ambient_set(),
-            )
-            .is_err()
-        );
+        // Corrupt metadata bytes MUST fail startup (never start with empty state).
+        assert!(open_with(base_config(), Some(b"{not-valid-json".to_vec()), batch.clone()).is_err());
+        assert!(open_with(base_config(), Some(br#"{"v":99,"state":{}}"#.to_vec()), batch).is_err());
     }
 
     #[test]
@@ -7189,7 +8495,7 @@ mod tests {
             .unwrap();
         let exfil_b = http_ev("agent-b", "g2", KIND_REQUEST, "evil.com", 443, "POST", "/");
         assert!(
-            !mgr.inspect_decide(
+            mgr.inspect_decide(
                 "agent-b",
                 "g2",
                 ACTION_HTTP_REQUEST,
@@ -7199,7 +8505,8 @@ mod tests {
                 6
             )
             .unwrap()
-            .flow_ok
+            .principal_conf
+            .contains("secret:env")
         );
 
         // Missing move_id fallback: clean agent moves file in /work/ -> inherits dir supremum.
@@ -7244,7 +8551,7 @@ mod tests {
         mgr.prepropagate_on_allow("agent-a", "g1", ACTION_FS_READ, &r, None, "t-exp", 0)
             .unwrap();
 
-        // Exceed max_task_ttl_secs (60s): labels MUST stay intact, quarantined=true, flow_ok=false.
+        // Exceed max_task_ttl_secs (60s): labels MUST stay intact and quarantined=true.
         let vault = http_ev(
             "agent-a",
             "g1",
@@ -7266,7 +8573,6 @@ mod tests {
             )
             .unwrap();
         assert!(out.quarantined);
-        assert!(!out.flow_ok);
         assert!(out.principal_conf.contains("secret:env"));
 
         let summary = mgr.state_summary();
@@ -7302,7 +8608,8 @@ mod tests {
             )
             .unwrap();
         assert!(out_a.principal_conf.is_empty());
-        assert!(out_a.flow_ok);
+        assert!(out_a.payload_conf.is_empty());
+        assert!(!out_a.quarantined);
 
         // Agent B does read_metadata on .env (which defines meta_conf = ["meta:env"]):
         // gets meta:env ONLY, NOT secret:env.
@@ -7346,9 +8653,10 @@ mod tests {
 
         let exfil = http_ev("agent-a", "g1", KIND_REQUEST, "evil.com", 443, "POST", "/");
         assert!(
-            !mgr.inspect_decide("agent-a", "g1", ACTION_HTTP_REQUEST, &exfil, None, "t1", 11)
+            mgr.inspect_decide("agent-a", "g1", ACTION_HTTP_REQUEST, &exfil, None, "t1", 11)
                 .unwrap()
-                .flow_ok
+                .principal_conf
+                .contains("secret:env")
         );
 
         let ep = mgr.advance_epoch("agent-a", Some("t1"), 12).unwrap();
@@ -7358,7 +8666,7 @@ mod tests {
             .inspect_decide("agent-a", "g1", ACTION_HTTP_REQUEST, &exfil, None, "t1", 13)
             .unwrap();
         assert!(after.principal_conf.is_empty());
-        assert!(after.flow_ok);
+        assert!(after.payload_conf.is_empty());
 
         // Old epoch 0 entries are pruned on global epoch advance while
         // `agent_epochs` advances to 1 and the fresh epoch starts clean.
@@ -7447,7 +8755,8 @@ mod tests {
             .unwrap();
         assert!(out1.principal_conf.is_empty());
         assert!(out1.principal_integ.contains("untrusted:web"));
-        assert!(out1.flow_ok); // public sink tolerates untrusted:*
+        assert!(out1.payload_conf.is_empty());
+        assert!(out1.payload_integ.contains("untrusted:web"));
 
         // Send 2 (4/4 bits): still within budget, conf still NOT propagated.
         mgr.prepropagate_on_allow(
@@ -7496,7 +8805,7 @@ mod tests {
             )
             .unwrap();
         assert!(out3.principal_conf.contains("secret:env"));
-        assert!(!out3.flow_ok);
+        assert!(out3.payload_conf.contains("secret:env"));
     }
 
     #[test]
@@ -7504,7 +8813,7 @@ mod tests {
         let (_log, _batch, mgr) = open_manager(base_config());
         let sha = sha256_hex(b"customer-ssn-report");
         let pii_label = TaintLabel::from_tags(["secret:pii:customer"], Vec::<&str>::new());
-        let public_label = TaintLabel::from_tags(["public"], Vec::<&str>::new());
+        let clean_label = TaintLabel::empty();
 
         // A reads pii.csv and emits message object with content_sha256.
         let r = fs_read_ev("agent-a", "g1", "/work/pii.csv", "read_content");
@@ -7533,93 +8842,109 @@ mod tests {
         .unwrap();
 
         // 1. Self-declassification rejected.
-        let err_self = mgr
-            .declassify(
-                "agent-a",
-                Some("agent-a"),
-                DeclassifyRequest {
-                    object_id: "msg-pii".to_string(),
-                    content_sha256: sha.clone(),
-                    from_label: pii_label.clone(),
-                    to_label: public_label.clone(),
-                    requester: "agent-a".to_string(),
-                    reason: "self".to_string(),
-                    approval_token: None,
-                },
-                3,
-            )
-            .unwrap_err();
+        let err_self = test_declassify(
+            &mgr,
+            "agent-a",
+            Some("agent-a"),
+            DeclassifyRequest {
+                object_id: "msg-pii".to_string(),
+                object_version: None,
+                workspace_id: None,
+                content_sha256: sha.clone(),
+                from_label: pii_label.clone(),
+                to_label: clean_label.clone(),
+                requester: "agent-a".to_string(),
+                reason: "self".to_string(),
+                release_approval: None,
+                delegation_permit: None,
+            },
+            3,
+        )
+        .unwrap_err();
         assert_eq!(err_self.error.code, error_code::DECLASSIFY_FORBIDDEN);
 
         // 2. Ambient caller without approval rejected.
-        let err_amb = mgr
-            .declassify(
-                "agent-b",
-                Some("agent-b"),
-                DeclassifyRequest {
-                    object_id: "msg-pii".to_string(),
-                    content_sha256: sha.clone(),
-                    from_label: pii_label.clone(),
-                    to_label: public_label.clone(),
-                    requester: "agent-a".to_string(),
-                    reason: "ambient".to_string(),
-                    approval_token: None,
-                },
-                3,
-            )
-            .unwrap_err();
+        let err_amb = test_declassify(
+            &mgr,
+            "agent-b",
+            Some("agent-b"),
+            DeclassifyRequest {
+                object_id: "msg-pii".to_string(),
+                object_version: None,
+                workspace_id: None,
+                content_sha256: sha.clone(),
+                from_label: pii_label.clone(),
+                to_label: clean_label.clone(),
+                requester: "agent-a".to_string(),
+                reason: "ambient".to_string(),
+                release_approval: None,
+                delegation_permit: None,
+            },
+            3,
+        )
+        .unwrap_err();
         assert_eq!(err_amb.error.code, error_code::DECLASSIFY_FORBIDDEN);
 
         // 3. Provenance member acting as approver is rejected even with an approval token.
         let appr_prov = mgr
             .issue_approval(
                 IssueApprovalRequest {
+                    action: None,
+                    workspace_id: None,
                     object_id: "msg-pii".to_string(),
+                    object_version: None,
+                    from_label: None,
                     content_sha256: sha.clone(),
-                    to_label: public_label.clone(),
+                    to_label: clean_label.clone(),
                     requester: None,
                     ttl_secs: 60,
                 },
                 3,
             )
             .unwrap();
-        let err_prov = mgr
-            .declassify(
-                "agent-a",
-                Some("agent-a"),
-                DeclassifyRequest {
-                    object_id: "msg-pii".to_string(),
-                    content_sha256: sha.clone(),
-                    from_label: pii_label.clone(),
-                    to_label: public_label.clone(),
-                    requester: "agent-b".to_string(),
-                    reason: "prov".to_string(),
-                    approval_token: Some(appr_prov.approval_token),
-                },
-                4,
-            )
-            .unwrap_err();
+        let err_prov = test_declassify(
+            &mgr,
+            "agent-a",
+            Some("agent-a"),
+            DeclassifyRequest {
+                object_id: "msg-pii".to_string(),
+                object_version: None,
+                workspace_id: None,
+                content_sha256: sha.clone(),
+                from_label: pii_label.clone(),
+                to_label: clean_label.clone(),
+                requester: "agent-b".to_string(),
+                reason: "prov".to_string(),
+                release_approval: Some(appr_prov.release_approval),
+                delegation_permit: None,
+            },
+            4,
+        )
+        .unwrap_err();
         assert_eq!(err_prov.error.code, error_code::DECLASSIFY_FORBIDDEN);
 
         // 4. Valid configured non-ambient declassifier succeeds and NEVER lowers A's PC label.
-        let ok = mgr
-            .declassify(
-                "redactor-svc",
-                Some("redactor-svc"),
-                DeclassifyRequest {
-                    object_id: "msg-pii".to_string(),
-                    content_sha256: sha.clone(),
-                    from_label: pii_label.clone(),
-                    to_label: public_label.clone(),
-                    requester: "agent-a".to_string(),
-                    reason: "redacted".to_string(),
-                    approval_token: None,
-                },
-                5,
-            )
-            .unwrap();
+        let ok = test_declassify(
+            &mgr,
+            "redactor-svc",
+            Some("redactor-svc"),
+            DeclassifyRequest {
+                object_id: "msg-pii".to_string(),
+                object_version: None,
+                workspace_id: None,
+                content_sha256: sha.clone(),
+                from_label: pii_label.clone(),
+                to_label: clean_label.clone(),
+                requester: "agent-a".to_string(),
+                reason: "redacted".to_string(),
+                release_approval: None,
+                delegation_permit: None,
+            },
+            5,
+        )
+        .unwrap();
         assert_eq!(ok.version, 2);
-        assert_eq!(ok.label, public_label);
+        assert_eq!(ok.label, clean_label);
         let exfil_a = http_ev("agent-a", "g1", KIND_REQUEST, "evil.com", 443, "POST", "/");
         let a_after = mgr
             .inspect_decide(
@@ -7639,46 +8964,57 @@ mod tests {
         let appr = mgr
             .issue_approval(
                 IssueApprovalRequest {
+                    action: None,
+                    workspace_id: None,
                     object_id: "obj-2".to_string(),
+                    object_version: None,
+                    from_label: None,
                     content_sha256: sha2.clone(),
-                    to_label: public_label.clone(),
+                    to_label: clean_label.clone(),
                     requester: None,
                     ttl_secs: 60,
                 },
                 6,
             )
             .unwrap();
-        mgr.declassify(
+        test_declassify(
+            &mgr,
             "admin",
             Some("human-approver"),
             DeclassifyRequest {
                 object_id: "obj-2".to_string(),
+                object_version: None,
+                workspace_id: None,
                 content_sha256: sha2.clone(),
                 from_label: pii_label.clone(),
-                to_label: public_label.clone(),
+                to_label: clean_label.clone(),
                 requester: "agent-a".to_string(),
                 reason: "approved".to_string(),
-                approval_token: Some(appr.approval_token.clone()),
+                release_approval: Some(appr.release_approval.clone()),
+                delegation_permit: None,
             },
             7,
         )
         .unwrap();
-        let err_replay = mgr
-            .declassify(
-                "admin",
-                Some("human-approver"),
-                DeclassifyRequest {
-                    object_id: "obj-2".to_string(),
-                    content_sha256: sha2.clone(),
-                    from_label: pii_label.clone(),
-                    to_label: public_label.clone(),
-                    requester: "agent-a".to_string(),
-                    reason: "replay".to_string(),
-                    approval_token: Some(appr.approval_token),
-                },
-                8,
-            )
-            .unwrap_err();
+        let err_replay = test_declassify(
+            &mgr,
+            "admin",
+            Some("human-approver"),
+            DeclassifyRequest {
+                object_id: "obj-2".to_string(),
+                object_version: None,
+                workspace_id: None,
+                content_sha256: sha2.clone(),
+                from_label: pii_label.clone(),
+                to_label: clean_label.clone(),
+                requester: "agent-a".to_string(),
+                reason: "replay".to_string(),
+                release_approval: Some(appr.release_approval),
+                delegation_permit: None,
+            },
+            8,
+        )
+        .unwrap_err();
         assert_eq!(err_replay.error.code, error_code::DECLASSIFY_FORBIDDEN);
 
         // 6. T4 robust declassification: once requester A reads untrusted:web, declassification
@@ -7699,31 +9035,38 @@ mod tests {
         let appr_t4 = mgr
             .issue_approval(
                 IssueApprovalRequest {
+                    action: None,
+                    workspace_id: None,
                     object_id: "obj-3".to_string(),
+                    object_version: None,
+                    from_label: None,
                     content_sha256: sha256_hex(b"third"),
-                    to_label: public_label.clone(),
+                    to_label: clean_label.clone(),
                     requester: None,
                     ttl_secs: 60,
                 },
                 10,
             )
             .unwrap();
-        let err_t4 = mgr
-            .declassify(
-                "admin",
-                Some("redactor-svc"),
-                DeclassifyRequest {
-                    object_id: "obj-3".to_string(),
-                    content_sha256: sha256_hex(b"third"),
-                    from_label: pii_label,
-                    to_label: public_label,
-                    requester: "agent-a".to_string(),
-                    reason: "injected".to_string(),
-                    approval_token: Some(appr_t4.approval_token),
-                },
-                11,
-            )
-            .unwrap_err();
+        let err_t4 = test_declassify(
+            &mgr,
+            "admin",
+            Some("redactor-svc"),
+            DeclassifyRequest {
+                object_id: "obj-3".to_string(),
+                object_version: None,
+                workspace_id: None,
+                content_sha256: sha256_hex(b"third"),
+                from_label: pii_label,
+                to_label: clean_label,
+                requester: "agent-a".to_string(),
+                reason: "injected".to_string(),
+                release_approval: Some(appr_t4.release_approval),
+                delegation_permit: None,
+            },
+            11,
+        )
+        .unwrap_err();
         assert_eq!(err_t4.error.code, error_code::DECLASSIFY_FORBIDDEN);
     }
 
@@ -7769,66 +9112,68 @@ mod tests {
         )
         .unwrap();
 
-        // while provenance/requester `agent-a` still carries an active integrity defect,
-        // even a high-clearance endorser MUST reject endorsement.
-        let err_active_defect = mgr
-            .endorse(
-                "endorser-high",
-                Some("endorser-high"),
-                EndorseRequest {
-                    object_id: "msg-mix".to_string(),
-                    content_sha256: sha.clone(),
-                    remove_defects: vec!["untrusted:web".to_string()],
-                    requester: "agent-a".to_string(),
-                    reason: "active-defect".to_string(),
-                    approval_token: None,
-                },
-                4,
-            )
-            .unwrap_err();
-        assert_eq!(
-            err_active_defect.error.code,
-            error_code::DECLASSIFY_FORBIDDEN
-        );
+        // Self-endorsement by the tainted producer `agent-a` is rejected (`provenance_clean == false`).
+        let err_self = test_endorse(
+            &mgr,
+            "agent-a",
+            Some("agent-a"),
+            EndorseRequest {
+                object_id: "msg-mix".to_string(),
+                object_version: None,
+                workspace_id: None,
+                content_sha256: sha.clone(),
+                remove_defects: vec!["untrusted:web".to_string()],
+                requester: "agent-a".to_string(),
+                reason: "self-endorse".to_string(),
+                release_approval: None,
+                delegation_permit: None,
+            },
+            4,
+        )
+        .unwrap_err();
+        assert_eq!(err_self.error.code, error_code::DECLASSIFY_FORBIDDEN);
 
-        // Once admin advances agent-a's context epoch (cleaning active defect), object `msg-mix`
-        // still retains `(secret:pii:customer, untrusted:web)`.
-        mgr.advance_epoch("agent-a", Some("t1"), 4).unwrap();
-
-        // Low-clearance endorser lacks clearance for secret:pii:customer -> DENIED.
-        let err_low = mgr
-            .endorse(
-                "endorser-low",
-                Some("endorser-low"),
-                EndorseRequest {
-                    object_id: "msg-mix".to_string(),
-                    content_sha256: sha.clone(),
-                    remove_defects: vec!["untrusted:web".to_string()],
-                    requester: "agent-a".to_string(),
-                    reason: "try".to_string(),
-                    approval_token: None,
-                },
-                5,
-            )
-            .unwrap_err();
+        // Low-clearance independent endorser lacks clearance for secret:pii:customer -> DENIED.
+        let err_low = test_endorse(
+            &mgr,
+            "endorser-low",
+            Some("endorser-low"),
+            EndorseRequest {
+                object_id: "msg-mix".to_string(),
+                object_version: None,
+                workspace_id: None,
+                content_sha256: sha.clone(),
+                remove_defects: vec!["untrusted:web".to_string()],
+                requester: "agent-a".to_string(),
+                reason: "try".to_string(),
+                release_approval: None,
+                delegation_permit: None,
+            },
+            5,
+        )
+        .unwrap_err();
         assert_eq!(err_low.error.code, error_code::DECLASSIFY_FORBIDDEN);
 
-        // High-clearance endorser succeeds, removes untrusted:web, keeps secret:pii:customer.
-        let ok = mgr
-            .endorse(
-                "endorser-high",
-                Some("endorser-high"),
-                EndorseRequest {
-                    object_id: "msg-mix".to_string(),
-                    content_sha256: sha,
-                    remove_defects: vec!["untrusted:web".to_string()],
-                    requester: "agent-a".to_string(),
-                    reason: "verified".to_string(),
-                    approval_token: None,
-                },
-                6,
-            )
-            .unwrap();
+        // Clean independent high-clearance endorser succeeds even while producer `agent-a` still
+        // carries `untrusted:web`, removing `untrusted:web` on the output while preserving `secret:pii:customer`.
+        let ok = test_endorse(
+            &mgr,
+            "endorser-high",
+            Some("endorser-high"),
+            EndorseRequest {
+                object_id: "msg-mix".to_string(),
+                object_version: None,
+                workspace_id: None,
+                content_sha256: sha,
+                remove_defects: vec!["untrusted:web".to_string()],
+                requester: "agent-a".to_string(),
+                reason: "verified".to_string(),
+                release_approval: None,
+                delegation_permit: None,
+            },
+            6,
+        )
+        .unwrap();
         assert_eq!(ok.version, 2);
         assert!(ok.label.conf.contains("secret:pii:customer"));
         assert!(ok.label.integ.is_empty());
@@ -7863,7 +9208,7 @@ mod tests {
         .unwrap();
         let exfil_b = http_ev("agent-b", "g2", KIND_REQUEST, "evil.com", 443, "POST", "/");
         assert!(
-            !mgr.inspect_decide(
+            mgr.inspect_decide(
                 "agent-b",
                 "g2",
                 ACTION_HTTP_REQUEST,
@@ -7873,7 +9218,8 @@ mod tests {
                 3
             )
             .unwrap()
-            .flow_ok
+            .principal_conf
+            .contains("secret:env")
         );
 
         // Peer B reads pii.csv; HTTP response back to A propagates reverse edge B -> A.
@@ -7946,7 +9292,7 @@ mod tests {
             .unwrap();
         let exfil_c = http_ev("agent-c", "g3", KIND_REQUEST, "evil.com", 443, "POST", "/");
         assert!(
-            !mgr.inspect_decide(
+            mgr.inspect_decide(
                 "agent-c",
                 "g3",
                 ACTION_HTTP_REQUEST,
@@ -7956,19 +9302,21 @@ mod tests {
                 10
             )
             .unwrap()
-            .flow_ok
+            .principal_conf
+            .contains("secret:env")
         );
 
-        // 3. mcp_servers defect tagging on `tools/list` (both decide and record response) blocks fs:delete.
+        // 3. mcp_servers defect tagging on `tools/list` (both decide and record response) attaches untrusted:mcp:issues.
         let mcp_list = mcp_ev("agent-d", "g4", KIND_REQUEST, "issues-mcp", "tools/list");
         mgr.prepropagate_on_allow("agent-d", "g4", ACTION_MCP_CALL, &mcp_list, None, "t1", 11)
             .unwrap();
         assert!(mgr.has_integrity_defect("agent-d", "t1"));
         let del_d = fs_delete_ev("agent-d", "g4", "/work/important.rs", KIND_REQUEST);
         assert!(
-            !mgr.inspect_decide("agent-d", "g4", ACTION_FS_DELETE, &del_d, None, "t1", 12)
+            mgr.inspect_decide("agent-d", "g4", ACTION_FS_DELETE, &del_d, None, "t1", 12)
                 .unwrap()
-                .flow_ok
+                .principal_integ
+                .contains("untrusted:mcp:issues")
         );
         // Also verify apply_on_record attaches MCP & HTTP response source defects.
         let mcp_resp = mcp_ev("agent-d2", "g4", KIND_RESPONSE, "issues-mcp", "tools/call");
@@ -8054,7 +9402,7 @@ mod tests {
     #[test]
     fn max_objects_capacity_429_and_fail_next_meta_atomic_rollback() {
         let mut cfg = base_config();
-        cfg.max_objects = 2;
+        cfg.controls.max_objects = 2;
         let (_log, batch, mgr) = open_manager(cfg);
 
         // First taint agent-a.
@@ -8126,7 +9474,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Phase V: Pure Functional Reference Model + 500-Step Differential Test
+    // Pure Functional Reference Model + 500-Step Differential Test
     // -----------------------------------------------------------------------
 
     /// Pure functional reference model mirroring §7–§9 taint transition semantics for
@@ -8170,7 +9518,7 @@ mod tests {
         fn static_source(path: &str) -> (TaintLabel, TaintLabel) {
             if path.ends_with("/.env") {
                 (
-                    TaintLabel::from_tags(["secret:env"], Vec::<&str>::new()),
+                    TaintLabel::from_tags(["secret:env", "meta:env"], Vec::<&str>::new()),
                     TaintLabel::from_tags(["meta:env"], Vec::<&str>::new()),
                 )
             } else if path.ends_with("/pii.csv") {
@@ -8248,6 +9596,14 @@ mod tests {
                 }
             }
             if let Some((ch, enum_size, max_bits)) = typed {
+                if payload.conf.is_empty() {
+                    let integ_only = TaintLabel {
+                        conf: BTreeSet::new(),
+                        integ: payload.integ,
+                    };
+                    self.join_principal(to, task, &integ_only);
+                    return;
+                }
                 let bits = f64::from(enum_size).log2();
                 let key = (from.to_string(), self.cur_epoch(from), ch.to_string());
                 let used = self.typed_bits.get(&key).copied().unwrap_or(0.0);
@@ -8293,22 +9649,45 @@ mod tests {
             if any_defect(caller) || any_defect(requester) {
                 return false;
             }
-            let allowed_from = ["secret:pii:*".to_string(), "secret:env:*".to_string()];
-            let allowed_to = ["public".to_string()];
-            let existing_lbl = if let Some((lbl, prov)) = self.messages.get(sha) {
+            let (existing_present, existing_lbl) = if let Some((lbl, prov)) = self.messages.get(sha)
+            {
                 if prov.contains(caller)
                     || prov.iter().any(|p| any_defect(p))
-                    || !lbl.integ.is_subset(&to_label.integ)
+                    || lbl.integ != to_label.integ
                 {
                     return false;
                 }
-                lbl.clone()
+                (true, lbl.clone())
             } else {
-                TaintLabel::empty()
+                (false, TaintLabel::empty())
             };
-            let effective_from = existing_lbl.join(from_label);
-            if !effective_from.conf_covered_by(&allowed_from)
-                || !to_label.conf_covered_by(&allowed_to)
+            let effective_from = if !existing_present && existing_lbl.is_empty() {
+                let req_lbl = self.principal(requester, "");
+                if !from_label.conf.is_empty()
+                    && from_label.integ.is_empty()
+                    && from_label.leq(&req_lbl)
+                {
+                    from_label.clone()
+                } else {
+                    return false;
+                }
+            } else if existing_lbl.is_empty()
+                || (!from_label.is_empty() && !from_label.leq(&existing_lbl))
+            {
+                return false;
+            } else {
+                existing_lbl.clone()
+            };
+            if !to_label.conf.is_subset(&effective_from.conf)
+                || to_label.integ != effective_from.integ
+                || !to_label.conf.is_empty()
+                || !effective_from.conf.iter().all(|t| {
+                    t == "secret:env"
+                        || t.starts_with("secret:env:")
+                        || t == "meta:env"
+                        || t == "secret:pii"
+                        || t.starts_with("secret:pii:")
+                })
             {
                 return false;
             }
@@ -8317,16 +9696,10 @@ mod tests {
                 .entry(sha.to_string())
                 .or_insert_with(|| (TaintLabel::empty(), BTreeSet::new()));
             entry.0 = to_label.clone();
-            true
-        }
-
-        fn sink_flow_ok(&self, agent: &str, task: &str, host: &str) -> bool {
-            let lbl = self.principal(agent, task);
-            if host == "vault.internal" {
-                lbl.flow_ok(&["secret:env:*".to_string(), "public".to_string()], &[])
-            } else {
-                lbl.flow_ok(&["public".to_string()], &["untrusted:*".to_string()])
+            if !existing_present {
+                entry.1.insert(requester.to_string());
             }
+            true
         }
     }
 
@@ -8349,22 +9722,15 @@ mod tests {
     #[test]
     fn differential_500_steps_matches_reference_model_and_verifies_t3_and_t4() {
         let mut cfg = base_config();
-        cfg.max_task_ttl_secs = 10_000;
-        cfg.max_objects = 10_000;
+        cfg.controls.max_task_ttl_secs = 10_000;
+        cfg.controls.max_objects = 10_000;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("diff.redb");
         let mut log = Arc::new(DurableLog::open(&db_path).expect("open db"));
         let recovered = recover_from_log(&log, 0, RetentionConfig::default()).unwrap();
         let mut batch = Arc::new(BatchLog::start(log.clone(), &recovered, 16).unwrap());
-        let mut mgr = TaintManager::open(
-            cfg.clone(),
-            None,
-            batch.clone(),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
-        )
-        .unwrap();
+        let mut mgr = open_with(cfg.clone(), None, batch.clone()).unwrap();
 
         let mut model = RefTaintModel::default();
         let mut rng = SplitMix64(0x5eed_cafe_beef_1234);
@@ -8556,27 +9922,40 @@ mod tests {
                         "redactor-svc"
                     };
                     let sha = sha256_hex(format!("msg-{}", msg_seq.max(1)).as_bytes());
-                    let from_l = TaintLabel::from_tags(
-                        ["secret:env", "secret:pii:customer"],
-                        Vec::<&str>::new(),
-                    );
-                    let to_l = TaintLabel::from_tags(["public"], Vec::<&str>::new());
+                    let from_l = if rng.pick(4) == 0 {
+                        TaintLabel::from_tags(
+                            ["secret:env", "meta:env", "secret:pii:customer"],
+                            Vec::<&str>::new(),
+                        )
+                    } else if let Some((lbl, _)) = model.messages.get(&sha) {
+                        lbl.clone()
+                    } else {
+                        TaintLabel {
+                            conf: model.principal(req_agent, task).conf,
+                            integ: BTreeSet::new(),
+                        }
+                    };
+                    let to_l = TaintLabel::empty();
 
                     let req_had_defect = mgr.has_integrity_defect(req_agent, task);
                     let caller_had_defect = mgr.has_integrity_defect(caller, task);
                     let req_pc_before = model.principal(req_agent, task);
 
-                    let impl_res = mgr.declassify(
+                    let impl_res = test_declassify(
+                        &mgr,
                         caller,
                         Some(caller),
                         DeclassifyRequest {
                             object_id: sha.clone(),
+                            object_version: None,
+                            workspace_id: None,
                             content_sha256: sha.clone(),
                             from_label: from_l.clone(),
                             to_label: to_l.clone(),
                             requester: req_agent.to_string(),
                             reason: "diff-test".to_string(),
-                            approval_token: None,
+                            release_approval: None,
+                            delegation_permit: None,
                         },
                         now_ns,
                     );
@@ -8635,12 +10014,10 @@ mod tests {
                         let rec =
                             recover_from_log(&log, now_ns, RetentionConfig::default()).unwrap();
                         batch = Arc::new(BatchLog::start(log.clone(), &rec, 16).unwrap());
-                        mgr = TaintManager::open_recovered(
+                        mgr = open_recovered_with(
                             cfg.clone(),
                             rec.taint_state,
                             batch.clone(),
-                            APPROVAL_KEY.to_vec(),
-                            non_ambient_set(),
                             SecurityBenchOptions::default(),
                         )
                         .expect("restart taint manager");
@@ -8671,9 +10048,12 @@ mod tests {
                         "integ mismatch {a} step {step}"
                     );
                     assert_eq!(
-                        out.flow_ok,
-                        model.sink_flow_ok(a, task, host),
-                        "flow_ok mismatch {a} host {host} step {step}"
+                        out.payload_conf, expected.conf,
+                        "payload_conf mismatch {a} host {host} step {step}"
+                    );
+                    assert_eq!(
+                        out.payload_integ, expected.integ,
+                        "payload_integ mismatch {a} host {host} step {step}"
                     );
                 }
             }
@@ -8729,7 +10109,7 @@ mod tests {
             )
             .unwrap();
         assert!(switched.principal_conf.contains("secret:env"));
-        assert!(!switched.flow_ok);
+        assert!(switched.payload_conf.contains("secret:env"));
 
         // Sending `agent:message` under a different `task_id` still propagates A's global union to B.
         let msg = message_ev(
@@ -8763,7 +10143,7 @@ mod tests {
             )
             .unwrap();
         assert!(b_out.principal_conf.contains("secret:env"));
-        assert!(!b_out.flow_ok);
+        assert!(b_out.payload_conf.contains("secret:env"));
 
         // Typed-channel bit budget is keyed by `(agent_id, epoch, channel)`: switching task_id
         // across sends CANNOT reset the 4-bit budget!
@@ -8864,14 +10244,7 @@ mod tests {
         let log = Arc::new(DurableLog::open(&db_path).unwrap());
         let recovered = recover_from_log(&log, 0, RetentionConfig::default()).unwrap();
         let batch = Arc::new(BatchLog::start(log.clone(), &recovered, 16).unwrap());
-        let mgr = TaintManager::open(
-            base_config(),
-            None,
-            batch.clone(),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
-        )
-        .unwrap();
+        let mgr = open_with(base_config(), None, batch.clone()).unwrap();
 
         // "default" task does not trip max_task_ttl_secs even after 10x TTL.
         let r_def = fs_read_ev("agent-def", "g1", "/work/.env", "read_content");
@@ -8906,7 +10279,7 @@ mod tests {
             )
             .unwrap();
         assert!(!def_late.quarantined);
-        assert!(def_late.flow_ok);
+        assert!(def_late.principal_conf.contains("secret:env"));
 
         // Real task `"t-ttl"` triggers quarantine, returns newly_quarantined_agents, and persists.
         let r_real = fs_read_ev("agent-real", "g1", "/work/.env", "read_content");
@@ -8941,12 +10314,10 @@ mod tests {
         let log2 = Arc::new(DurableLog::open(&db_path).unwrap());
         let rec2 = recover_from_log(&log2, 0, RetentionConfig::default()).unwrap();
         let batch2 = Arc::new(BatchLog::start(log2.clone(), &rec2, 16).unwrap());
-        let mgr2 = TaintManager::open_recovered(
+        let mgr2 = open_recovered_with(
             base_config(),
             rec2.taint_state,
             batch2,
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .unwrap();
@@ -8962,7 +10333,6 @@ mod tests {
             )
             .unwrap();
         assert!(after_restart.quarantined);
-        assert!(!after_restart.flow_ok);
     }
 
     #[test]
@@ -9127,16 +10497,16 @@ mod tests {
     #[test]
     fn requester_binding_file_hash_message_declass_mounts_and_resource_clearance() {
         let mut cfg = base_config();
-        cfg.mcp_servers.push(McpServerRule {
-            server: "secrets-mcp".to_string(),
-            result_conf: vec!["secret:mcp:vault".to_string()],
-            result_integ: vec![],
-        });
+        cfg.registry.resources.push(test_resource(
+            "secrets-mcp",
+            &["mcp:secrets-mcp"],
+            &["secret:mcp:vault"],
+        ));
         let (_log, _batch, mgr) = open_manager(cfg);
         let secret_env = TaintLabel::from_tags(["secret:env"], Vec::<&str>::new());
-        let public = TaintLabel::from_tags(["public"], Vec::<&str>::new());
+        let clean = TaintLabel::empty();
 
-        // 1. Approval requester binding + forbidding integ stripping under approval_token.
+        // 1. Approval requester binding + forbidding integ stripping under release_approval.
         let sha_m = sha256_hex(b"msg-with-integ");
         let r_env = fs_read_ev("agent-a", "g1", "/work/.env", "read_content");
         mgr.prepropagate_on_allow("agent-a", "g1", ACTION_FS_READ, &r_env, None, "t1", 1)
@@ -9179,9 +10549,13 @@ mod tests {
         let appr_bound = mgr
             .issue_approval(
                 IssueApprovalRequest {
+                    action: None,
+                    workspace_id: None,
                     object_id: "m-integ".to_string(),
+                    object_version: None,
+                    from_label: None,
                     content_sha256: sha_m.clone(),
-                    to_label: public.clone(),
+                    to_label: clean.clone(),
                     requester: Some("agent-req".to_string()),
                     ttl_secs: 60,
                 },
@@ -9189,40 +10563,46 @@ mod tests {
             )
             .unwrap();
         // Wrong requester -> rejected!
-        let err_wrong_req = mgr
-            .declassify(
-                "admin",
-                None,
-                DeclassifyRequest {
-                    object_id: "m-integ".to_string(),
-                    content_sha256: sha_m.clone(),
-                    from_label: secret_env.clone(),
-                    to_label: public.clone(),
-                    requester: "agent-other".to_string(),
-                    reason: "wrong-req".to_string(),
-                    approval_token: Some(appr_bound.approval_token.clone()),
-                },
-                6,
-            )
-            .unwrap_err();
+        let err_wrong_req = test_declassify(
+            &mgr,
+            "admin",
+            None,
+            DeclassifyRequest {
+                object_id: "m-integ".to_string(),
+                object_version: None,
+                workspace_id: None,
+                content_sha256: sha_m.clone(),
+                from_label: secret_env.clone(),
+                to_label: clean.clone(),
+                requester: "agent-other".to_string(),
+                reason: "wrong-req".to_string(),
+                release_approval: Some(appr_bound.release_approval.clone()),
+                delegation_permit: None,
+            },
+            6,
+        )
+        .unwrap_err();
         assert_eq!(err_wrong_req.error.code, error_code::DECLASSIFY_FORBIDDEN);
         // Right requester, but `to_label` drops `untrusted:web` -> rejected!
-        let err_strip_integ = mgr
-            .declassify(
-                "admin",
-                None,
-                DeclassifyRequest {
-                    object_id: "m-integ".to_string(),
-                    content_sha256: sha_m.clone(),
-                    from_label: secret_env.clone(),
-                    to_label: public.clone(),
-                    requester: "agent-req".to_string(),
-                    reason: "strip-integ".to_string(),
-                    approval_token: Some(appr_bound.approval_token),
-                },
-                7,
-            )
-            .unwrap_err();
+        let err_strip_integ = test_declassify(
+            &mgr,
+            "admin",
+            None,
+            DeclassifyRequest {
+                object_id: "m-integ".to_string(),
+                object_version: None,
+                workspace_id: None,
+                content_sha256: sha_m.clone(),
+                from_label: secret_env.clone(),
+                to_label: clean.clone(),
+                requester: "agent-req".to_string(),
+                reason: "strip-integ".to_string(),
+                release_approval: Some(appr_bound.release_approval),
+                delegation_permit: None,
+            },
+            7,
+        )
+        .unwrap_err();
         assert_eq!(err_strip_integ.error.code, error_code::DECLASSIFY_FORBIDDEN);
 
         // 2. File content_sha256 binding: unrecorded file hash cannot wipe base taint in place.
@@ -9233,17 +10613,21 @@ mod tests {
         mgr.prepropagate_on_allow("agent-f", "g1", ACTION_FS_WRITE, &w_file, None, "t1", 9)
             .unwrap();
         let fake_sha = sha256_hex(b"fake-hash");
-        mgr.declassify(
+        test_declassify(
+            &mgr,
             "redactor-svc",
             Some("redactor-svc"),
             DeclassifyRequest {
                 object_id: "/work/report.txt".to_string(),
+                object_version: None,
+                workspace_id: None,
                 content_sha256: fake_sha.clone(),
                 from_label: secret_env.clone(),
-                to_label: public.clone(),
+                to_label: clean.clone(),
                 requester: "agent-clean".to_string(),
                 reason: "hash-bound".to_string(),
-                approval_token: None,
+                release_approval: None,
+                delegation_permit: None,
             },
             10,
         )
@@ -9274,10 +10658,7 @@ mod tests {
                 12,
             )
             .unwrap();
-        assert_eq!(
-            rep_match.resource_conf,
-            Some(["public".to_string()].into_iter().collect())
-        );
+        assert_eq!(rep_match.resource_conf, Some(BTreeSet::new()));
 
         // Recording a real write digest enforces strict hash match on declassify and invalidates old hash.
         let real_sha = sha256_hex(b"real-report-v2");
@@ -9302,25 +10683,28 @@ mod tests {
             13,
         )
         .unwrap();
-        let err_mismatch = mgr
-            .declassify(
-                "redactor-svc",
-                Some("redactor-svc"),
-                DeclassifyRequest {
-                    object_id: "/work/report.txt".to_string(),
-                    content_sha256: sha256_hex(b"wrong-v2"),
-                    from_label: secret_env.clone(),
-                    to_label: public.clone(),
-                    requester: "agent-clean".to_string(),
-                    reason: "mismatch".to_string(),
-                    approval_token: None,
-                },
-                14,
-            )
-            .unwrap_err();
+        let err_mismatch = test_declassify(
+            &mgr,
+            "redactor-svc",
+            Some("redactor-svc"),
+            DeclassifyRequest {
+                object_id: "/work/report.txt".to_string(),
+                object_version: None,
+                workspace_id: None,
+                content_sha256: sha256_hex(b"wrong-v2"),
+                from_label: secret_env.clone(),
+                to_label: clean.clone(),
+                requester: "agent-clean".to_string(),
+                reason: "mismatch".to_string(),
+                release_approval: None,
+                delegation_permit: None,
+            },
+            14,
+        )
+        .unwrap_err();
         assert_eq!(err_mismatch.error.code, error_code::DECLASSIFY_FORBIDDEN);
 
-        // 3. Explicitly declassified Message substitutes `conf` while preserving sender `integ`.
+        // 3. Explicitly declassified Message substitutes `payload_conf` while preserving sender `payload_integ`.
         let sha_ok = sha256_hex(b"declassified-summary");
         let m_ok = message_ev(
             ("agent-f", "g1"),
@@ -9343,24 +10727,28 @@ mod tests {
             15,
         )
         .unwrap();
-        mgr.declassify(
+        test_declassify(
+            &mgr,
             "redactor-svc",
             Some("redactor-svc"),
             DeclassifyRequest {
                 object_id: "m-ok".to_string(),
+                object_version: None,
+                workspace_id: None,
                 content_sha256: sha_ok.clone(),
                 from_label: secret_env,
-                to_label: public,
+                to_label: clean,
                 requester: "agent-clean".to_string(),
                 reason: "ok".to_string(),
-                approval_token: None,
+                release_approval: None,
+                delegation_permit: None,
             },
             16,
         )
         .unwrap();
         // Now taint agent-f with untrusted:web too; `sha_ok` MUST NOT override sender conf on
-        // `http:request`, applies only on A2A (`agent:message`/`agent:handoff`), and
-        // sender's `untrusted:web` STILL blocks fs:delete!
+        // `http:request`, applies only to `payload_conf` on A2A (`agent:message`/`agent:handoff`),
+        // and sender's `untrusted:web` is STILL preserved in `payload_integ` and `principal_integ`!
         let web_f = http_ev(
             "agent-f",
             "g1",
@@ -9388,14 +10776,14 @@ mod tests {
             )
             .unwrap();
         assert!(
-            !send_declass_http.flow_ok,
-            "explicitly declassified message hash must not substitute conf on http:request"
+            send_declass_http.payload_conf.contains("secret:env"),
+            "explicitly declassified message hash must not substitute payload_conf on http:request"
         );
         let msg_f = message_ev(
             ("agent-f", "g1"),
             ("agent-peer", "g1"),
             "t1",
-            "msg-f09-a2a",
+            "msg-a2a",
             None,
             Some(&sha_ok),
         );
@@ -9413,7 +10801,18 @@ mod tests {
                 18,
             )
             .unwrap();
-        assert!(send_declass_a2a.flow_ok);
+        assert!(
+            send_declass_a2a.payload_conf.is_empty(),
+            "digest-bound declassified agent:message payload_conf must reflect declassified label"
+        );
+        assert!(
+            send_declass_a2a.principal_conf.contains("secret:env"),
+            "principal_conf must never be lowered by digest-bound message"
+        );
+        assert!(
+            send_declass_a2a.payload_integ.contains("untrusted:web"),
+            "explicitly declassified message must still preserve sender payload_integ"
+        );
         let del_f = fs_delete_ev("agent-f", "g1", "/work/other.txt", KIND_REQUEST);
         let del_with_declass = mgr
             .inspect_decide(
@@ -9430,7 +10829,8 @@ mod tests {
             )
             .unwrap();
         assert!(
-            !del_with_declass.flow_ok,
+            del_with_declass.principal_integ.contains("untrusted:web")
+                && del_with_declass.payload_integ.contains("untrusted:web"),
             "explicitly declassified message must still preserve sender integ"
         );
 
@@ -9539,14 +10939,12 @@ mod tests {
     }
 
     #[test]
-    fn first_match_sinks_fail_closed_outbound_reverse_peer_and_clean_default_noop() {
-        // 1. Strict first-match sink order: putting general `http:request` BEFORE `vault.internal`
-        // causes the general rule to win.
-        let mut broad_first = base_config();
-        broad_first.sinks.swap(0, 1);
-        let (_log1, _batch1, mgr_broad) = open_manager(broad_first);
+    fn outbound_classification_reverse_peer_and_clean_default_noop() {
+        // 1. WorldClassifier attaches `res:vault` on both HTTP (L7) and net:connect (L4)
+        // for `vault.internal`, while unclassified external hosts have empty `res_tags`.
+        let (_log1, _batch1, mgr_cls) = open_manager(base_config());
         let r_env = fs_read_ev("agent-a", "g1", "/work/.env", "read_content");
-        mgr_broad
+        mgr_cls
             .prepropagate_on_allow("agent-a", "g1", ACTION_FS_READ, &r_env, None, "t1", 1)
             .unwrap();
         let vault = http_ev(
@@ -9558,27 +10956,18 @@ mod tests {
             "POST",
             "/",
         );
+        let vault_out = mgr_cls
+            .inspect_decide("agent-a", "g1", ACTION_HTTP_REQUEST, &vault, None, "t1", 2)
+            .unwrap();
+        assert!(vault_out.payload_conf.contains("secret:env"));
         assert!(
-            !mgr_broad
-                .inspect_decide("agent-a", "g1", ACTION_HTTP_REQUEST, &vault, None, "t1", 2)
-                .unwrap()
-                .flow_ok,
-            "first-match must pick earlier general rule over later specific rule"
+            mgr_cls
+                .classifier()
+                .classify_event(ACTION_HTTP_REQUEST, &vault, None)
+                .res_tags
+                .contains("res:vault")
         );
 
-        // 2. Unmatched outbound action with non-empty conf fails closed (flow_ok == false).
-        let mcp_out = mcp_ev("agent-a", "g1", KIND_REQUEST, "other-mcp", "tools/call");
-        assert!(
-            !mgr_broad
-                .inspect_decide("agent-a", "g1", ACTION_MCP_CALL, &mcp_out, None, "t1", 3)
-                .unwrap()
-                .flow_ok,
-            "unmatched outbound mcp:call with secret conf must fail closed"
-        );
-
-        // 2b. L4 `net:connect` inherits host-cleared `http:request` sink when no explicit
-        // `net:connect` sink rule matches, while still failing closed for uncleared hosts
-        // and honoring explicit `net:connect` rules first.
         let mk_net_connect = |host: &str| {
             build_event(
                 &NodeIdentity::new("agent-a", "g1"),
@@ -9592,70 +10981,22 @@ mod tests {
                 None,
             )
         };
-        let (_log_nc, _batch_nc, mgr_nc) = open_manager(base_config());
-        mgr_nc
-            .prepropagate_on_allow("agent-a", "g1", ACTION_FS_READ, &r_env, None, "t1", 1)
-            .unwrap();
         assert!(
-            mgr_nc
-                .inspect_decide(
-                    "agent-a",
-                    "g1",
-                    ACTION_NET_CONNECT,
-                    &mk_net_connect("vault.internal"),
-                    None,
-                    "t1",
-                    2,
-                )
-                .unwrap()
-                .flow_ok,
-            "net:connect to host cleared by http:request sink must be allowed"
+            mgr_cls
+                .classifier()
+                .classify_event(ACTION_NET_CONNECT, &mk_net_connect("vault.internal"), None)
+                .res_tags
+                .contains("res:vault")
         );
         assert!(
-            !mgr_nc
-                .inspect_decide(
-                    "agent-a",
-                    "g1",
-                    ACTION_NET_CONNECT,
-                    &mk_net_connect("evil.example"),
-                    None,
-                    "t1",
-                    3,
-                )
-                .unwrap()
-                .flow_ok,
-            "net:connect to uncleared host must fail closed"
-        );
-        let mut explicit_nc_cfg = base_config();
-        explicit_nc_cfg.sinks.insert(
-            0,
-            SinkRule {
-                match_spec: "net:connect:host=vault.internal".to_string(),
-                clear: vec![],
-                tol: vec![],
-            },
-        );
-        let (_log_nc2, _batch_nc2, mgr_nc2) = open_manager(explicit_nc_cfg);
-        mgr_nc2
-            .prepropagate_on_allow("agent-a", "g1", ACTION_FS_READ, &r_env, None, "t1", 1)
-            .unwrap();
-        assert!(
-            !mgr_nc2
-                .inspect_decide(
-                    "agent-a",
-                    "g1",
-                    ACTION_NET_CONNECT,
-                    &mk_net_connect("vault.internal"),
-                    None,
-                    "t1",
-                    2,
-                )
-                .unwrap()
-                .flow_ok,
-            "explicit net:connect sink rule must take precedence over http:request fallback"
+            mgr_cls
+                .classifier()
+                .classify_event(ACTION_NET_CONNECT, &mk_net_connect("evil.example"), None)
+                .res_tags
+                .is_empty()
         );
 
-        // 3. Reverse peer edge (peer -> caller) pre-propagates on decide Allow before record!
+        // 2. Reverse peer edge (peer -> caller) pre-propagates on decide Allow before record!
         let (log2, _batch2, mgr) = open_manager(base_config());
         // Clean direct "default" request performs ZERO disk writes.
         let clean_read = fs_read_ev("agent-clean", "g1", "/work/readme.txt", "read_content");
@@ -9714,9 +11055,9 @@ mod tests {
             a_after.principal_conf.contains("secret:env"),
             "reverse peer edge B->A must pre-propagate on Allow across tasks"
         );
-        assert!(!a_after.flow_ok);
+        assert!(a_after.payload_conf.contains("secret:env"));
 
-        // 4. Bounded cleanup: expired consumed_nonces, stale pending_moves, audit_trail cap.
+        // 3. Bounded cleanup: expired consumed_nonces, stale pending_moves, audit_trail cap.
         {
             let locked = mgr.write_locked();
             let mut staged = StagedTaintMut::from_state(&locked.state, &mgr.state_clone_count);
@@ -9743,6 +11084,7 @@ mod tests {
             for i in 0..(MAX_AUDIT_TRAIL_LEN + 25) {
                 staged.push_audit(AuditRecord {
                     action: "taint:declassify".to_string(),
+                    workspace_id: "g1".to_string(),
                     object_id: format!("o-{i}"),
                     content_sha256: "00".to_string(),
                     from: TaintLabel::empty(),
@@ -9750,6 +11092,7 @@ mod tests {
                     approver: "admin".to_string(),
                     requester: "agent-a".to_string(),
                     reason: "cap".to_string(),
+                    model_hash: "test-model".to_string(),
                     ts_ns: i as i64,
                 });
             }
@@ -9771,11 +11114,10 @@ mod tests {
     #[test]
     fn multi_task_propagation_survives_closing_either_task_and_meters_typed_channel_once() {
         let mut cfg = base_config();
-        cfg.typed_channels.push(TypedChannelRule {
-            name: "status-2bit".to_string(),
-            max_enum_size: 4,
-            max_bits: 2.0,
-        });
+        let mut ch = test_resource("status-2bit", &["channel:status-2bit"], &[]);
+        ch.max_enum_size = Some(4);
+        ch.max_bits = Some(2.0);
+        cfg.registry.resources.push(ch);
         let (_log, _batch, mgr) = open_manager(cfg);
         let r_env = fs_read_ev("agent-a", "g1", "/work/.env", "read_content");
         let tasks = vec!["t1".to_string(), "t2".to_string()];
@@ -9872,7 +11214,7 @@ mod tests {
             .unwrap();
         assert!(a_after.principal_conf.contains("secret:env"));
         assert!(a_after.principal_integ.contains("untrusted:web"));
-        assert!(!a_after.flow_ok);
+        assert!(a_after.payload_conf.contains("secret:env"));
 
         // Also verify reverse close order (`t2` closed first -> `t1` keeps taint).
         let r_env2 = fs_read_ev("agent-c", "g1", "/work/.env", "read_content");
@@ -9901,7 +11243,7 @@ mod tests {
             )
             .unwrap();
         assert!(c_after.principal_conf.contains("secret:env"));
-        assert!(!c_after.flow_ok);
+        assert!(c_after.payload_conf.contains("secret:env"));
     }
 
     #[test]
@@ -9987,18 +11329,22 @@ mod tests {
         .unwrap();
 
         let secret_env = TaintLabel::from_tags(["secret:env"], Vec::<&str>::new());
-        let public = TaintLabel::from_tags(["public"], Vec::<&str>::new());
-        mgr.declassify(
+        let clean = TaintLabel::empty();
+        test_declassify(
+            &mgr,
             "redactor-svc",
             Some("redactor-svc"),
             DeclassifyRequest {
                 object_id: "/work/out.txt".to_string(),
+                object_version: None,
+                workspace_id: None,
                 content_sha256: sha_v1.clone(),
                 from_label: secret_env,
-                to_label: public,
+                to_label: clean,
                 requester: "agent-clean".to_string(),
                 reason: "v1 redacted".to_string(),
-                approval_token: None,
+                release_approval: None,
+                delegation_permit: None,
             },
             4,
         )
@@ -10017,7 +11363,7 @@ mod tests {
             );
         }
 
-        // Reading with matching `sha_v1` sees `public`.
+        // Reading with matching `sha_v1` sees empty conf (declassified).
         let r_out = fs_read_ev("agent-r", "g2", "/work/out.txt", "read_content");
         let match_out = mgr
             .inspect_decide(
@@ -10033,10 +11379,7 @@ mod tests {
                 5,
             )
             .unwrap();
-        assert_eq!(
-            match_out.resource_conf,
-            Some(["public".to_string()].into_iter().collect())
-        );
+        assert_eq!(match_out.resource_conf, Some(BTreeSet::new()));
 
         // Reading after content changes (`sha_v2`) or without digest falls back to base `secret:env`!
         let sha_v2 = sha256_hex(b"tampered-v2");
@@ -10103,7 +11446,7 @@ mod tests {
     }
 
     #[test]
-    fn l4_net_connect_l7_http_three_rule_matrices() {
+    fn l4_net_connect_and_l7_http_unified_world_classification() {
         let mk_nc = |host: &str, port: i64| {
             build_event(
                 &NodeIdentity::new("agent-a", "g1"),
@@ -10117,55 +11460,29 @@ mod tests {
                 None,
             )
         };
-        let r_env = fs_read_ev("agent-a", "g1", "/work/.env", "read_content");
+        let mut cfg = base_config();
+        cfg.registry.resources.push(test_resource(
+            "api-ingest",
+            &["http:POST api.internal/ingest"],
+            &["res:ingest"],
+        ));
+        cfg.registry.resources.push(test_resource(
+            "api-l4",
+            &["net:api.internal:443"],
+            &["res:api_net"],
+        ));
+        let (_l, _b, mgr) = open_manager(cfg);
+        let cls = mgr.classifier();
 
-        // Matrix 1: ONLY L7-scoped HTTP allow rule (path/method) + fallback deny.
-        // L4 `net:connect` to `api.internal` MUST be allowed; `evil.example` denied;
-        // L7 `http:request` still strictly differentiates allowed vs disallowed paths/methods.
-        let mut cfg1 = base_config();
-        cfg1.sinks = vec![
-            SinkRule {
-                match_spec: "http:request:host=api.internal,path=/ingest,method=POST".to_string(),
-                clear: vec!["secret:env".to_string()],
-                tol: vec![],
-            },
-            SinkRule {
-                match_spec: "http:request".to_string(),
-                clear: vec!["public".to_string()],
-                tol: vec![],
-            },
-        ];
-        let (_l1, _b1, m1) = open_manager(cfg1);
-        m1.prepropagate_on_allow("agent-a", "g1", ACTION_FS_READ, &r_env, None, "t1", 1)
-            .unwrap();
-        assert!(
-            m1.inspect_decide(
-                "agent-a",
-                "g1",
-                ACTION_NET_CONNECT,
-                &mk_nc("api.internal", 443),
-                None,
-                "t1",
-                2,
-            )
-            .unwrap()
-            .flow_ok,
-            "Matrix 1: L4 net:connect to host with L7 HTTP allow rule must be allowed"
-        );
-        assert!(
-            !m1.inspect_decide(
-                "agent-a",
-                "g1",
-                ACTION_NET_CONNECT,
-                &mk_nc("evil.example", 443),
-                None,
-                "t1",
-                2,
-            )
-            .unwrap()
-            .flow_ok,
-            "Matrix 1: L4 net:connect to uncleared host must fail closed"
-        );
+        // `net:` matches both L4 `net:connect` and L7 `http:request`.
+        let nc_api = cls.classify_event(ACTION_NET_CONNECT, &mk_nc("api.internal", 443), None);
+        assert!(nc_api.res_tags.contains("res:api_net"));
+        assert!(!nc_api.res_tags.contains("res:ingest"));
+
+        let nc_evil = cls.classify_event(ACTION_NET_CONNECT, &mk_nc("evil.example", 443), None);
+        assert!(nc_evil.res_tags.is_empty());
+
+        // `http:POST api.internal/ingest` matches POST /ingest and adds `res:ingest` on top of `res:api_net`.
         let http_ok = http_ev(
             "agent-a",
             "g1",
@@ -10184,149 +11501,13 @@ mod tests {
             "GET",
             "/other",
         );
-        assert!(
-            m1.inspect_decide(
-                "agent-a",
-                "g1",
-                ACTION_HTTP_REQUEST,
-                &http_ok,
-                None,
-                "t1",
-                3
-            )
-            .unwrap()
-            .flow_ok
-        );
-        assert!(
-            !m1.inspect_decide(
-                "agent-a",
-                "g1",
-                ACTION_HTTP_REQUEST,
-                &http_bad,
-                None,
-                "t1",
-                3
-            )
-            .unwrap()
-            .flow_ok
-        );
+        let cls_ok = cls.classify_event(ACTION_HTTP_REQUEST, &http_ok, None);
+        assert!(cls_ok.res_tags.contains("res:ingest"));
+        assert!(cls_ok.res_tags.contains("res:api_net"));
 
-        // Matrix 2: Pure L4 host deny rule BEFORE L7 allow rule -> first-match terminal DENY!
-        let mut cfg2 = base_config();
-        cfg2.sinks = vec![
-            SinkRule {
-                match_spec: "http:request:host=api.internal".to_string(),
-                clear: vec![],
-                tol: vec![],
-            },
-            SinkRule {
-                match_spec: "http:request:host=api.internal,path=/ingest".to_string(),
-                clear: vec!["secret:env".to_string()],
-                tol: vec![],
-            },
-        ];
-        let (_l2, _b2, m2) = open_manager(cfg2);
-        m2.prepropagate_on_allow("agent-a", "g1", ACTION_FS_READ, &r_env, None, "t1", 1)
-            .unwrap();
-        assert!(
-            !m2.inspect_decide(
-                "agent-a",
-                "g1",
-                ACTION_NET_CONNECT,
-                &mk_nc("api.internal", 443),
-                None,
-                "t1",
-                2,
-            )
-            .unwrap()
-            .flow_ok,
-            "Matrix 2: earlier pure-host deny rule is terminal and must not be bypassed"
-        );
-
-        // Matrix 3: L7 deny rule BEFORE same-host L7 allow rule -> L4 allows connection, while
-        // L7 deny rule with NO subsequent allow rule -> L4 fails closed!
-        let mut cfg3a = base_config();
-        cfg3a.sinks = vec![
-            SinkRule {
-                match_spec: "http:request:host=api.internal,path=/admin".to_string(),
-                clear: vec![],
-                tol: vec![],
-            },
-            SinkRule {
-                match_spec: "http:request:host=api.internal,path=/ingest".to_string(),
-                clear: vec!["secret:env".to_string()],
-                tol: vec![],
-            },
-            SinkRule {
-                match_spec: "http:request".to_string(),
-                clear: vec!["public".to_string()],
-                tol: vec![],
-            },
-        ];
-        let (_l3a, _b3a, m3a) = open_manager(cfg3a);
-        m3a.prepropagate_on_allow("agent-a", "g1", ACTION_FS_READ, &r_env, None, "t1", 1)
-            .unwrap();
-        assert!(
-            m3a.inspect_decide(
-                "agent-a",
-                "g1",
-                ACTION_NET_CONNECT,
-                &mk_nc("api.internal", 443),
-                None,
-                "t1",
-                2,
-            )
-            .unwrap()
-            .flow_ok,
-            "Matrix 3a: L7 deny followed by L7 allow on same host must allow L4 connect"
-        );
-        let http_admin = http_ev(
-            "agent-a",
-            "g1",
-            KIND_REQUEST,
-            "api.internal",
-            443,
-            "GET",
-            "/admin",
-        );
-        assert!(
-            !m3a.inspect_decide(
-                "agent-a",
-                "g1",
-                ACTION_HTTP_REQUEST,
-                &http_admin,
-                None,
-                "t1",
-                3,
-            )
-            .unwrap()
-            .flow_ok,
-            "Matrix 3a: L7 /admin remains blocked"
-        );
-
-        let mut cfg3b = base_config();
-        cfg3b.sinks = vec![SinkRule {
-            match_spec: "http:request:host=api.internal,path=/admin".to_string(),
-            clear: vec![],
-            tol: vec![],
-        }];
-        let (_l3b, _b3b, m3b) = open_manager(cfg3b);
-        m3b.prepropagate_on_allow("agent-a", "g1", ACTION_FS_READ, &r_env, None, "t1", 1)
-            .unwrap();
-        assert!(
-            !m3b.inspect_decide(
-                "agent-a",
-                "g1",
-                ACTION_NET_CONNECT,
-                &mk_nc("api.internal", 443),
-                None,
-                "t1",
-                2,
-            )
-            .unwrap()
-            .flow_ok,
-            "Matrix 3b: L7 deny with no subsequent allow rule must fail closed at L4"
-        );
+        let cls_bad = cls.classify_event(ACTION_HTTP_REQUEST, &http_bad, None);
+        assert!(!cls_bad.res_tags.contains("res:ingest"));
+        assert!(cls_bad.res_tags.contains("res:api_net"));
     }
 
     #[test]
@@ -10356,14 +11537,7 @@ mod tests {
         let log = Arc::new(DurableLog::open(&db_path).unwrap());
         let rec = recover_from_log(&log, 0, RetentionConfig::default()).unwrap();
         let batch = Arc::new(BatchLog::start(log.clone(), &rec, 16).unwrap());
-        let mgr = TaintManager::open(
-            base_config(),
-            None,
-            batch.clone(),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
-        )
-        .unwrap();
+        let mgr = open_with(base_config(), None, batch.clone()).unwrap();
 
         let r_env = fs_read_ev("agent-v", "g1", "/work/.env", "read_content");
         let v1 = mgr
@@ -10398,12 +11572,10 @@ mod tests {
 
         // Restart preserves monotonic union version.
         let rec_v = recover_from_log(&log, 6, RetentionConfig::default()).unwrap();
-        let mgr_reopened = TaintManager::open_recovered(
+        let mgr_reopened = open_recovered_with(
             base_config(),
             rec_v.taint_state,
             batch.clone(),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .unwrap();
@@ -10502,11 +11674,11 @@ mod tests {
             let locked = mgr.write_locked();
             let mut staged = StagedTaintMut::from_state(&locked.state, &mgr.state_clone_count);
             for i in 0..(MAX_ALERTS_LEN + 50) {
-                staged.push_alert(format!("alert-{i}"));
+                staged.push_alert(TaintAlert::legacy(format!("alert-{i}")));
             }
             staged.prune_bounded(200 * NANOS_PER_SEC, 60);
             assert_eq!(staged.state.alerts.len(), MAX_ALERTS_LEN);
-            assert_eq!(staged.state.alerts[0], "alert-50");
+            assert_eq!(staged.state.alerts[0].message, "alert-50");
             assert!(
                 !staged.state.core.task_opened_ns.contains_key("t1"),
                 "expired closed task_opened_ns should be reclaimed"
@@ -10530,11 +11702,10 @@ mod tests {
     fn propagate_a2a_explicit_input_task_id_preserves_full_task_set_and_meters_typed_channel_once()
     {
         let mut cfg = base_config();
-        cfg.typed_channels.push(TypedChannelRule {
-            name: "status-2bit-r3".to_string(),
-            max_enum_size: 4,
-            max_bits: 2.0,
-        });
+        let mut ch = test_resource("status-2bit-r3", &["channel:status-2bit-r3"], &[]);
+        ch.max_enum_size = Some(4);
+        ch.max_bits = Some(2.0);
+        cfg.registry.resources.push(ch);
         let (_log, _batch, mgr) = open_manager(cfg);
         let tasks = vec!["t1".to_string(), "t2".to_string()];
 
@@ -10711,18 +11882,22 @@ mod tests {
 
         // 2. Digest-bind declassification on `ObjectKey::Path("/work/migrate.txt")`.
         let secret_env = TaintLabel::from_tags(["secret:env"], Vec::<&str>::new());
-        let public = TaintLabel::from_tags(["public"], Vec::<&str>::new());
-        mgr.declassify(
+        let clean = TaintLabel::empty();
+        test_declassify(
+            &mgr,
             "redactor-svc",
             Some("redactor-svc"),
             DeclassifyRequest {
                 object_id: "/work/migrate.txt".to_string(),
+                object_version: None,
+                workspace_id: None,
                 content_sha256: sha_v1.clone(),
                 from_label: secret_env,
-                to_label: public.clone(),
+                to_label: clean,
                 requester: "agent-clean".to_string(),
                 reason: "path declass".to_string(),
-                approval_token: None,
+                release_approval: None,
+                delegation_permit: None,
             },
             4,
         )
@@ -10743,10 +11918,7 @@ mod tests {
                 5,
             )
             .unwrap();
-        assert_eq!(
-            before_migrate.resource_conf,
-            Some(["public".to_string()].into_iter().collect())
-        );
+        assert_eq!(before_migrate.resource_conf, Some(BTreeSet::new()));
 
         // 3. Migrate `ObjectKey::Path` -> `ObjectKey::Inode` via write with `file_meta`.
         let ino = FileObjectMeta {
@@ -10818,7 +11990,7 @@ mod tests {
             let idx = bucket_idx_object_key(&path_key);
             Arc::make_mut(&mut locked.state.buckets[idx])
                 .declassified_hashes
-                .insert(path_key, (sha_v1.clone(), public));
+                .insert(path_key, (sha_v1.clone(), TaintLabel::empty()));
         }
         let orphan_check = mgr
             .inspect_decide(
@@ -10958,7 +12130,7 @@ mod tests {
             let alerts = Arc::make_mut(&mut locked.state.alerts);
             alerts.clear();
             for i in 0..MAX_ALERTS_LEN {
-                alerts.push_back(format!("persisted-alert-{i}"));
+                alerts.push_back(TaintAlert::legacy(format!("persisted-alert-{i}")));
             }
             assert_eq!(alerts.len(), MAX_ALERTS_LEN);
         }
@@ -11084,12 +12256,10 @@ mod tests {
     fn sharded_64_buckets_restart_fail_closed_monolithic_parity_and_1k_write_amp() {
         // 1. Cross-restart recovery of 64-bucket sharded layout across all ObjectKey variants.
         let (log, batch) = ephemeral_log();
-        let mgr = TaintManager::open_recovered(
+        let mgr = open_recovered_with(
             base_config(),
             RecoveredTaintState::default(),
             batch.clone(),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .expect("open sharded manager");
@@ -11183,7 +12353,11 @@ mod tests {
         let approval = mgr
             .issue_approval(
                 IssueApprovalRequest {
+                    action: None,
+                    workspace_id: None,
                     object_id: "/work/path_only.txt".to_string(),
+                    object_version: None,
+                    from_label: None,
                     content_sha256: file_sha.clone(),
                     to_label: TaintLabel::empty(),
                     requester: None,
@@ -11192,17 +12366,21 @@ mod tests {
                 16,
             )
             .unwrap();
-        mgr.declassify(
+        test_declassify(
+            &mgr,
             "human-approver",
             None,
             DeclassifyRequest {
                 object_id: "/work/path_only.txt".to_string(),
+                object_version: None,
+                workspace_id: None,
                 content_sha256: file_sha,
                 from_label: TaintLabel::from_tags(["secret:env"], Vec::<&str>::new()),
                 to_label: TaintLabel::empty(),
                 requester: "agent-clean".to_string(),
                 reason: "approved".to_string(),
-                approval_token: Some(approval.approval_token),
+                release_approval: Some(approval.release_approval),
+                delegation_permit: None,
             },
             17,
         )
@@ -11218,12 +12396,10 @@ mod tests {
         let recovered = recover_from_log(&log, 20, RetentionConfig::default()).unwrap();
         assert!(!recovered.taint_state.buckets.is_empty());
         let batch2 = Arc::new(BatchLog::start(log.clone(), &recovered, 16).unwrap());
-        let mgr_reopened = TaintManager::open_recovered(
+        let mgr_reopened = open_recovered_with(
             base_config(),
             recovered.taint_state.clone(),
             batch2.clone(),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .expect("reopen sharded taint manager");
@@ -11279,12 +12455,10 @@ mod tests {
         let (first_idx, _) = recovered.taint_state.buckets[0];
         let mut corrupt_bucket = recovered.taint_state.clone();
         corrupt_bucket.buckets[0].1 = b"{broken-bucket".to_vec();
-        let err = TaintManager::open_recovered(
+        let err = open_recovered_with(
             base_config(),
             corrupt_bucket,
             batch2.clone(),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .err()
@@ -11304,6 +12478,7 @@ mod tests {
                 provenance: BTreeSet::new(),
                 content_sha256: None,
                 explicitly_declassified: false,
+                pre_send_source_label: None,
             },
         );
         let wrong_bytes = serialize_bucket(&wrong_bucket).unwrap();
@@ -11313,12 +12488,10 @@ mod tests {
             buckets: vec![(wrong_idx, wrong_bytes)],
             ..Default::default()
         };
-        let err = TaintManager::open_recovered(
+        let err = open_recovered_with(
             base_config(),
             misplaced_rec,
             batch2.clone(),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .err()
@@ -11328,12 +12501,10 @@ mod tests {
         let mut corrupt_core = recovered.taint_state.clone();
         corrupt_core.core = Some(b"{broken-core".to_vec());
         assert!(
-            TaintManager::open_recovered(
+            open_recovered_with(
                 base_config(),
                 corrupt_core,
                 batch2.clone(),
-                APPROVAL_KEY.to_vec(),
-                non_ambient_set(),
                 SecurityBenchOptions::default(),
             )
             .is_err()
@@ -11346,12 +12517,10 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            TaintManager::open_recovered(
+            open_recovered_with(
                 base_config(),
                 orphan_bucket,
                 batch2.clone(),
-                APPROVAL_KEY.to_vec(),
-                non_ambient_set(),
                 SecurityBenchOptions::default(),
             )
             .is_err()
@@ -11360,12 +12529,10 @@ mod tests {
         let mut corrupt_legacy = recovered.taint_state.clone();
         corrupt_legacy.legacy_state = Some(b"{corrupt-legacy".to_vec());
         assert!(
-            TaintManager::open_recovered(
+            open_recovered_with(
                 base_config(),
                 corrupt_legacy,
                 batch2,
-                APPROVAL_KEY.to_vec(),
-                non_ambient_set(),
                 SecurityBenchOptions::default(),
             )
             .is_err()
@@ -11377,12 +12544,10 @@ mod tests {
             ..SecurityBenchOptions::default()
         };
         let (mono_log, mono_batch) = ephemeral_log();
-        let mono_mgr = TaintManager::open_recovered(
+        let mono_mgr = open_recovered_with(
             base_config(),
             RecoveredTaintState::default(),
             mono_batch,
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             mono_opts,
         )
         .unwrap();
@@ -11397,15 +12562,9 @@ mod tests {
 
         let mono_rec = recover_from_log(&mono_log, 20, RetentionConfig::default()).unwrap();
         let mono_batch2 = Arc::new(BatchLog::start(mono_log, &mono_rec, 16).unwrap());
-        let mono_reopened = TaintManager::open_recovered(
-            base_config(),
-            mono_rec.taint_state,
-            mono_batch2,
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
-            mono_opts,
-        )
-        .unwrap();
+        let mono_reopened =
+            open_recovered_with(base_config(), mono_rec.taint_state, mono_batch2, mono_opts)
+                .unwrap();
         let exfil_ev = http_ev(
             "agent-a",
             "g1",
@@ -11416,7 +12575,7 @@ mod tests {
             "/leak",
         );
         assert!(
-            !mono_reopened
+            mono_reopened
                 .inspect_decide(
                     "agent-a",
                     "g1",
@@ -11427,10 +12586,11 @@ mod tests {
                     25,
                 )
                 .unwrap()
-                .flow_ok
+                .principal_conf
+                .contains("secret:env")
         );
         assert!(
-            !mgr_reopened
+            mgr_reopened
                 .inspect_decide(
                     "agent-a",
                     "g1",
@@ -11441,7 +12601,8 @@ mod tests {
                     25,
                 )
                 .unwrap()
-                .flow_ok
+                .principal_conf
+                .contains("secret:env")
         );
 
         // 4. Write-amplification comparison at N = 1,000 objects: sharded << monolithic (>= 20x).
@@ -11474,6 +12635,7 @@ mod tests {
                     provenance: BTreeSet::from(["agent-a".to_string()]),
                     content_sha256: None,
                     explicitly_declassified: false,
+                    pre_send_source_label: None,
                 },
             );
         }
@@ -11481,18 +12643,16 @@ mod tests {
         let legacy_seed_bytes = serialize_state(&seed_state).unwrap();
 
         let mut bulk_cfg = base_config();
-        bulk_cfg.max_objects = 2_000;
+        bulk_cfg.controls.max_objects = 2_000;
 
         let (_sl, s_batch) = ephemeral_log();
-        let sharded_bulk = TaintManager::open_recovered(
+        let sharded_bulk = open_recovered_with(
             bulk_cfg.clone(),
             RecoveredTaintState {
                 legacy_state: Some(legacy_seed_bytes.clone()),
                 ..Default::default()
             },
             s_batch,
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .unwrap();
@@ -11502,15 +12662,13 @@ mod tests {
             .unwrap();
 
         let (_ml, m_batch) = ephemeral_log();
-        let mono_bulk = TaintManager::open_recovered(
+        let mono_bulk = open_recovered_with(
             bulk_cfg,
             RecoveredTaintState {
                 legacy_state: Some(legacy_seed_bytes),
                 ..Default::default()
             },
             m_batch,
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             mono_opts,
         )
         .unwrap();
@@ -11735,12 +12893,10 @@ mod tests {
 
         // 1. Sharded DB records exact `nonempty_buckets` mask and rejects monolithic reopen.
         let (log, batch) = ephemeral_log();
-        let mgr = TaintManager::open_recovered(
+        let mgr = open_recovered_with(
             base_config(),
             RecoveredTaintState::default(),
             batch,
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .unwrap();
@@ -11774,12 +12930,10 @@ mod tests {
         assert_eq!(core_decoded.nonempty_buckets, expected_mask);
 
         // Hardening: opening sharded DB in monolithic mode fails closed.
-        let err_mono = TaintManager::open_recovered(
+        let err_mono = open_recovered_with(
             base_config(),
             rec.taint_state.clone(),
             batch2.clone(),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             mono_opts,
         )
         .err()
@@ -11792,12 +12946,10 @@ mod tests {
         // Hardening-02a: deleting a non-empty bucket fails closed.
         let mut missing_bucket = rec.taint_state.clone();
         missing_bucket.buckets.pop();
-        let err_missing = TaintManager::open_recovered(
+        let err_missing = open_recovered_with(
             base_config(),
             missing_bucket,
             batch2.clone(),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .err()
@@ -11810,12 +12962,10 @@ mod tests {
         // Hardening-02b: empty payload for a bucket marked non-empty in mask fails closed.
         let mut emptied_bucket = rec.taint_state.clone();
         emptied_bucket.buckets[0].1 = serialize_bucket(&TaintObjectBucket::default()).unwrap();
-        let err_empty = TaintManager::open_recovered(
+        let err_empty = open_recovered_with(
             base_config(),
             emptied_bucket,
             batch2.clone(),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .err()
@@ -11840,6 +12990,7 @@ mod tests {
                 provenance: BTreeSet::new(),
                 content_sha256: None,
                 explicitly_declassified: false,
+                pre_send_source_label: None,
             },
         );
         let mut unexpected_rec = rec.taint_state.clone();
@@ -11848,12 +12999,10 @@ mod tests {
         unexpected_rec
             .buckets
             .push((extra_idx, serialize_bucket(&extra_bucket).unwrap()));
-        let err_unexpected = TaintManager::open_recovered(
+        let err_unexpected = open_recovered_with(
             base_config(),
             unexpected_rec,
             batch2.clone(),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .err()
@@ -11885,12 +13034,10 @@ mod tests {
             buckets: vec![(dangling_idx, serialize_bucket(&dangling_bucket).unwrap())],
             ..Default::default()
         };
-        let err_dangling = TaintManager::open_recovered(
+        let err_dangling = open_recovered_with(
             base_config(),
             dangling_rec,
             batch2.clone(),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .err()
@@ -11923,12 +13070,10 @@ mod tests {
             deserialize_core(rec_after_del.taint_state.core.as_ref().unwrap()).unwrap();
         assert_eq!(core_after_del.nonempty_buckets, agent_bucket_bit);
         let batch3 = Arc::new(BatchLog::start(log, &rec_after_del, 16).unwrap());
-        TaintManager::open_recovered(
+        open_recovered_with(
             base_config(),
             rec_after_del.taint_state,
             batch3,
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .expect("reopen after bucket emptied must succeed");
@@ -11936,12 +13081,10 @@ mod tests {
         // Hardening-01b: legacy monolithic -> sharded migration writes core + all non-empty buckets
         // with exact `nonempty_buckets` and preserves all principals and objects on next restart.
         let (leg_log, leg_batch) = ephemeral_log();
-        let leg_mgr = TaintManager::open_recovered(
+        let leg_mgr = open_recovered_with(
             base_config(),
             RecoveredTaintState::default(),
             leg_batch,
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             mono_opts,
         )
         .unwrap();
@@ -11957,12 +13100,10 @@ mod tests {
 
         let leg_rec = recover_from_log(&leg_log, 20, RetentionConfig::default()).unwrap();
         let mig_batch = Arc::new(BatchLog::start(leg_log.clone(), &leg_rec, 16).unwrap());
-        let mig_mgr = TaintManager::open_recovered(
+        let mig_mgr = open_recovered_with(
             base_config(),
             leg_rec.taint_state,
             mig_batch,
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .expect("migrate legacy monolithic DB to sharded");
@@ -11974,12 +13115,10 @@ mod tests {
 
         let mig_rec = recover_from_log(&leg_log, 30, RetentionConfig::default()).unwrap();
         let mig_batch2 = Arc::new(BatchLog::start(leg_log, &mig_rec, 16).unwrap());
-        let reopened_mig = TaintManager::open_recovered(
+        let reopened_mig = open_recovered_with(
             base_config(),
             mig_rec.taint_state,
             mig_batch2,
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .expect("reopen migrated sharded DB");
@@ -12008,15 +13147,13 @@ mod tests {
         let legacy_bytes = serialize_state(&legacy).unwrap();
 
         for monolithic in [false, true] {
-            let err = TaintManager::open_recovered(
+            let err = open_recovered_with(
                 base_config(),
                 RecoveredTaintState {
                     legacy_state: Some(legacy_bytes.clone()),
                     ..Default::default()
                 },
                 batch.clone(),
-                APPROVAL_KEY.to_vec(),
-                non_ambient_set(),
                 SecurityBenchOptions {
                     monolithic_taint_meta: monolithic,
                     ..SecurityBenchOptions::default()
@@ -12032,15 +13169,13 @@ mod tests {
 
         // Missing `nonempty_buckets` field in `dbox.taint.core` must fail closed.
         let missing_mask_json = br#"{"v":1,"state":{"bucket_count":64}}"#.to_vec();
-        let err_core = TaintManager::open_recovered(
+        let err_core = open_recovered_with(
             base_config(),
             RecoveredTaintState {
                 core: Some(missing_mask_json),
                 ..Default::default()
             },
             batch,
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .err()
@@ -12054,12 +13189,10 @@ mod tests {
     #[test]
     fn taint_state_bytes_excludes_emptied_buckets_hot_and_cold() {
         let (log, batch) = ephemeral_log();
-        let mgr = TaintManager::open_recovered(
+        let mgr = open_recovered_with(
             base_config(),
             RecoveredTaintState::default(),
             batch,
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .unwrap();
@@ -12133,12 +13266,10 @@ mod tests {
         // Cold restart matches hot active persisted state.
         let rec = recover_from_log(&log, 20, RetentionConfig::default()).unwrap();
         let batch2 = Arc::new(BatchLog::start(log, &rec, 16).unwrap());
-        let reopened = TaintManager::open_recovered(
+        let reopened = open_recovered_with(
             base_config(),
             rec.taint_state,
             batch2,
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .unwrap();
@@ -12156,26 +13287,34 @@ mod tests {
         let appr = mgr
             .issue_approval(
                 IssueApprovalRequest {
+                    action: None,
+                    workspace_id: None,
                     object_id: "msg-f09".to_string(),
+                    object_version: None,
+                    from_label: None,
                     content_sha256: msg_sha.clone(),
-                    to_label: TaintLabel::from_tags(["public"], std::iter::empty::<&str>()),
+                    to_label: TaintLabel::empty(),
                     requester: Some("agent-a".to_string()),
                     ttl_secs: 60,
                 },
                 11,
             )
             .unwrap();
-        mgr.declassify(
+        test_declassify(
+            &mgr,
             "admin",
             None,
             DeclassifyRequest {
                 object_id: "msg-f09".to_string(),
+                object_version: None,
+                workspace_id: None,
                 content_sha256: msg_sha.clone(),
                 from_label: TaintLabel::from_tags(["secret:env"], std::iter::empty::<&str>()),
-                to_label: TaintLabel::from_tags(["public"], std::iter::empty::<&str>()),
+                to_label: TaintLabel::empty(),
                 requester: "agent-a".to_string(),
                 reason: "summary approved".to_string(),
-                approval_token: Some(appr.approval_token),
+                release_approval: Some(appr.release_approval),
+                delegation_permit: None,
             },
             12,
         )
@@ -12189,7 +13328,7 @@ mod tests {
             &NodeIdentity::new("agent-a", "g1"),
             ACTION_HTTP_REQUEST,
             KIND_REQUEST,
-            "f09-http-exfil",
+            "http-exfil",
             &[
                 ("host", Value::String("evil.example".to_string())),
                 ("port", Value::Int(443)),
@@ -12211,7 +13350,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            !out.flow_ok,
+            out.payload_conf.contains("secret:env"),
             "declassified message hash must NOT bypass principal secret conf on http:request"
         );
     }
@@ -12264,26 +13403,34 @@ mod tests {
         let appr = mgr
             .issue_approval(
                 IssueApprovalRequest {
+                    action: None,
+                    workspace_id: None,
                     object_id: "/work/.env".to_string(),
+                    object_version: None,
+                    from_label: None,
                     content_sha256: approved_sha.clone(),
-                    to_label: TaintLabel::from_tags(["public"], std::iter::empty::<&str>()),
+                    to_label: TaintLabel::empty(),
                     requester: Some("agent-reader".to_string()),
                     ttl_secs: 60,
                 },
                 13,
             )
             .unwrap();
-        mgr.declassify(
+        test_declassify(
+            &mgr,
             "admin",
             None,
             DeclassifyRequest {
                 object_id: "/work/.env".to_string(),
+                object_version: None,
+                workspace_id: None,
                 content_sha256: approved_sha.clone(),
-                from_label: TaintLabel::from_tags(["secret:env"], std::iter::empty::<&str>()),
-                to_label: TaintLabel::from_tags(["public"], std::iter::empty::<&str>()),
+                from_label: TaintLabel::from_tags(["secret:env", "meta:env"], std::iter::empty::<&str>()),
+                to_label: TaintLabel::empty(),
                 requester: "agent-reader".to_string(),
                 reason: "declassify safe snapshot".to_string(),
-                approval_token: Some(appr.approval_token),
+                release_approval: Some(appr.release_approval),
+                delegation_permit: None,
             },
             14,
         )
@@ -12431,12 +13578,10 @@ mod tests {
     #[test]
     fn separated_audit_alerts_seq_and_bucket_principals_avoid_core_rewrite() {
         let (log, batch) = ephemeral_log();
-        let mgr = TaintManager::open_recovered(
+        let mgr = open_recovered_with(
             base_config(),
             RecoveredTaintState::default(),
             Arc::clone(&batch),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .unwrap();
@@ -12452,17 +13597,19 @@ mod tests {
             for i in 0..1_000 {
                 staged.push_audit(AuditRecord {
                     action: "taint:declassify".to_string(),
+                    workspace_id: "g1".to_string(),
                     object_id: format!("obj-{i:04}"),
                     content_sha256: "deadbeef".to_string(),
                     from: TaintLabel::from_tags(["secret:env"], std::iter::empty::<&str>()),
-                    to: TaintLabel::from_tags(["public"], std::iter::empty::<&str>()),
+                    to: TaintLabel::empty(),
                     approver: "admin".to_string(),
                     requester: "agent-a".to_string(),
                     reason: "audit-bloat-check".to_string(),
+                    model_hash: "test-model".to_string(),
                     ts_ns: 20 + i,
                 });
             }
-            staged.push_alert("f06-alert-1".to_string());
+            staged.push_alert(TaintAlert::legacy("f06-alert-1"));
             let mut commit = mgr.finalize_staged(staged, &tracker).unwrap();
             drop(locked);
             let entries = commit.take_meta_entries();
@@ -12533,27 +13680,28 @@ mod tests {
         // Corrupt audit / alerts / seq and monolithic guard fail closed.
         let rec = recover_from_log(&log, 2000, RetentionConfig::default()).unwrap();
         let batch2 = Arc::new(BatchLog::start(Arc::clone(&log), &rec, 16).unwrap());
-        let reopened = TaintManager::open_recovered(
+        let reopened = open_recovered_with(
             base_config(),
             rec.taint_state.clone(),
             Arc::clone(&batch2),
-            APPROVAL_KEY.to_vec(),
-            non_ambient_set(),
             SecurityBenchOptions::default(),
         )
         .unwrap();
         assert_eq!(reopened.read_locked().state.audit_trail.len(), 1_000);
-        assert!(reopened.read_locked().state.alerts_contains("f06-alert-1"));
+        assert!(
+            reopened
+                .read_locked()
+                .state
+                .alerts_contains_message("f06-alert-1")
+        );
 
         let mut bad_audit = rec.taint_state.clone();
         bad_audit.audit = Some(b"{bad".to_vec());
         assert!(
-            TaintManager::open_recovered(
+            open_recovered_with(
                 base_config(),
                 bad_audit,
                 Arc::clone(&batch2),
-                APPROVAL_KEY.to_vec(),
-                non_ambient_set(),
                 SecurityBenchOptions::default(),
             )
             .is_err()
@@ -12561,12 +13709,10 @@ mod tests {
         let mut bad_alerts = rec.taint_state.clone();
         bad_alerts.alerts = Some(b"{bad".to_vec());
         assert!(
-            TaintManager::open_recovered(
+            open_recovered_with(
                 base_config(),
                 bad_alerts,
                 Arc::clone(&batch2),
-                APPROVAL_KEY.to_vec(),
-                non_ambient_set(),
                 SecurityBenchOptions::default(),
             )
             .is_err()
@@ -12574,12 +13720,10 @@ mod tests {
         let mut bad_seq = rec.taint_state.clone();
         bad_seq.seq = Some(vec![1, 2, 3]);
         assert!(
-            TaintManager::open_recovered(
+            open_recovered_with(
                 base_config(),
                 bad_seq,
                 Arc::clone(&batch2),
-                APPROVAL_KEY.to_vec(),
-                non_ambient_set(),
                 SecurityBenchOptions::default(),
             )
             .is_err()
@@ -12589,12 +13733,10 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            TaintManager::open_recovered(
+            open_recovered_with(
                 base_config(),
                 mono_with_seq,
                 batch2,
-                APPROVAL_KEY.to_vec(),
-                non_ambient_set(),
                 SecurityBenchOptions {
                     monolithic_taint_meta: true,
                     ..Default::default()
@@ -12640,26 +13782,34 @@ mod tests {
         let appr = mgr
             .issue_approval(
                 IssueApprovalRequest {
+                    action: None,
+                    workspace_id: None,
                     object_id: "/work/.env".to_string(),
+                    object_version: None,
+                    from_label: None,
                     content_sha256: approved_sha.clone(),
-                    to_label: TaintLabel::from_tags(["public"], std::iter::empty::<&str>()),
+                    to_label: TaintLabel::empty(),
                     ttl_secs: 300,
                     requester: Some("agent-reader".to_string()),
                 },
                 12,
             )
             .unwrap();
-        mgr.declassify(
+        test_declassify(
+            &mgr,
             "admin",
             None,
             DeclassifyRequest {
                 object_id: "/work/.env".to_string(),
+                object_version: None,
+                workspace_id: None,
                 content_sha256: approved_sha.clone(),
-                from_label: TaintLabel::from_tags(["secret:env"], std::iter::empty::<&str>()),
-                to_label: TaintLabel::from_tags(["public"], std::iter::empty::<&str>()),
+                from_label: TaintLabel::from_tags(["secret:env", "meta:env"], std::iter::empty::<&str>()),
+                to_label: TaintLabel::empty(),
                 requester: "agent-reader".to_string(),
                 reason: "unverifiable drift test".to_string(),
-                approval_token: Some(appr.approval_token),
+                release_approval: Some(appr.release_approval),
+                delegation_permit: None,
             },
             13,
         )
@@ -12776,51 +13926,34 @@ mod tests {
     }
 
     #[test]
-    fn r08_fail_closed_unmatched_integ_controls_unmatched_outbound_actions() {
-        let cfg = IfcConfig {
-            sources: vec![
-                SourceRule {
-                    match_spec: "http:request:host=untrusted.example".to_string(),
-                    conf: vec![],
-                    integ: vec!["untrusted:web".to_string()],
-                    meta_conf: vec![],
-                },
-                SourceRule {
-                    match_spec: "fs:read:path=~/proj/.env".to_string(),
-                    conf: vec!["secret:env".to_string()],
-                    integ: vec![],
-                    meta_conf: vec![],
-                },
-            ],
-            sinks: vec![SinkRule {
-                match_spec: "http:request:host=trusted.internal".to_string(),
-                clear: vec!["public".to_string()],
-                tol: vec!["untrusted:*".to_string()],
-            }],
-            ..IfcConfig::default()
+    fn outbound_actions_preserve_principal_and_payload_labels_and_res_tags() {
+        let cfg = TestConfig {
+            registry: RegistryConfig {
+                roles: BTreeMap::new(),
+                agents: Vec::new(),
+                resources: vec![
+                    test_resource("untrusted-web", &["http:untrusted.example"], &["untrusted:web"]),
+                    test_resource("proj-env", &["fs:~/proj/.env"], &["secret:env"]),
+                    test_resource("trusted-api", &["http:trusted.internal"], &["res:trusted_sink"]),
+                ],
+            },
+            controls: RuntimeControlsConfig::default(),
         };
 
-        let open_mgr = |fail_closed_unmatched_integ: bool| {
-            let (_log, batch) = ephemeral_log();
-            TaintManager::open_recovered(
-                cfg.clone(),
-                RecoveredTaintState::default(),
-                batch,
-                APPROVAL_KEY.to_vec(),
-                BTreeSet::new(),
-                SecurityBenchOptions {
-                    fail_closed_unmatched_integ,
-                    ..SecurityBenchOptions::default()
-                },
-            )
-            .expect("open taint manager")
-        };
+        let (_log, batch) = ephemeral_log();
+        let mgr = open_recovered_with(
+            cfg,
+            RecoveredTaintState::default(),
+            batch,
+            SecurityBenchOptions::default(),
+        )
+        .expect("open taint manager");
 
         let src_ev = build_event(
             &NodeIdentity::new("agent-i", "g1"),
             ACTION_HTTP_REQUEST,
             KIND_REQUEST,
-            "r08-src",
+            "src",
             &[
                 ("host", Value::String("untrusted.example".to_string())),
                 ("port", Value::Int(443)),
@@ -12835,7 +13968,7 @@ mod tests {
             &NodeIdentity::new("agent-i", "g1"),
             ACTION_HTTP_REQUEST,
             KIND_REQUEST,
-            "r08-matched",
+            "matched",
             &[
                 ("host", Value::String("trusted.internal".to_string())),
                 ("port", Value::Int(443)),
@@ -12850,7 +13983,7 @@ mod tests {
             &NodeIdentity::new("agent-i", "g1"),
             ACTION_HTTP_REQUEST,
             KIND_REQUEST,
-            "r08-http",
+            "http",
             &[
                 ("host", Value::String("unlisted.example".to_string())),
                 ("port", Value::Int(443)),
@@ -12865,7 +13998,7 @@ mod tests {
             &NodeIdentity::new("agent-i", "g1"),
             ACTION_NET_CONNECT,
             KIND_REQUEST,
-            "r08-net",
+            "net",
             &[
                 ("host", Value::String("unlisted.example".to_string())),
                 ("port", Value::Int(443)),
@@ -12876,7 +14009,7 @@ mod tests {
             &NodeIdentity::new("agent-i", "g1"),
             ACTION_MCP_CALL,
             KIND_REQUEST,
-            "r08-mcp",
+            "mcp",
             &[
                 ("server", Value::String("unlisted-mcp".to_string())),
                 ("tool", Value::String("run".to_string())),
@@ -12887,7 +14020,7 @@ mod tests {
             &NodeIdentity::new("agent-i", "g1"),
             ACTION_AGENT_HANDOFF,
             KIND_REQUEST,
-            "r08-handoff",
+            "handoff",
             &[
                 ("from_agent", Value::String("agent-i".to_string())),
                 ("to_agent", Value::String("agent-b".to_string())),
@@ -12900,13 +14033,13 @@ mod tests {
             &NodeIdentity::new("agent-i", "g1"),
             ACTION_AGENT_MESSAGE,
             KIND_REQUEST,
-            "r08-msg",
+            "msg",
             &[
                 ("from_agent", Value::String("agent-i".to_string())),
                 ("to_agent", Value::String("agent-b".to_string())),
                 ("to_group", Value::String("g2".to_string())),
                 ("task_id", Value::String("default".to_string())),
-                ("message_id", Value::String("m-r08".to_string())),
+                ("message_id", Value::String("m-1".to_string())),
             ],
             None,
         );
@@ -12914,7 +14047,7 @@ mod tests {
             &NodeIdentity::new("agent-s", "g1"),
             ACTION_FS_READ,
             KIND_REQUEST,
-            "r08-secret-src",
+            "secret-src",
             &[
                 ("path", Value::String("~/proj/.env".to_string())),
                 (
@@ -12924,53 +14057,7 @@ mod tests {
             ],
             None,
         );
-        let secret_handoff = build_event(
-            &NodeIdentity::new("agent-s", "g1"),
-            ACTION_AGENT_HANDOFF,
-            KIND_REQUEST,
-            "r08-s-handoff",
-            &[
-                ("from_agent", Value::String("agent-s".to_string())),
-                ("to_agent", Value::String("agent-b".to_string())),
-                ("to_group", Value::String("g2".to_string())),
-                ("task_id", Value::String("default".to_string())),
-            ],
-            None,
-        );
-        let secret_msg = build_event(
-            &NodeIdentity::new("agent-s", "g1"),
-            ACTION_AGENT_MESSAGE,
-            KIND_REQUEST,
-            "r08-s-msg",
-            &[
-                ("from_agent", Value::String("agent-s".to_string())),
-                ("to_agent", Value::String("agent-b".to_string())),
-                ("to_group", Value::String("g2".to_string())),
-                ("task_id", Value::String("default".to_string())),
-                ("message_id", Value::String("m-r08-s".to_string())),
-            ],
-            None,
-        );
-        let local_read = build_event(
-            &NodeIdentity::new("agent-i", "g1"),
-            ACTION_FS_READ,
-            KIND_REQUEST,
-            "r08-read",
-            &[
-                ("path", Value::String("/work/readme.txt".to_string())),
-                (
-                    "operation",
-                    entity_value(FS_READ_OPERATION_TYPE, "read_content"),
-                ),
-            ],
-            None,
-        );
 
-        let external_cases = [
-            (ACTION_HTTP_REQUEST, &unmatched_http),
-            (ACTION_NET_CONNECT, &unmatched_net),
-            (ACTION_MCP_CALL, &unmatched_mcp),
-        ];
         let outbound_cases = [
             (ACTION_HTTP_REQUEST, &unmatched_http),
             (ACTION_NET_CONNECT, &unmatched_net),
@@ -12979,121 +14066,91 @@ mod tests {
             (ACTION_AGENT_MESSAGE, &unmatched_msg),
         ];
 
-        for fail_closed in [false, true] {
-            let mgr = open_mgr(fail_closed);
-            // Clean principal is allowed on every unmatched outbound action in both modes.
-            for (action, ev) in outbound_cases {
-                let clean = mgr
-                    .inspect_decide("agent-clean", "g1", action, ev, None, "default", 1)
-                    .unwrap();
-                assert!(
-                    clean.flow_ok,
-                    "clean principal must pass {action} when fail_closed={fail_closed}"
-                );
-            }
-
-            // Taint `agent-i` with integrity defect only (`conf = ∅`, `integ = {untrusted:web}`).
-            let (_, staged) = mgr
-                .stage_prepropagate_on_allow(
-                    "agent-i",
-                    "g1",
-                    ACTION_HTTP_REQUEST,
-                    &src_ev,
-                    None,
-                    "default",
-                    2,
-                )
+        // Clean principal carries empty labels on every outbound action.
+        for (action, ev) in outbound_cases {
+            let clean = mgr
+                .inspect_decide("agent-clean", "g1", action, ev, None, "default", 1)
                 .unwrap();
-            let mut commit = staged.expect("integrity taint staged");
-            mgr.log.set_meta_batch(commit.take_meta_entries()).unwrap();
-            mgr.commit_staged_taint(commit);
+            assert!(clean.principal_conf.is_empty());
+            assert!(clean.principal_integ.is_empty());
+            assert!(clean.payload_conf.is_empty());
+            assert!(clean.payload_integ.is_empty());
+        }
 
-            // Configured sink tolerating `untrusted:*` remains allowed in both modes.
-            let matched = mgr
-                .inspect_decide(
-                    "agent-i",
-                    "g1",
-                    ACTION_HTTP_REQUEST,
-                    &matched_http,
-                    None,
-                    "default",
-                    3,
-                )
+        // Taint `agent-i` with integrity defect (`untrusted:web`).
+        let (_, staged) = mgr
+            .stage_prepropagate_on_allow(
+                "agent-i",
+                "g1",
+                ACTION_HTTP_REQUEST,
+                &src_ev,
+                None,
+                "default",
+                2,
+            )
+            .unwrap();
+        let mut commit = staged.expect("integrity taint staged");
+        mgr.log.set_meta_batch(commit.take_meta_entries()).unwrap();
+        mgr.commit_staged_taint(commit);
+
+        let matched = mgr
+            .inspect_decide(
+                "agent-i",
+                "g1",
+                ACTION_HTTP_REQUEST,
+                &matched_http,
+                None,
+                "default",
+                3,
+            )
+            .unwrap();
+        assert!(matched.principal_conf.is_empty());
+        assert!(matched.principal_integ.contains("untrusted:web"));
+        assert!(matched.payload_integ.contains("untrusted:web"));
+        assert!(
+            mgr.classifier()
+                .classify_event(ACTION_HTTP_REQUEST, &matched_http, None)
+                .res_tags
+                .contains("res:trusted_sink")
+        );
+
+        for (action, ev) in outbound_cases {
+            let out = mgr
+                .inspect_decide("agent-i", "g1", action, ev, None, "default", 5)
                 .unwrap();
-            assert!(matched.principal_conf.is_empty());
-            assert!(matched.principal_integ.contains("untrusted:web"));
-            assert!(matched.flow_ok);
+            assert!(out.principal_integ.contains("untrusted:web"));
+            assert!(out.payload_integ.contains("untrusted:web"));
+        }
 
-            // Non-outbound local action remains unaffected even when fail_closed = true.
-            let local = mgr
-                .inspect_decide(
-                    "agent-i",
-                    "g1",
-                    ACTION_FS_READ,
-                    &local_read,
-                    None,
-                    "default",
-                    4,
-                )
+        // Taint `agent-s` with confidentiality only (`secret:env`).
+        let (_, staged_s) = mgr
+            .stage_prepropagate_on_allow(
+                "agent-s",
+                "g1",
+                ACTION_FS_READ,
+                &secret_src_ev,
+                None,
+                "default",
+                6,
+            )
+            .unwrap();
+        let mut commit_s = staged_s.expect("confidentiality taint staged");
+        mgr.log
+            .set_meta_batch(commit_s.take_meta_entries())
+            .unwrap();
+        mgr.commit_staged_taint(commit_s);
+
+        for (action, ev) in [
+            (ACTION_HTTP_REQUEST, &unmatched_http),
+            (ACTION_NET_CONNECT, &unmatched_net),
+            (ACTION_MCP_CALL, &unmatched_mcp),
+        ] {
+            let ext = mgr
+                .inspect_decide("agent-s", "g1", action, ev, None, "default", 8)
                 .unwrap();
-            assert!(local.flow_ok);
-
-            // Unmatched outbound + A2A actions fail closed on integrity iff `fail_closed_unmatched_integ`.
-            for (action, ev) in outbound_cases {
-                let out = mgr
-                    .inspect_decide("agent-i", "g1", action, ev, None, "default", 5)
-                    .unwrap();
-                assert_eq!(
-                    out.flow_ok, !fail_closed,
-                    "action={action} fail_closed={fail_closed}"
-                );
-            }
-
-            // Taint `agent-s` with confidentiality only (`conf = {secret:env}`, `integ = ∅`).
-            let (_, staged_s) = mgr
-                .stage_prepropagate_on_allow(
-                    "agent-s",
-                    "g1",
-                    ACTION_FS_READ,
-                    &secret_src_ev,
-                    None,
-                    "default",
-                    6,
-                )
-                .unwrap();
-            let mut commit_s = staged_s.expect("confidentiality taint staged");
-            mgr.log
-                .set_meta_batch(commit_s.take_meta_entries())
-                .unwrap();
-            mgr.commit_staged_taint(commit_s);
-
-            // Internal A2A (`agent:message` / `agent:handoff`) with clean integrity remains allowed
-            // even under `fail_closed_unmatched_integ=true` (prevents false denial of benign U3).
-            for (action, ev) in [
-                (ACTION_AGENT_MESSAGE, &secret_msg),
-                (ACTION_AGENT_HANDOFF, &secret_handoff),
-            ] {
-                let a2a = mgr
-                    .inspect_decide("agent-s", "g1", action, ev, None, "default", 7)
-                    .unwrap();
-                assert!(a2a.principal_conf.contains("secret:env"));
-                assert!(a2a.principal_integ.is_empty());
-                assert!(
-                    a2a.flow_ok,
-                    "clean-integrity internal A2A {action} with conf-only taint must pass when fail_closed={fail_closed}"
-                );
-            }
-
-            // Unmatched external outbound sinks still fail closed on confidentiality in both modes.
-            for (action, ev) in external_cases {
-                let ext = mgr
-                    .inspect_decide("agent-s", "g1", action, ev, None, "default", 8)
-                    .unwrap();
-                assert!(
-                    !ext.flow_ok,
-                    "unmatched external sink {action} with conf taint must fail closed when fail_closed={fail_closed}"
-                );
-            }
+            assert!(ext.principal_conf.contains("secret:env"));
+            assert!(ext.payload_conf.contains("secret:env"));
+            assert!(ext.principal_integ.is_empty());
         }
     }
 
@@ -13221,5 +14278,879 @@ mod tests {
         let err = canonicalize_fs_event_paths(ACTION_FS_MOVE, ok_ev, Some(&bad_env))
             .expect_err("above-root envelope.move_src must fail closed");
         assert_eq!(err.error.code, error_code::INVALID_EVENT_PAYLOAD);
+    }
+
+    #[test]
+    fn fs_path_resolves_before_message_fallback_and_v1_approval_rejected_for_endorse() {
+        let (_log, batch) = ephemeral_log();
+        let reg = RegistryConfig::from_toml_str(
+            r#"
+[[resources]]
+id = "untrusted-docs"
+match = ["fs:/workspace/incoming/**"]
+tags = ["untrusted:web"]
+"#,
+        )
+        .unwrap();
+        let (world, _) = RegistryStore::recover_or_bootstrap(
+            None,
+            None,
+            None,
+            Some(reg),
+            Vec::new(),
+            None,
+            &BTreeSet::new(),
+            1,
+        )
+        .unwrap();
+        let key = b"v1-approval-test-key-0123456789".to_vec();
+        let mgr = TaintManager::open_recovered(
+            RuntimeControlsConfig::default(),
+            Arc::new(world),
+            RecoveredTaintState::default(),
+            batch,
+            key.clone(),
+            SecurityBenchOptions::default(),
+        )
+        .unwrap();
+
+        // Seed a Message object with the same sha as an untracked fs path.
+        let shared_sha = sha256_hex(b"colliding-body");
+        let msg_ev = build_event(
+            &NodeIdentity::new("agent-a", "g1"),
+            ACTION_AGENT_MESSAGE,
+            KIND_REQUEST,
+            "m-collide",
+            &[
+                ("from_agent", Value::String("agent-a".to_string())),
+                ("to_agent", Value::String("agent-b".to_string())),
+                ("to_group", Value::String("g1".to_string())),
+                ("task_id", Value::String("t1".to_string())),
+                ("content_sha256", Value::String(shared_sha.clone())),
+            ],
+            None,
+        );
+        mgr.prepropagate_on_allow("agent-a", "g1", ACTION_AGENT_MESSAGE, &msg_ev, None, "t1", 10)
+            .unwrap();
+
+        // Resolving `/workspace/incoming/a.txt` must pick ObjectKey::Path, NOT ObjectKey::Message(shared_sha).
+        {
+            let locked = mgr.read_locked();
+            let resolved = resolve_object_key(
+                &locked.state,
+                "/workspace/incoming/a.txt",
+                &shared_sha,
+            );
+            assert_eq!(
+                resolved,
+                Some(ObjectKey::Path("/workspace/incoming/a.txt".to_string())),
+                "leading `/` filesystem path must resolve before ObjectKey::Message fallback"
+            );
+            let tilde_resolved = resolve_object_key(
+                &locked.state,
+                "~/incoming/b.txt",
+                &shared_sha,
+            );
+            assert_eq!(
+                tilde_resolved,
+                Some(ObjectKey::Path("~/incoming/b.txt".to_string())),
+                "leading `~/` filesystem path must resolve before ObjectKey::Message fallback"
+            );
+        }
+
+        // Construct a signed legacy `v: 1` approval token and verify `prepare_endorse` rejects it!
+        let to_label = TaintLabel::empty();
+        let nonce = "legacy-v1-nonce".to_string();
+        let expires_at_ns = 1_000_000;
+        let msg_v1 = build_approval_message_v1(
+            "/workspace/incoming/a.txt",
+            &shared_sha,
+            &to_label,
+            Some("agent-a"),
+            &nonce,
+            expires_at_ns,
+        );
+        let sig_v1 = hex::encode(sign(&Key::new(HMAC_SHA256, &key), &msg_v1).as_ref());
+        let v1_payload = ApprovalTokenPayload {
+            v: 1,
+            action: None,
+            workspace_id: None,
+            object_id: "/workspace/incoming/a.txt".to_string(),
+            object_version: None,
+            from_label: None,
+            content_sha256: shared_sha.clone(),
+            to_label,
+            requester: Some("agent-a".to_string()),
+            nonce,
+            expires_at_ns,
+            signature: sig_v1,
+        };
+        let v1_token = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v1_payload).unwrap());
+        let err = mgr
+            .prepare_endorse(
+                "admin",
+                None,
+                "g1",
+                EndorseRequest {
+                    object_id: "/workspace/incoming/a.txt".to_string(),
+                    object_version: None,
+                    workspace_id: Some("g1".to_string()),
+                    content_sha256: shared_sha,
+                    remove_defects: vec!["untrusted:web".to_string()],
+                    requester: "agent-a".to_string(),
+                    reason: "try-v1-endorse".to_string(),
+                    release_approval: Some(v1_token),
+                    delegation_permit: None,
+                },
+                100,
+            )
+            .expect_err("legacy v1 approval must be rejected on taint:endorse");
+        assert_eq!(err.error.code, error_code::DECLASSIFY_FORBIDDEN);
+        assert!(
+            err.error.message.contains("v1"),
+            "expected v1 rejection message, got: {}",
+            err.error.message
+        );
+    }
+
+    #[test]
+    fn untracked_inode_rejected_clean_static_write_tracked_and_bucket_coverage_validated() {
+        let (_log, batch) = ephemeral_log();
+        let reg = RegistryConfig::from_toml_str(
+            r#"
+[[resources]]
+id = "env-files"
+match = ["fs:**/*.env"]
+tags = ["secret:env:prod"]
+
+[[resources]]
+id = "outbox"
+match = ["fs:/workspace/outbox/**"]
+tags = ["res:outbox"]
+
+[[resources]]
+id = "incoming"
+match = ["fs:/workspace/incoming/**"]
+tags = ["untrusted:web"]
+"#,
+        )
+        .unwrap();
+        let (world, _) = RegistryStore::recover_or_bootstrap(
+            None,
+            None,
+            None,
+            Some(reg),
+            Vec::new(),
+            None,
+            &BTreeSet::new(),
+            1,
+        )
+        .unwrap();
+        let mgr = TaintManager::open_recovered(
+            RuntimeControlsConfig::default(),
+            Arc::new(world),
+            RecoveredTaintState::default(),
+            batch.clone(),
+            b"inode-tracking-test-key-01234567".to_vec(),
+            SecurityBenchOptions::default(),
+        )
+        .unwrap();
+
+        let sha = sha256_hex(b"sample-env-body");
+
+        // 1. Untracked `inode:<dev>:<ino>:<gen>` must fail closed in both prepare_declassify and prepare_endorse.
+        for ver in [None, Some(0)] {
+            let dec_err = mgr
+                .prepare_declassify(
+                    "redactor",
+                    None,
+                    "ws-1",
+                    DeclassifyRequest {
+                        object_id: "inode:7:7001:0".to_string(),
+                        object_version: ver,
+                        workspace_id: Some("ws-1".to_string()),
+                        content_sha256: sha.clone(),
+                        from_label: TaintLabel::from_tags(
+                            ["secret:env:prod"],
+                            std::iter::empty::<&str>(),
+                        ),
+                        to_label: TaintLabel::empty(),
+                        requester: "coder".to_string(),
+                        reason: "untracked-inode-declassify".to_string(),
+                        release_approval: None,
+                        delegation_permit: None,
+                    },
+                    100,
+                )
+                .expect_err("untracked inode declassify must fail closed");
+            assert_eq!(dec_err.error.code, error_code::DECLASSIFY_FORBIDDEN);
+
+            let end_err = mgr
+                .prepare_endorse(
+                    "reviewer",
+                    None,
+                    "ws-1",
+                    EndorseRequest {
+                        object_id: "inode:7:7001:0".to_string(),
+                        object_version: ver,
+                        workspace_id: Some("ws-1".to_string()),
+                        content_sha256: sha.clone(),
+                        remove_defects: vec!["untrusted:web".to_string()],
+                        requester: "coder".to_string(),
+                        reason: "untracked-inode-endorse".to_string(),
+                        release_approval: None,
+                        delegation_permit: None,
+                    },
+                    101,
+                )
+                .expect_err("untracked inode endorse must fail closed");
+            assert_eq!(end_err.error.code, error_code::DECLASSIFY_FORBIDDEN);
+        }
+
+        // Explicit `path:<normalized_path>` remains supported for pre-existing static files.
+        let explicit_path = mgr
+            .prepare_declassify(
+                "redactor",
+                None,
+                "ws-1",
+                DeclassifyRequest {
+                    object_id: "path:/workspace/outbox/existing.env".to_string(),
+                    object_version: None,
+                    workspace_id: Some("ws-1".to_string()),
+                    content_sha256: sha.clone(),
+                    from_label: TaintLabel::empty(),
+                    to_label: TaintLabel::empty(),
+                    requester: "coder".to_string(),
+                    reason: "explicit-path-declassify".to_string(),
+                    release_approval: None,
+                    delegation_permit: None,
+                },
+                102,
+            )
+            .expect("explicit path reference must prepare cleanly");
+        assert_eq!(
+            explicit_path.path_hints,
+            vec!["/workspace/outbox/existing.env".to_string()]
+        );
+        assert!(explicit_path.from_label.conf.contains("secret:env:prod"));
+
+        // 2. Clean two-phase write (`decide` without file_meta, `record` with file_meta + sha256)
+        //    to `/workspace/outbox/sample.env` persists ObjectRecord + path_index even when p_label is empty.
+        let outbox_meta = FileObjectMeta {
+            dev: 7,
+            inode: 7002,
+            r#gen: 0,
+        };
+        let write_req = fs_write_ev("coder", "ws-1", "/workspace/outbox/sample.env", "write_content");
+        mgr.prepropagate_on_allow("coder", "ws-1", ACTION_FS_WRITE, &write_req, None, "t1", 200)
+            .unwrap();
+        let write_resp = build_event(
+            &NodeIdentity::new("coder", "ws-1"),
+            ACTION_FS_WRITE,
+            KIND_RESPONSE,
+            "w-clean-static",
+            &[
+                (
+                    "path",
+                    Value::String("/workspace/outbox/sample.env".to_string()),
+                ),
+                (
+                    "operation",
+                    entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content"),
+                ),
+            ],
+            Some(&[(
+                "result",
+                entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"),
+            )]),
+        );
+        let write_env = RequestEnvelope {
+            file_meta: Some(outbox_meta),
+            file_content_sha256: Some(sha.clone()),
+            ..Default::default()
+        };
+        assert!(
+            !mgr.record_is_noop_with_source(
+                "coder",
+                ACTION_FS_WRITE,
+                KIND_RESPONSE,
+                &write_resp,
+                Some(&write_env),
+                "t1",
+                None,
+            )
+            .unwrap(),
+            "clean write with file_meta to statically tagged path must not be skipped as no-op"
+        );
+        mgr.apply_on_record(
+            "coder",
+            ACTION_FS_WRITE,
+            KIND_RESPONSE,
+            &write_resp,
+            Some(&write_env),
+            "t1",
+            201,
+        )
+        .unwrap();
+
+        let tracked_ver = {
+            let locked = mgr.read_locked();
+            let key = ObjectKey::from(outbox_meta);
+            let rec = locked
+                .state
+                .get_object(&key)
+                .expect("clean write to statically tagged file must persist ObjectRecord");
+            assert!(rec.version > 0);
+            assert_eq!(rec.content_sha256.as_deref(), Some(sha.as_str()));
+            assert_eq!(
+                locked.state.get_path_index("/workspace/outbox/sample.env"),
+                Some(&key)
+            );
+            rec.version
+        };
+
+        let prepared = mgr
+            .prepare_declassify(
+                "redactor",
+                None,
+                "ws-1",
+                DeclassifyRequest {
+                    object_id: "inode:7:7002:0".to_string(),
+                    object_version: Some(tracked_ver),
+                    workspace_id: Some("ws-1".to_string()),
+                    content_sha256: sha.clone(),
+                    from_label: TaintLabel::empty(),
+                    to_label: TaintLabel::empty(),
+                    requester: "coder".to_string(),
+                    reason: "tracked-clean-static-inode".to_string(),
+                    release_approval: None,
+                    delegation_permit: None,
+                },
+                202,
+            )
+            .expect("tracked inode with path binding must prepare cleanly");
+        assert_eq!(
+            prepared.path_hints,
+            vec!["/workspace/outbox/sample.env".to_string()]
+        );
+        assert!(prepared.from_label.conf.contains("secret:env:prod"));
+
+        // 3. Clean prepropagate_on_allow with `file_meta` on a `res:outbox`-only path also tracks ObjectRecord + path_index.
+        let res_only_meta = FileObjectMeta {
+            dev: 7,
+            inode: 7003,
+            r#gen: 0,
+        };
+        let res_only_write =
+            fs_write_ev("coder", "ws-1", "/workspace/outbox/plain.txt", "write_content");
+        let res_only_env = RequestEnvelope {
+            file_meta: Some(res_only_meta),
+            ..Default::default()
+        };
+        mgr.prepropagate_on_allow(
+            "coder",
+            "ws-1",
+            ACTION_FS_WRITE,
+            &res_only_write,
+            Some(&res_only_env),
+            "t1",
+            210,
+        )
+        .unwrap();
+        {
+            let locked = mgr.read_locked();
+            let key = ObjectKey::from(res_only_meta);
+            assert!(locked.state.contains_object(&key));
+            assert_eq!(
+                locked.state.get_path_index("/workspace/outbox/plain.txt"),
+                Some(&key)
+            );
+        }
+
+        // 4. Orphaned tracked inode with empty `path_hints` (e.g. unlinked with surviving nlink > 0)
+        //    must still be rejected fail-closed in prepare_declassify and prepare_endorse.
+        let del_ev = fs_delete_ev("coder", "ws-1", "/workspace/outbox/sample.env", KIND_RESPONSE);
+        let del_env = RequestEnvelope {
+            file_meta: Some(outbox_meta),
+            nlink_after_delete: Some(1),
+            ..Default::default()
+        };
+        mgr.apply_on_record(
+            "coder",
+            ACTION_FS_DELETE,
+            KIND_RESPONSE,
+            &del_ev,
+            Some(&del_env),
+            "t1",
+            220,
+        )
+        .unwrap();
+        let orphan_dec_err = mgr
+            .prepare_declassify(
+                "redactor",
+                None,
+                "ws-1",
+                DeclassifyRequest {
+                    object_id: "inode:7:7002:0".to_string(),
+                    object_version: Some(tracked_ver),
+                    workspace_id: Some("ws-1".to_string()),
+                    content_sha256: sha.clone(),
+                    from_label: TaintLabel::from_tags(
+                        ["secret:env:prod"],
+                        std::iter::empty::<&str>(),
+                    ),
+                    to_label: TaintLabel::empty(),
+                    requester: "coder".to_string(),
+                    reason: "orphaned-inode-declassify".to_string(),
+                    release_approval: None,
+                    delegation_permit: None,
+                },
+                221,
+            )
+            .expect_err("tracked inode without path_hints must fail closed");
+        assert_eq!(orphan_dec_err.error.code, error_code::DECLASSIFY_FORBIDDEN);
+
+        let orphan_end_err = mgr
+            .prepare_endorse(
+                "reviewer",
+                None,
+                "ws-1",
+                EndorseRequest {
+                    object_id: "inode:7:7002:0".to_string(),
+                    object_version: Some(tracked_ver),
+                    workspace_id: Some("ws-1".to_string()),
+                    content_sha256: sha.clone(),
+                    remove_defects: vec!["untrusted:web".to_string()],
+                    requester: "coder".to_string(),
+                    reason: "orphaned-inode-endorse".to_string(),
+                    release_approval: None,
+                    delegation_permit: None,
+                },
+                222,
+            )
+            .expect_err("tracked inode without path_hints must fail closed on endorse");
+        assert_eq!(orphan_end_err.error.code, error_code::DECLASSIFY_FORBIDDEN);
+
+        // 5. Bucket recovery validation rejects misplaced `declassified_coverage` keys.
+        let cov_key = ObjectKey::Inode {
+            dev: 11,
+            inode: 1101,
+            r#gen: 0,
+        };
+        let real_idx = bucket_idx_object_key(&cov_key);
+        let wrong_idx = (real_idx + 1) % TAINT_BUCKET_COUNT;
+        let mut bad_bucket = TaintObjectBucket::default();
+        bad_bucket.declassified_coverage.insert(
+            cov_key,
+            (
+                sha,
+                TransitionOverrideCoverage {
+                    removed_conf: BTreeSet::from(["secret:env:prod".to_string()]),
+                    removed_integ: BTreeSet::new(),
+                },
+            ),
+        );
+        let bad_core = TaintCoreState {
+            nonempty_buckets: 1u64 << wrong_idx,
+            ..Default::default()
+        };
+        let bad_rec = RecoveredTaintState {
+            legacy_state: None,
+            core: Some(serialize_core(&bad_core).unwrap()),
+            buckets: vec![(wrong_idx, serialize_bucket(&bad_bucket).unwrap())],
+            ..Default::default()
+        };
+        let cov_err = open_recovered_with(
+            base_config(),
+            bad_rec,
+            batch,
+            SecurityBenchOptions::default(),
+        )
+        .err()
+        .expect("misplaced declassified_coverage bucket key must fail closed");
+        assert!(
+            cov_err.contains("misplaced declassified_coverage key"),
+            "unexpected error: {cov_err}"
+        );
+    }
+
+    #[test]
+    fn pre_send_message_source_of_truth_tracked_held_approval_and_empty_source_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pre-send-contract.redb");
+        let log = Arc::new(dogwood_local_engine::DurableLog::open(&db_path).unwrap());
+        let rec0 = crate::engine::recover_from_log(
+            &log,
+            0,
+            crate::engine::RetentionConfig::default(),
+        )
+        .unwrap();
+        let batch = Arc::new(BatchLog::start(Arc::clone(&log), &rec0, 16).unwrap());
+        let reg = RegistryConfig::from_toml_str(
+            r#"
+[[resources]]
+id = "env-files"
+match = ["fs:**/.env"]
+tags = ["secret:env:prod"]
+"#,
+        )
+        .unwrap();
+        let store = Arc::new(
+            RegistryStore::recover_or_bootstrap(
+                None,
+                None,
+                None,
+                Some(reg),
+                Vec::new(),
+                None,
+                &BTreeSet::new(),
+                0,
+            )
+            .unwrap()
+            .0,
+        );
+        let approval_key = b"pre-send-contract-key-0123456789".to_vec();
+        let mgr = TaintManager::open_recovered(
+            RuntimeControlsConfig::default(),
+            store.clone(),
+            RecoveredTaintState::default(),
+            Arc::clone(&batch),
+            approval_key.clone(),
+            SecurityBenchOptions::default(),
+        )
+        .unwrap();
+
+        let env_label = TaintLabel::from_tags(["secret:env:prod"], std::iter::empty::<&str>());
+        let pii_label = TaintLabel::from_tags(["secret:pii:ssn"], std::iter::empty::<&str>());
+        let integ_label = TaintLabel::from_tags(["secret:env:prod"], ["untrusted:web"]);
+
+        // 1. Tracked object: authoritative label comes strictly from tracked state; extra claimed
+        //    tags outside tracked state are rejected.
+        let r_env = fs_read_ev("coder", "ws-1", "/work/.env", "read_content");
+        mgr.prepropagate_on_allow("coder", "ws-1", ACTION_FS_READ, &r_env, None, "t1", 10)
+            .unwrap();
+        let file_sha = dbox_proto::sha256_hex(b"tracked-file-body");
+        let w_out = fs_write_ev("coder", "ws-1", "/work/out.txt", "write_content");
+        let w_env = RequestEnvelope {
+            file_content_sha256: Some(file_sha.clone()),
+            ..Default::default()
+        };
+        mgr.prepropagate_on_allow("coder", "ws-1", ACTION_FS_WRITE, &w_out, Some(&w_env), "t1", 10)
+            .unwrap();
+        mgr.apply_on_record(
+            "coder",
+            ACTION_FS_WRITE,
+            KIND_RESPONSE,
+            &w_out,
+            Some(&w_env),
+            "t1",
+            11,
+        )
+        .unwrap();
+        let tracked_mismatch = mgr
+            .prepare_declassify(
+                "redactor",
+                None,
+                "ws-1",
+                DeclassifyRequest {
+                    object_id: "path:/work/out.txt".to_string(),
+                    object_version: None,
+                    workspace_id: Some("ws-1".to_string()),
+                    content_sha256: file_sha.clone(),
+                    from_label: pii_label.clone(),
+                    to_label: TaintLabel::empty(),
+                    requester: "coder".to_string(),
+                    reason: "mismatch".to_string(),
+                    release_approval: None,
+                    delegation_permit: None,
+                },
+                12,
+            )
+            .expect_err("tracked object must reject tags absent from tracked state");
+        assert_eq!(tracked_mismatch.error.code, error_code::DECLASSIFY_FORBIDDEN);
+
+        let tracked_ok = mgr
+            .prepare_declassify(
+                "redactor",
+                None,
+                "ws-1",
+                DeclassifyRequest {
+                    object_id: "path:/work/out.txt".to_string(),
+                    object_version: None,
+                    workspace_id: Some("ws-1".to_string()),
+                    content_sha256: file_sha,
+                    from_label: TaintLabel::empty(),
+                    to_label: TaintLabel::empty(),
+                    requester: "coder".to_string(),
+                    reason: "tracked-ok".to_string(),
+                    release_approval: None,
+                    delegation_permit: None,
+                },
+                13,
+            )
+            .expect("tracked object derives authoritative from_label from tracked state");
+        assert_eq!(tracked_ok.from_label, env_label);
+        assert_eq!(tracked_ok.pre_send_source_label, None);
+
+        // 2. Empty-source rejection & integrity rejection on untracked pre-send messages.
+        let empty_sha = dbox_proto::sha256_hex(b"empty-msg");
+        let empty_err = mgr
+            .prepare_declassify(
+                "redactor",
+                None,
+                "ws-1",
+                DeclassifyRequest {
+                    object_id: "msg-empty".to_string(),
+                    object_version: None,
+                    workspace_id: Some("ws-1".to_string()),
+                    content_sha256: empty_sha.clone(),
+                    from_label: TaintLabel::empty(),
+                    to_label: TaintLabel::empty(),
+                    requester: "coder".to_string(),
+                    reason: "empty".to_string(),
+                    release_approval: None,
+                    delegation_permit: None,
+                },
+                14,
+            )
+            .expect_err("empty from_label on untracked pre-send message must fail closed");
+        assert_eq!(empty_err.error.code, error_code::DECLASSIFY_FORBIDDEN);
+
+        let integ_err = mgr
+            .prepare_declassify(
+                "redactor",
+                None,
+                "ws-1",
+                DeclassifyRequest {
+                    object_id: "msg-integ".to_string(),
+                    object_version: None,
+                    workspace_id: Some("ws-1".to_string()),
+                    content_sha256: empty_sha,
+                    from_label: integ_label,
+                    to_label: TaintLabel::empty(),
+                    requester: "coder".to_string(),
+                    reason: "integ-not-allowed".to_string(),
+                    release_approval: None,
+                    delegation_permit: None,
+                },
+                15,
+            )
+            .expect_err("pre-send message cannot declare integrity defects in from_label");
+        assert_eq!(integ_err.error.code, error_code::DECLASSIFY_FORBIDDEN);
+
+        // 3. Requester-held pre-send message binds to `ObjectKey::Message(sha)`, persists
+        //    requester provenance + `pre_send_source_label`, survives restart, and blocks
+        //    requester from later approving the same message.
+        let held_sha = dbox_proto::sha256_hex(b"held-pre-send-body");
+        let held_prep = mgr
+            .prepare_declassify(
+                "redactor",
+                None,
+                "ws-1",
+                DeclassifyRequest {
+                    object_id: "msg-held-1".to_string(),
+                    object_version: None,
+                    workspace_id: Some("ws-1".to_string()),
+                    content_sha256: held_sha.clone(),
+                    from_label: env_label.clone(),
+                    to_label: TaintLabel::empty(),
+                    requester: "coder".to_string(),
+                    reason: "held-release".to_string(),
+                    release_approval: None,
+                    delegation_permit: None,
+                },
+                20,
+            )
+            .expect("requester-held pre-send message must prepare cleanly");
+        assert_eq!(held_prep.canonical_object_ref, format!("msg:{held_sha}"));
+        assert!(held_prep.provenance.contains("coder"));
+        assert_eq!(held_prep.pre_send_source_label, Some(env_label.clone()));
+
+        let (held_res, mut held_commit) = mgr
+            .stage_commit_transition(held_prep, "model-h1".to_string(), 21)
+            .unwrap();
+        assert_eq!(held_res.object_ref, format!("msg:{held_sha}"));
+        batch.set_meta_batch(held_commit.take_meta_entries()).unwrap();
+        mgr.commit_staged_taint(held_commit);
+
+        // 4. Approval-verified pre-send message when requester holds no taint:
+        //    (a) unapproved fails, (b) approval omitting `from_label` fails,
+        //    (c) approval binding mismatched `from_label` fails, (d) matching signed approval succeeds.
+        let appr_sha = dbox_proto::sha256_hex(b"approved-pre-send-body");
+        let no_appr_err = mgr
+            .prepare_declassify(
+                "redactor",
+                None,
+                "ws-1",
+                DeclassifyRequest {
+                    object_id: "msg-appr-1".to_string(),
+                    object_version: None,
+                    workspace_id: Some("ws-1".to_string()),
+                    content_sha256: appr_sha.clone(),
+                    from_label: pii_label.clone(),
+                    to_label: TaintLabel::empty(),
+                    requester: "clean-sender".to_string(),
+                    reason: "missing-approval".to_string(),
+                    release_approval: None,
+                    delegation_permit: None,
+                },
+                22,
+            )
+            .expect_err("unheld untracked pre-send message without approval must be rejected");
+        assert_eq!(no_appr_err.error.code, error_code::DECLASSIFY_FORBIDDEN);
+
+        let appr_wrong_from = mgr
+            .issue_approval(
+                IssueApprovalRequest {
+                    action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
+                    workspace_id: Some("ws-1".to_string()),
+                    object_id: "msg-appr-1".to_string(),
+                    object_version: Some(0),
+                    from_label: Some(env_label.clone()),
+                    content_sha256: appr_sha.clone(),
+                    to_label: TaintLabel::empty(),
+                    requester: Some("clean-sender".to_string()),
+                    ttl_secs: 60,
+                },
+                23,
+            )
+            .unwrap();
+        let wrong_from_err = mgr
+            .prepare_declassify(
+                "redactor",
+                None,
+                "ws-1",
+                DeclassifyRequest {
+                    object_id: "msg-appr-1".to_string(),
+                    object_version: Some(0),
+                    workspace_id: Some("ws-1".to_string()),
+                    content_sha256: appr_sha.clone(),
+                    from_label: pii_label.clone(),
+                    to_label: TaintLabel::empty(),
+                    requester: "clean-sender".to_string(),
+                    reason: "mismatched-from".to_string(),
+                    release_approval: Some(appr_wrong_from.release_approval),
+                    delegation_permit: None,
+                },
+                24,
+            )
+            .expect_err("pre-send approval binding mismatched from_label must be rejected");
+        assert_eq!(wrong_from_err.error.code, error_code::DECLASSIFY_FORBIDDEN);
+
+        let appr_ok = mgr
+            .issue_approval(
+                IssueApprovalRequest {
+                    action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
+                    workspace_id: Some("ws-1".to_string()),
+                    object_id: format!("msg:{appr_sha}"),
+                    object_version: Some(0),
+                    from_label: Some(pii_label.clone()),
+                    content_sha256: appr_sha.clone(),
+                    to_label: TaintLabel::empty(),
+                    requester: Some("clean-sender".to_string()),
+                    ttl_secs: 60,
+                },
+                25,
+            )
+            .unwrap();
+        let appr_prep = mgr
+            .prepare_declassify(
+                "redactor",
+                None,
+                "ws-1",
+                DeclassifyRequest {
+                    object_id: "msg-appr-1".to_string(),
+                    object_version: Some(0),
+                    workspace_id: Some("ws-1".to_string()),
+                    content_sha256: appr_sha.clone(),
+                    from_label: pii_label.clone(),
+                    to_label: TaintLabel::empty(),
+                    requester: "clean-sender".to_string(),
+                    reason: "approved-release".to_string(),
+                    release_approval: Some(appr_ok.release_approval),
+                    delegation_permit: None,
+                },
+                26,
+            )
+            .expect("approval-bound pre-send message must prepare cleanly");
+        assert!(appr_prep.transition_ctx.approval_verified);
+        assert!(appr_prep.provenance.contains("clean-sender"));
+        assert_eq!(appr_prep.pre_send_source_label, Some(pii_label.clone()));
+
+        let (_, mut appr_commit) = mgr
+            .stage_commit_transition(appr_prep, "model-h1".to_string(), 27)
+            .unwrap();
+        batch.set_meta_batch(appr_commit.take_meta_entries()).unwrap();
+        mgr.commit_staged_taint(appr_commit);
+
+        // 5. Durable restart recovery preserves `ObjectKey::Message(...)`, `provenance`, and
+        //    `pre_send_source_label` for replay inspection.
+        drop(mgr);
+        drop(batch);
+        drop(log);
+        let log2 = Arc::new(dogwood_local_engine::DurableLog::open(&db_path).unwrap());
+        let rec2 = crate::engine::recover_from_log(
+            &log2,
+            100,
+            crate::engine::RetentionConfig::default(),
+        )
+        .unwrap();
+        let batch2 = Arc::new(BatchLog::start(Arc::clone(&log2), &rec2, 16).unwrap());
+        let reopened = TaintManager::open_recovered(
+            RuntimeControlsConfig::default(),
+            store,
+            rec2.taint_state,
+            batch2,
+            approval_key,
+            SecurityBenchOptions::default(),
+        )
+        .unwrap();
+        {
+            let locked = reopened.read_locked();
+            let held_rec = locked
+                .state
+                .get_object(&ObjectKey::Message(held_sha.clone()))
+                .expect("held pre-send message must survive restart");
+            assert!(held_rec.explicitly_declassified);
+            assert!(held_rec.provenance.contains("coder"));
+            assert_eq!(held_rec.pre_send_source_label, Some(env_label));
+
+            let appr_rec = locked
+                .state
+                .get_object(&ObjectKey::Message(appr_sha.clone()))
+                .expect("approved pre-send message must survive restart");
+            assert!(appr_rec.explicitly_declassified);
+            assert!(appr_rec.provenance.contains("clean-sender"));
+            assert_eq!(appr_rec.pre_send_source_label, Some(pii_label));
+        }
+    }
+
+    #[test]
+    fn structured_taint_alerts_persist_and_recover_alongside_legacy_string_alerts() {
+        // Legacy string-only persisted alerts recover cleanly into `TaintAlert::legacy`.
+        let legacy_json = br#"{"v":1,"alerts":["legacy-raw-alert","fs_read_declass_toctou: agent 'a1' task 't1' path '/x' post-read hash drift detected"]}"#;
+        let recovered = deserialize_alerts(legacy_json).expect("legacy string alerts must decode");
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0], TaintAlert::legacy("legacy-raw-alert"));
+        assert!(!recovered[0].has_structured_scope());
+        assert_eq!(
+            recovered[1].message,
+            "fs_read_declass_toctou: agent 'a1' task 't1' path '/x' post-read hash drift detected"
+        );
+
+        // Structured alerts persist `(agent_id, workspace_id, task_id)` losslessly.
+        let mut structured = VecDeque::new();
+        structured.push_back(TaintAlert::new(
+            "task 't-shared' exceeded max_task_ttl (60s) and entered quarantine",
+            Some("agent-a".to_string()),
+            Some("ws-1".to_string()),
+            Some("t-shared".to_string()),
+        ));
+        let bytes = serialize_alerts(&structured).expect("serialize structured alerts");
+        let decoded = deserialize_alerts(&bytes).expect("deserialize structured alerts");
+        assert_eq!(decoded, structured);
+        assert_eq!(decoded[0].agent_id.as_deref(), Some("agent-a"));
+        assert_eq!(decoded[0].workspace_id.as_deref(), Some("ws-1"));
+        assert_eq!(decoded[0].task_id.as_deref(), Some("t-shared"));
     }
 }

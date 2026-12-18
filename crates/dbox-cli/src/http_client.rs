@@ -26,6 +26,7 @@ pub trait HttpClient: Send + Sync {
     fn get(&self, url: &str, bearer: Option<&str>) -> Result<HttpResponse>;
     fn post_json(&self, url: &str, body: &Value, bearer: Option<&str>) -> Result<HttpResponse>;
     fn put_json(&self, url: &str, body: &Value, bearer: Option<&str>) -> Result<HttpResponse>;
+    fn patch_json(&self, url: &str, body: &Value, bearer: Option<&str>) -> Result<HttpResponse>;
     fn delete(&self, url: &str, bearer: Option<&str>) -> Result<HttpResponse>;
     fn download_bytes(&self, url: &str) -> Result<Vec<u8>>;
 }
@@ -82,7 +83,7 @@ fn read_response(mut resp: ureq::http::Response<ureq::Body>) -> Result<HttpRespo
 
 impl HttpClient for UreqHttpClient {
     fn get(&self, url: &str, bearer: Option<&str>) -> Result<HttpResponse> {
-        let mut req = self.agent.get(url);
+        let mut req = self.agent.get(url).header("Accept", "application/json");
         if let Some(tok) = bearer {
             req = req.header("Authorization", &format!("Bearer {tok}"));
         }
@@ -96,6 +97,7 @@ impl HttpClient for UreqHttpClient {
         let mut req = self
             .agent
             .post(url)
+            .header("Accept", "application/json")
             .header("Content-Type", "application/json");
         if let Some(tok) = bearer {
             req = req.header("Authorization", &format!("Bearer {tok}"));
@@ -110,6 +112,7 @@ impl HttpClient for UreqHttpClient {
         let mut req = self
             .agent
             .put(url)
+            .header("Accept", "application/json")
             .header("Content-Type", "application/json");
         if let Some(tok) = bearer {
             req = req.header("Authorization", &format!("Bearer {tok}"));
@@ -120,8 +123,23 @@ impl HttpClient for UreqHttpClient {
         read_response(resp)
     }
 
+    fn patch_json(&self, url: &str, body: &Value, bearer: Option<&str>) -> Result<HttpResponse> {
+        let mut req = self
+            .agent
+            .patch(url)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json");
+        if let Some(tok) = bearer {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let resp = req
+            .send_json(body)
+            .map_err(|err| CliError::Http(format!("PATCH {url} failed: {err}")))?;
+        read_response(resp)
+    }
+
     fn delete(&self, url: &str, bearer: Option<&str>) -> Result<HttpResponse> {
-        let mut req = self.agent.delete(url);
+        let mut req = self.agent.delete(url).header("Accept", "application/json");
         if let Some(tok) = bearer {
             req = req.header("Authorization", &format!("Bearer {tok}"));
         }

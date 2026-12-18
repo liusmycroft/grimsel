@@ -20,6 +20,8 @@ pub struct ReleaseManifest {
     pub compatibility: Compatibility,
     pub images: ManifestImages,
     pub cli: CliArtifacts,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bundles: BTreeMap<String, DownloadArtifact>,
     pub plugins: PluginArtifacts,
     pub runtimes: RuntimeArtifacts,
 }
@@ -182,6 +184,9 @@ impl ReleaseManifest {
         for (platform, bin) in &self.cli.binaries {
             validate_optional_sha256(&format!("cli.binaries.{platform}"), &bin.sha256)?;
         }
+        for (platform, bundle) in &self.bundles {
+            validate_optional_sha256(&format!("bundles.{platform}"), &bundle.sha256)?;
+        }
         validate_optional_sha256(
             "plugins.openhands_extension",
             &self.plugins.openhands_extension.sha256,
@@ -194,22 +199,50 @@ impl ReleaseManifest {
         Ok(())
     }
 
-    /// Returns a cloned manifest with Grimsel image tags and version updated to `target_version`
-    /// (clearing old digests because the target version has different digests).
+    /// Returns a cloned manifest targeting `target_version`.
+    ///
+    /// When `target_version` already matches `self.version`, returns an exact clone preserving
+    /// every image tag and pinned digest. When overriding to a different release version, updates
+    /// Grimsel-tracked images while preserving independently versioned external images (such as
+    /// `grimsel_analyzer_service` and `grimsel_box_openhands` carrying their own tags and digests)
+    /// and clears a digest only on images whose tag actually changed.
     pub fn with_version_override(&self, target_version: &str) -> Self {
-        let mut next = self.clone();
         let ver = target_version.trim().trim_start_matches('v').to_string();
+        let prev_ver = self.version.trim().trim_start_matches('v');
+        if ver.is_empty() || ver == prev_ver {
+            return self.clone();
+        }
+        let mut next = self.clone();
         next.version = ver.clone();
         next.cli.version = ver.clone();
+
+        // Core Grimsel repo images always track the Grimsel release version.
         for img in [
             &mut next.images.grimsel_server,
             &mut next.images.grimsel_web,
-            &mut next.images.grimsel_analyzer_service,
             &mut next.images.grimsel_docker_proxy,
+        ] {
+            if img.tag != ver {
+                img.tag = ver.clone();
+                img.digest = None;
+            }
+        }
+
+        // Independently versioned external repo images (`grimsel-analyzer`, `grimsel-box`)
+        // keep their separate tags and pinned digests; only retag if they previously tracked
+        // the old Grimsel version without an independent tag or pinned digest.
+        for img in [
+            &mut next.images.grimsel_analyzer_service,
             &mut next.images.grimsel_box_openhands,
         ] {
-            img.tag = ver.clone();
-            img.digest = None;
+            let has_independent_tag = img.tag != prev_ver;
+            let has_pinned_digest = img
+                .digest
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty());
+            if !has_independent_tag && !has_pinned_digest && img.tag != ver {
+                img.tag = ver.clone();
+            }
         }
         next
     }
@@ -326,4 +359,56 @@ pub fn current_runtime_platform_key() -> Result<String> {
         }
     };
     Ok(format!("{os}-{arch}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_version_override_preserves_finalized_digests_and_separate_external_image_tags() {
+        let mut manifest = ReleaseManifest::load_embedded().unwrap();
+        let d_srv = format!("sha256:{}", "1".repeat(64));
+        let d_web = format!("sha256:{}", "2".repeat(64));
+        let d_an = format!("sha256:{}", "3".repeat(64));
+        let d_px = format!("sha256:{}", "4".repeat(64));
+        let d_box = format!("sha256:{}", "5".repeat(64));
+
+        manifest.version = "0.2.0".into();
+        manifest.cli.version = "0.2.0".into();
+        manifest.images.grimsel_server.tag = "0.2.0".into();
+        manifest.images.grimsel_server.digest = Some(d_srv.clone());
+        manifest.images.grimsel_web.tag = "0.2.0".into();
+        manifest.images.grimsel_web.digest = Some(d_web.clone());
+        manifest.images.grimsel_docker_proxy.tag = "0.2.0".into();
+        manifest.images.grimsel_docker_proxy.digest = Some(d_px.clone());
+        manifest.images.grimsel_analyzer_service.tag = "0.5.1".into();
+        manifest.images.grimsel_analyzer_service.digest = Some(d_an.clone());
+        manifest.images.grimsel_box_openhands.tag = "0.4.2".into();
+        manifest.images.grimsel_box_openhands.digest = Some(d_box.clone());
+
+        // Selecting the exact finalized version preserves ALL tags and ALL 5 digests untouched.
+        let same = manifest.with_version_override("v0.2.0");
+        assert_eq!(same, manifest);
+        assert_eq!(same.images.grimsel_server.digest.as_deref(), Some(d_srv.as_str()));
+        assert_eq!(same.images.grimsel_analyzer_service.tag, "0.5.1");
+        assert_eq!(same.images.grimsel_analyzer_service.digest.as_deref(), Some(d_an.as_str()));
+        assert_eq!(same.images.grimsel_box_openhands.tag, "0.4.2");
+        assert_eq!(same.images.grimsel_box_openhands.digest.as_deref(), Some(d_box.as_str()));
+
+        // Overriding to a different version updates core Grimsel images while preserving
+        // independently versioned external tags + pinned digests.
+        let bumped = manifest.with_version_override("0.3.0");
+        assert_eq!(bumped.version, "0.3.0");
+        assert_eq!(bumped.images.grimsel_server.tag, "0.3.0");
+        assert_eq!(bumped.images.grimsel_server.digest, None);
+        assert_eq!(bumped.images.grimsel_web.tag, "0.3.0");
+        assert_eq!(bumped.images.grimsel_web.digest, None);
+        assert_eq!(bumped.images.grimsel_docker_proxy.tag, "0.3.0");
+        assert_eq!(bumped.images.grimsel_docker_proxy.digest, None);
+        assert_eq!(bumped.images.grimsel_analyzer_service.tag, "0.5.1");
+        assert_eq!(bumped.images.grimsel_analyzer_service.digest.as_deref(), Some(d_an.as_str()));
+        assert_eq!(bumped.images.grimsel_box_openhands.tag, "0.4.2");
+        assert_eq!(bumped.images.grimsel_box_openhands.digest.as_deref(), Some(d_box.as_str()));
+    }
 }

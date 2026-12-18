@@ -9,7 +9,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { GrimselApiClient } from '../lib/apiClient';
-import { hashText } from '../lib/format';
+import { hashText, shortHash } from '../lib/format';
 import { isSameEffectiveOrigin, validateHttpUrl } from '../lib/urlValidation';
 import type {
   ConnectionConfig,
@@ -199,12 +199,33 @@ export function GrimselConsole({
     hostContext?.defaultMock,
   ]);
 
-  // Top-level navigation state
-  const [activePanel, setActivePanel] = useState<'panel1' | 'panel2'>(
-    hostContext?.initialPanel || 'panel1',
-  );
-  const [panel1Tab, setPanel1Tab] = useState<Panel1Tab>('agents');
-  const [panel2Tab, setPanel2Tab] = useState<Panel2Tab>('exposure');
+  // Top-level navigation state (supports URL deep links ?panel=panel1|panel2&tab=...)
+  const initialDeepLink = useMemo(() => {
+    const validPanel1Tabs = new Set<Panel1Tab>(['agents', 'policy', 'governance', 'audit']);
+    const validPanel2Tabs = new Set<Panel2Tab>(['exposure', 'perimeter', 'gate']);
+    let panel: 'panel1' | 'panel2' = hostContext?.initialPanel || 'panel1';
+    let p1Tab: Panel1Tab = 'agents';
+    let p2Tab: Panel2Tab = 'exposure';
+    if (typeof window !== 'undefined' && window.location?.search) {
+      const params = new URLSearchParams(window.location.search);
+      const qPanel = params.get('panel');
+      const qTab = params.get('tab');
+      if (!hostContext?.initialPanel && (qPanel === 'panel1' || qPanel === 'panel2')) {
+        panel = qPanel;
+      }
+      if (qTab && validPanel1Tabs.has(qTab as Panel1Tab)) {
+        p1Tab = qTab as Panel1Tab;
+      }
+      if (qTab && validPanel2Tabs.has(qTab as Panel2Tab)) {
+        p2Tab = qTab as Panel2Tab;
+      }
+    }
+    return { panel, p1Tab, p2Tab };
+  }, [hostContext?.initialPanel]);
+
+  const [activePanel, setActivePanel] = useState<'panel1' | 'panel2'>(initialDeepLink.panel);
+  const [panel1Tab, setPanel1Tab] = useState<Panel1Tab>(initialDeepLink.p1Tab);
+  const [panel2Tab, setPanel2Tab] = useState<Panel2Tab>(initialDeepLink.p2Tab);
   const [policyTarget, setPolicyTarget] = useState<'live' | 'draft'>('draft');
 
   // Shared runtime/policy state
@@ -360,6 +381,7 @@ export function GrimselConsole({
     if (findings && analyzedSource !== undefined) {
       setBoundAnalysis((prev) => ({
         policyHash: hashText(analyzedSource),
+        modelHash: livePolicy?.model_hash || dboxHealth?.model_hash,
         findings,
         comparison: prev && prev.policyHash === hashText(analyzedSource) ? prev.comparison : null,
       }));
@@ -526,6 +548,14 @@ export function GrimselConsole({
                 <span className="font-semibold text-white">
                   {dboxHealth?.generation ?? livePolicy?.generation ?? '-'}
                 </span>
+                {(dboxHealth?.model_hash || livePolicy?.model_hash) && (
+                  <span
+                    className="border-l border-slate-700 pl-1.5 text-[10px] text-slate-400"
+                    title={`Security Model Bundle model_hash: ${dboxHealth?.model_hash || livePolicy?.model_hash}`}
+                  >
+                    {shortHash(dboxHealth?.model_hash || livePolicy?.model_hash)}
+                  </span>
+                )}
               </div>
 
               {/* Analyzer cvc5 Pool Watermark */}
@@ -632,7 +662,7 @@ export function GrimselConsole({
           {!dboxOnline && !config.useMock && (
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-300 bg-rose-50 px-4 py-2.5 text-xs text-rose-900">
               <span>
-                无法连接到 <code className="font-mono">{config.dboxBaseUrl}</code>（dbox-server）。请检查服务状态、Bearer Token，或切换至内置 Mock 模式。
+                无法连接到 <code className="font-mono">{config.dboxBaseUrl}</code>（dbox-server）。请检查服务状态、管理员密钥 (Admin Key)，或切换至内置 Mock 模式。
               </span>
               <button
                 type="button"
@@ -697,6 +727,7 @@ export function GrimselConsole({
               onFindingsSync={(findings, analyzedSource) =>
                 setBoundAnalysis((prev) => ({
                   policyHash: hashText(analyzedSource),
+                  modelHash: livePolicy?.model_hash || dboxHealth?.model_hash,
                   findings,
                   comparison:
                     prev && prev.policyHash === hashText(analyzedSource) ? prev.comparison : null,
@@ -710,7 +741,7 @@ export function GrimselConsole({
         <Drawer
           open={settingsOpen}
           title="Grimsel 连接与数据源配置"
-          subtitle="Token 仅驻留当前会话内存/sessionStorage，绝不写入 localStorage；跨 Origin 切换自动清空旧凭证"
+          subtitle="管理员密钥仅驻留当前会话内存/sessionStorage，绝不写入 localStorage；跨 Origin 切换自动清空旧凭证"
           widthClass="max-w-md"
           onClose={() => setSettingsOpen(false)}
         >
@@ -751,26 +782,26 @@ export function GrimselConsole({
 
             <div>
               <label className="mb-1 block font-medium text-slate-700">
-                dbox-server Admin Bearer Token（仅存会话内存）
+                管理员密钥 (Admin Key，仅存会话内存)
               </label>
               <input
                 type="password"
                 value={draftConfig.adminToken}
                 onChange={(e) => setDraftConfig({ ...draftConfig, adminToken: e.target.value })}
-                placeholder="输入 dbox-server Admin Token"
+                placeholder="输入管理员密钥"
                 className="w-full rounded border border-slate-300 px-3 py-2 font-mono text-xs"
               />
             </div>
 
             <div>
               <label className="mb-1 block font-medium text-slate-700">
-                analyzer-service API Token（可选，异源部署时独立鉴权）
+                analyzer-service 鉴权密钥（可选，异源部署时独立鉴权）
               </label>
               <input
                 type="password"
                 value={draftConfig.analyzerApiToken}
                 onChange={(e) => setDraftConfig({ ...draftConfig, analyzerApiToken: e.target.value })}
-                placeholder="留空时仅同源复用 Admin Token，异源不透传"
+                placeholder="留空时仅同源复用管理员密钥，异源不透传"
                 className="w-full rounded border border-slate-300 px-3 py-2 font-mono text-xs"
               />
             </div>

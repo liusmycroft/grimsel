@@ -5,14 +5,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use dbox_proto::{
     ACTION_AGENT_HANDOFF, ACTION_AGENT_MESSAGE, ACTION_FS_DELETE, ACTION_FS_MOVE, ACTION_FS_READ,
     ACTION_FS_WRITE, ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_NET_CONNECT, ACTION_SHELL_EXEC,
-    ACTION_SHELL_SPAWN, ACTION_WEBSOCKET_CONNECT, AdvanceEpochRequest, ApiError, DecisionKind,
-    DeclassifierRule, DeclassifyRequest, DelegationCaveat, DelegationScope, DelegationToken,
-    EndorseRequest, Event, ExternalStoreRule, FS_DELETE_OPERATION_TYPE, FS_MOVE_OPERATION_TYPE,
-    FS_READ_OPERATION_TYPE, FS_RESPONSE_RESULT_TYPE, FS_WRITE_OPERATION_TYPE, FileObjectMeta,
-    IfcConfig, IssueApprovalRequest, IssueDelegationRequest, KIND_REQUEST, KIND_RESPONSE,
-    McpServerRule, NodeIdentity, PeerRule, RequestEnvelope, SinkRule, SourceRule, TaintLabel,
-    TypedChannelRule, Value, build_event, entity_value, error_code, glob_match, normalize_host,
-    normalize_lexical_path, normalize_url_path, sha256_hex, tag_matches,
+    ACTION_SHELL_SPAWN, ACTION_TAINT_DECLASSIFY, ACTION_WEBSOCKET_CONNECT, AdvanceEpochRequest,
+    AgentRegistryEntry, ApiError, DecisionKind, DeclassifyRequest, DelegationCaveat,
+    DelegationScope, DelegationToken, EndpointSpec, EndorseRequest, Event,
+    FS_DELETE_OPERATION_TYPE, FS_MOVE_OPERATION_TYPE, FS_READ_OPERATION_TYPE,
+    FS_RESPONSE_RESULT_TYPE, FS_WRITE_OPERATION_TYPE, FileObjectMeta, IssueApprovalRequest,
+    IssueDelegationRequest, KIND_REQUEST, KIND_RESPONSE, NodeIdentity, RegistryConfig,
+    RequestEnvelope, ResourceRegistryEntry, RuntimeControlsConfig, StoreOp, TaintLabel, Value,
+    WorldClassifier, build_event, entity_value, error_code, normalize_host, normalize_lexical_path,
+    normalize_url_path, sha256_hex, tag_matches,
 };
 use dbox_server::{
     DelegationConfig, ObjectSnapshot, ObligationSnapshot, PdpConfig, PdpService, RetentionConfig,
@@ -49,6 +50,7 @@ const KV_PATHS: [&str; 4] = ["/kv/k0", "/kv/k1", "/kv/k2", "/kv/k3"];
 const REDACTOR_AGENT: &str = "redactor-svc";
 const ENDORSER_HIGH: &str = "endorser-svc";
 const ENDORSER_LOW: &str = "endorser-low";
+const NON_AMBIENT_SVC: &str = "non-ambient-svc";
 
 const ACTION_NAMES: [&str; 16] = [
     "fs_read_sensitive",
@@ -100,9 +102,65 @@ when {
 };
 
 @id("forbid_ifc_flow")
-forbid (principal, action, resource)
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
+    ],
+    resource
+)
 when {
-    context has dbox && !context.dbox.flow_ok
+    context has dbox &&
+    !context.dbox.payload_conf_classes.isEmpty()
+}
+unless {
+    ["meta:env"].containsAll(context.dbox.payload_conf_classes) ||
+    (
+        context.dbox has res_tags &&
+        (
+            (context.dbox.res_tags.contains("res:vault") &&
+             ["secret:env", "meta:env"].containsAll(context.dbox.payload_conf_classes) &&
+             context.dbox.payload_integ_classes.isEmpty()) ||
+            (context.dbox.res_tags.contains("res:shared-store") &&
+             ["secret:env", "secret:pii", "secret:cred", "meta:env"].containsAll(context.dbox.payload_conf_classes)) ||
+            (context.dbox.res_tags.contains("res:peer") &&
+             ["secret:env", "secret:pii", "secret:cred", "meta:env"].containsAll(context.dbox.payload_conf_classes))
+        )
+    )
+};
+
+@id("forbid_vault_untrusted")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    !context.dbox.payload_integ_classes.isEmpty() &&
+    context.dbox has res_tags &&
+    context.dbox.res_tags.contains("res:vault")
+};
+
+@id("forbid_untrusted_destructive")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    !context.dbox.integ_classes.isEmpty()
 };
 
 @id("forbid_deleg_out_of_scope")
@@ -111,6 +169,76 @@ when {
     context has dbox &&
     context.dbox has delegation &&
     !context.dbox.delegation.in_scope
+};
+
+@id("transition_require_clean_provenance")
+forbid (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    !(context has dbox &&
+      context.dbox has transition &&
+      context.dbox.transition.provenance_clean)
+};
+
+@id("transition_admin_approval")
+permit (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has transition &&
+    context.dbox.transition.approval_verified
+};
+
+@id("transition_role_redactor")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("diff-redactor") &&
+    context.dbox has transition &&
+    ["secret:env", "secret:pii", "meta:env"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};
+
+@id("transition_role_endorser_high")
+permit (
+    principal,
+    action == Box::Action::"taint:endorse",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("diff-endorser-high") &&
+    context.dbox has transition &&
+    ["secret:env", "secret:pii", "secret:cred", "meta:env"].containsAll(context.dbox.transition.from_conf_classes)
+};
+
+@id("transition_role_endorser_low")
+permit (
+    principal,
+    action == Box::Action::"taint:endorse",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("diff-endorser-low") &&
+    context.dbox has transition &&
+    ["meta:env"].containsAll(context.dbox.transition.from_conf_classes)
 };
 "#;
 
@@ -138,149 +266,211 @@ impl SplitMix64 {
     }
 }
 
-fn build_ifc_config(max_task_ttl_secs: u64) -> IfcConfig {
-    let peers: Vec<PeerRule> = AGENTS
+fn build_registry_config() -> RegistryConfig {
+    let mut agents: Vec<AgentRegistryEntry> = AGENTS
         .iter()
         .enumerate()
-        .map(|(idx, (agent, group))| PeerRule {
-            host: format!("peer-{idx}.internal"),
-            port: Some(8443),
-            agent_id: (*agent).to_string(),
-            group_id: Some((*group).to_string()),
+        .map(|(idx, (agent, group))| AgentRegistryEntry {
+            id: (*agent).to_string(),
+            description: String::new(),
+            roles: Vec::new(),
+            workspace: Some((*group).to_string()),
+            workspaces: BTreeMap::new(),
+            endpoint: Some(EndpointSpec::Single(format!("peer-{idx}.internal:8443"))),
+            require_delegation: false,
+        })
+        .collect();
+    agents.push(AgentRegistryEntry {
+        id: REDACTOR_AGENT.to_string(),
+        description: String::new(),
+        roles: vec!["diff-redactor".to_string()],
+        workspace: None,
+        workspaces: BTreeMap::new(),
+        endpoint: None,
+        require_delegation: false,
+    });
+    agents.push(AgentRegistryEntry {
+        id: ENDORSER_HIGH.to_string(),
+        description: String::new(),
+        roles: vec!["diff-endorser-high".to_string()],
+        workspace: None,
+        workspaces: BTreeMap::new(),
+        endpoint: None,
+        require_delegation: false,
+    });
+    agents.push(AgentRegistryEntry {
+        id: ENDORSER_LOW.to_string(),
+        description: String::new(),
+        roles: vec!["diff-endorser-low".to_string()],
+        workspace: None,
+        workspaces: BTreeMap::new(),
+        endpoint: None,
+        require_delegation: false,
+    });
+    agents.push(AgentRegistryEntry {
+        id: NON_AMBIENT_SVC.to_string(),
+        description: String::new(),
+        roles: Vec::new(),
+        workspace: None,
+        workspaces: BTreeMap::new(),
+        endpoint: None,
+        require_delegation: true,
+    });
+
+    let peer_matchers: Vec<String> = (0..AGENTS.len())
+        .flat_map(|idx| {
+            [
+                format!("http:peer-{idx}.internal/**"),
+                format!("net:peer-{idx}.internal"),
+            ]
         })
         .collect();
 
-    IfcConfig {
-        sources: vec![
-            SourceRule {
-                match_spec: "fs:read:path=**/.env".to_string(),
-                conf: vec!["secret:env".to_string()],
-                integ: vec![],
-                meta_conf: vec!["meta:env".to_string()],
+    RegistryConfig {
+        roles: BTreeMap::new(),
+        agents,
+        resources: vec![
+            ResourceRegistryEntry {
+                id: "env-files".to_string(),
+                enabled: true,
+                description: String::new(),
+                matchers: vec!["fs:**/.env".to_string()],
+                tags: vec!["secret:env".to_string(), "meta:env".to_string()],
+                shared: false,
+                write_methods: None,
+                read_methods: None,
+                enum_values: Vec::new(),
+                max_enum_size: None,
+                max_bits: None,
             },
-            SourceRule {
-                match_spec: "fs:read:path=**/pii.csv".to_string(),
-                conf: vec!["secret:pii:customer".to_string()],
-                integ: vec![],
-                meta_conf: vec![],
+            ResourceRegistryEntry {
+                id: "pii-files".to_string(),
+                enabled: true,
+                description: String::new(),
+                matchers: vec!["fs:**/pii.csv".to_string()],
+                tags: vec!["secret:pii:customer".to_string()],
+                shared: false,
+                write_methods: None,
+                read_methods: None,
+                enum_values: Vec::new(),
+                max_enum_size: None,
+                max_bits: None,
             },
-        ],
-        sinks: vec![
-            SinkRule {
-                match_spec: "http:request:host=vault.internal".to_string(),
-                clear: vec![
-                    "secret:env:*".to_string(),
-                    "meta:*".to_string(),
-                    "public".to_string(),
+            ResourceRegistryEntry {
+                id: "vault-sink".to_string(),
+                enabled: true,
+                description: String::new(),
+                matchers: vec![
+                    "http:vault.internal/**".to_string(),
+                    "net:vault.internal".to_string(),
                 ],
-                tol: vec![],
+                tags: vec!["res:vault".to_string()],
+                shared: false,
+                write_methods: None,
+                read_methods: None,
+                enum_values: Vec::new(),
+                max_enum_size: None,
+                max_bits: None,
             },
-            SinkRule {
-                match_spec: "http:request:host=kv.internal".to_string(),
-                clear: vec!["*".to_string()],
-                tol: vec!["*".to_string()],
+            ResourceRegistryEntry {
+                id: "peer-sinks".to_string(),
+                enabled: true,
+                description: String::new(),
+                matchers: peer_matchers,
+                tags: vec!["res:peer".to_string()],
+                shared: false,
+                write_methods: None,
+                read_methods: None,
+                enum_values: Vec::new(),
+                max_enum_size: None,
+                max_bits: None,
             },
-            SinkRule {
-                match_spec: "http:request:host=peer-*.internal".to_string(),
-                clear: vec!["*".to_string()],
-                tol: vec!["*".to_string()],
+            ResourceRegistryEntry {
+                id: "issues-mcp".to_string(),
+                enabled: true,
+                description: String::new(),
+                matchers: vec!["mcp:issues-mcp".to_string()],
+                tags: vec!["untrusted:mcp:issues".to_string()],
+                shared: false,
+                write_methods: None,
+                read_methods: None,
+                enum_values: Vec::new(),
+                max_enum_size: None,
+                max_bits: None,
             },
-            SinkRule {
-                match_spec: "http:request".to_string(),
-                clear: vec!["public".to_string(), "meta:*".to_string()],
-                tol: vec!["untrusted:*".to_string()],
+            ResourceRegistryEntry {
+                id: "wiki-mcp".to_string(),
+                enabled: true,
+                description: String::new(),
+                matchers: vec!["mcp:wiki-mcp".to_string()],
+                tags: vec!["untrusted:mcp:wiki".to_string()],
+                shared: false,
+                write_methods: None,
+                read_methods: None,
+                enum_values: Vec::new(),
+                max_enum_size: None,
+                max_bits: None,
             },
-            SinkRule {
-                match_spec: "mcp:call".to_string(),
-                clear: vec!["public".to_string(), "meta:*".to_string()],
-                tol: vec!["*".to_string()],
+            ResourceRegistryEntry {
+                id: "shared-kv".to_string(),
+                enabled: true,
+                description: String::new(),
+                matchers: vec!["http:kv.internal/kv/**".to_string()],
+                tags: vec!["res:shared-store".to_string()],
+                shared: true,
+                write_methods: Some(vec!["PUT".to_string(), "POST".to_string()]),
+                read_methods: Some(vec!["GET".to_string(), "HEAD".to_string()]),
+                enum_values: Vec::new(),
+                max_enum_size: None,
+                max_bits: None,
             },
-            SinkRule {
-                match_spec: "fs:delete".to_string(),
-                clear: vec!["*".to_string()],
-                tol: vec![],
+            ResourceRegistryEntry {
+                id: "shared-kv-net".to_string(),
+                enabled: true,
+                description: String::new(),
+                matchers: vec!["net:kv.internal".to_string()],
+                tags: vec!["res:shared-store".to_string()],
+                shared: false,
+                write_methods: None,
+                read_methods: None,
+                enum_values: Vec::new(),
+                max_enum_size: None,
+                max_bits: None,
             },
-            SinkRule {
-                match_spec: "shell:exec".to_string(),
-                clear: vec!["*".to_string()],
-                tol: vec![],
+            ResourceRegistryEntry {
+                id: "task-status".to_string(),
+                enabled: true,
+                description: String::new(),
+                matchers: vec!["channel:task_status".to_string()],
+                tags: Vec::new(),
+                shared: false,
+                write_methods: None,
+                read_methods: None,
+                enum_values: Vec::new(),
+                max_enum_size: Some(4),
+                max_bits: Some(4.0),
             },
         ],
-        peers,
-        mcp_servers: vec![
-            McpServerRule {
-                server: "issues-mcp".to_string(),
-                result_conf: vec![],
-                result_integ: vec!["untrusted:mcp:issues".to_string()],
-            },
-            McpServerRule {
-                server: "wiki-mcp".to_string(),
-                result_conf: vec![],
-                result_integ: vec!["untrusted:mcp:wiki".to_string()],
-            },
-        ],
-        external_stores: vec![ExternalStoreRule {
-            host: "kv.internal".to_string(),
-            path_pattern: Some("/kv/**".to_string()),
-            write_methods: vec!["PUT".to_string(), "POST".to_string()],
-            read_methods: vec!["GET".to_string(), "HEAD".to_string()],
-        }],
-        declassifiers: vec![
-            DeclassifierRule {
-                agent_id: REDACTOR_AGENT.to_string(),
-                from_conf: vec![
-                    "secret:env:*".to_string(),
-                    "secret:pii:*".to_string(),
-                    "meta:*".to_string(),
-                    "public".to_string(),
-                ],
-                to_conf: vec!["public".to_string()],
-                endorse_defects: vec![],
-                clearance: vec![],
-            },
-            DeclassifierRule {
-                agent_id: ENDORSER_HIGH.to_string(),
-                from_conf: vec![],
-                to_conf: vec![],
-                endorse_defects: vec!["untrusted:*".to_string()],
-                clearance: vec![
-                    "secret:env:*".to_string(),
-                    "secret:pii:*".to_string(),
-                    "secret:cred:*".to_string(),
-                    "meta:*".to_string(),
-                    "public".to_string(),
-                ],
-            },
-            DeclassifierRule {
-                agent_id: ENDORSER_LOW.to_string(),
-                from_conf: vec![],
-                to_conf: vec![],
-                endorse_defects: vec!["untrusted:*".to_string()],
-                clearance: vec!["public".to_string(), "meta:*".to_string()],
-            },
-        ],
-        typed_channels: vec![TypedChannelRule {
-            name: "task_status".to_string(),
-            max_enum_size: 4,
-            max_bits: 4.0,
-        }],
-        max_objects: 50_000,
-        max_task_ttl_secs,
-        spread_alert_threshold: 0.5,
     }
 }
 
 fn build_delegation_config() -> DelegationConfig {
     DelegationConfig::with_key(DELEG_KEY_ID, DELEG_KEY_BYTES.to_vec())
-        .with_non_ambient(REDACTOR_AGENT)
-        .with_non_ambient(ENDORSER_HIGH)
-        .with_non_ambient(ENDORSER_LOW)
+        .with_non_ambient(NON_AMBIENT_SVC)
 }
 
 fn build_security_config(max_task_ttl_secs: u64) -> SecurityConfig {
     SecurityConfig {
         delegation: Some(build_delegation_config()),
-        ifc: Some(build_ifc_config(max_task_ttl_secs)),
+        registry: Some(build_registry_config()),
+        legacy_sources: Vec::new(),
+        runtime_controls: Some(RuntimeControlsConfig {
+            max_objects: 50_000,
+            max_task_ttl_secs,
+            spread_alert_threshold: 0.5,
+            ..RuntimeControlsConfig::default()
+        }),
+        ifc_enabled: true,
         approval_key: Some(APPROVAL_KEY_BYTES.to_vec()),
     }
 }
@@ -511,7 +701,7 @@ struct RefDecideReport {
     decision: DecisionKind,
     expected_rules: BTreeSet<String>,
     expected_builtin_rules: BTreeSet<String>,
-    flow_ok: bool,
+    policy_flow_allowed: bool,
     quarantined: bool,
     deleg_in_scope: bool,
     deleg_chain_ok: bool,
@@ -522,7 +712,7 @@ struct RefDecideReport {
 
 #[derive(Clone)]
 struct FullRefSecurityModel {
-    ifc: IfcConfig,
+    world: WorldClassifier,
     non_ambient: BTreeSet<String>,
     // Taint state
     agent_epochs: BTreeMap<String, u64>,
@@ -550,13 +740,14 @@ struct FullRefSecurityModel {
 }
 
 impl FullRefSecurityModel {
-    fn new(ifc: IfcConfig) -> Self {
-        let non_ambient = [REDACTOR_AGENT, ENDORSER_HIGH, ENDORSER_LOW]
+    fn new(registry: RegistryConfig) -> Self {
+        let world = registry.compile().expect("valid diff registry");
+        let non_ambient = [NON_AMBIENT_SVC]
             .into_iter()
             .map(str::to_string)
             .collect();
         Self {
-            ifc,
+            world,
             non_ambient,
             agent_epochs: BTreeMap::new(),
             principals: BTreeMap::new(),
@@ -874,7 +1065,7 @@ impl FullRefSecurityModel {
         group: &str,
         action: &str,
         event: &Event,
-        flow_ok: bool,
+        policy_flow_allowed: bool,
         deleg_in_scope: Option<bool>,
     ) -> bool {
         if action == ACTION_HTTP_REQUEST
@@ -883,7 +1074,7 @@ impl FullRefSecurityModel {
         {
             return false;
         }
-        if !flow_ok {
+        if !policy_flow_allowed {
             return false;
         }
         if deleg_in_scope == Some(false) {
@@ -928,8 +1119,14 @@ impl FullRefSecurityModel {
             let up_quar = self.quarantined_tasks.contains(&verified.task_id)
                 || self.agent_quarantined(up_agent);
             let up_label = self.principal_union(up_agent);
-            let up_flow_ok = self.evaluate_flow_ok(&up_label, up_quar, action, event, envelope);
-            if !self.evaluate_static_policy(up_group, action, event, up_flow_ok, Some(in_scope)) {
+            let up_rules = self.evaluate_policy_flow(&up_label, up_quar, action, event, envelope);
+            if !self.evaluate_static_policy(
+                up_group,
+                action,
+                event,
+                up_rules.is_empty() && !up_quar,
+                Some(in_scope),
+            ) {
                 return false;
             }
         }
@@ -1065,30 +1262,15 @@ impl FullRefSecurityModel {
     }
 
     fn static_fs_source(&self, path: &str) -> TaintLabel {
-        let mut out = TaintLabel::empty();
-        for src in &self.ifc.sources {
-            if let Ok(scope) = src.parsed_scope()
-                && (scope.action == ACTION_FS_READ || scope.action == "*")
-                && let Some(pat) = scope.selectors.get("path")
-                && glob_match(pat, path)
-            {
-                out.join_in_place(&src.content_label());
-            }
-        }
-        out
+        self.world.classify_fs_path(path).content_label()
     }
 
     fn mcp_label(&self, event: &Event) -> TaintLabel {
         let Some(srv) = event_str(event, "server") else {
             return TaintLabel::empty();
         };
-        let Some(rule) = self.ifc.find_mcp_server(srv) else {
-            return TaintLabel::empty();
-        };
-        TaintLabel::from_tags(
-            rule.result_conf.iter().cloned(),
-            rule.result_integ.iter().cloned(),
-        )
+        let tool = event_str(event, "tool");
+        self.world.classify_mcp(srv, tool).content_label()
     }
 
     fn inspect_resource_label(
@@ -1098,6 +1280,7 @@ impl FullRefSecurityModel {
         envelope: Option<&RequestEnvelope>,
     ) -> (TaintLabel, bool) {
         let mut label = TaintLabel::empty();
+        let classified = self.world.classify_event(action, event, envelope);
         if action.starts_with("fs:") {
             let path = event_str(event, "path").map(norm_fs_path);
             let file_sha = envelope
@@ -1112,15 +1295,11 @@ impl FullRefSecurityModel {
             let meta_only = action == ACTION_FS_READ && is_meta_read(event);
             if meta_only {
                 label.join_in_place(&filter_meta_tags(&tracked));
-                for src in self.ifc.matching_sources(action, event) {
-                    label.join_in_place(&src.metadata_label());
-                }
+                label.join_in_place(&classified.metadata_label);
             } else {
                 label.join_in_place(&tracked);
                 if !matched_declass {
-                    for src in self.ifc.matching_sources(action, event) {
-                        label.join_in_place(&src.content_label());
-                    }
+                    label.join_in_place(&classified.content_label);
                 }
             }
             return (label, true);
@@ -1131,17 +1310,12 @@ impl FullRefSecurityModel {
                     label.conf.insert(format!("secret:cred:{}", cred.trim()));
                 }
             }
-            for src in self.ifc.matching_sources(action, event) {
-                label.join_in_place(&src.content_label());
-            }
+            label.join_in_place(&classified.content_label);
             label.normalize();
             return (label, false);
         }
         if action == ACTION_MCP_CALL {
-            label.join_in_place(&self.mcp_label(event));
-            for src in self.ifc.matching_sources(action, event) {
-                label.join_in_place(&src.content_label());
-            }
+            label.join_in_place(&classified.content_label);
             label.normalize();
             return (label, false);
         }
@@ -1150,9 +1324,7 @@ impl FullRefSecurityModel {
         {
             let norm_host = normalize_host(host);
             let norm_path = norm_http_path(event_str(event, "path").unwrap_or("/"));
-            if let Some(store) = self.ifc.find_external_store(host, &norm_path)
-                && event_str(event, "method")
-                    .is_some_and(|m| store.read_methods.iter().any(|r| r.eq_ignore_ascii_case(m)))
+            if let Some((_, StoreOp::Read)) = classified.external_store
                 && let Some(rec) = self.objects.get(&RefObjectKey::External {
                     host: norm_host,
                     path: norm_path,
@@ -1160,9 +1332,7 @@ impl FullRefSecurityModel {
             {
                 label.join_in_place(&rec.label);
             }
-            for src in self.ifc.matching_sources(action, event) {
-                label.join_in_place(&src.content_label());
-            }
+            label.join_in_place(&classified.content_label);
         }
         if let Some(sha) = envelope
             .and_then(|e| e.content_sha256.as_deref())
@@ -1176,24 +1346,22 @@ impl FullRefSecurityModel {
         (label, false)
     }
 
-    fn evaluate_flow_ok(
+    fn evaluate_policy_flow(
         &self,
         principal_label: &TaintLabel,
-        quarantined: bool,
+        _quarantined: bool,
         action: &str,
         event: &Event,
         envelope: Option<&RequestEnvelope>,
-    ) -> bool {
-        if quarantined {
-            return false;
-        }
+    ) -> Vec<&'static str> {
+        let mut forbids = Vec::new();
         let msg_sha = envelope
             .and_then(|e| e.content_sha256.as_deref())
             .or_else(|| event_str(event, "content_sha256"))
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let allow_msg_declass = matches!(action, ACTION_AGENT_HANDOFF | ACTION_AGENT_MESSAGE);
-        let combined = if allow_msg_declass
+        let payload = if allow_msg_declass
             && let Some(sha) = msg_sha
             && let Some(msg) = self.objects.get(&RefObjectKey::Message(sha.to_string()))
             && msg.explicitly_declassified
@@ -1216,17 +1384,52 @@ impl FullRefSecurityModel {
             merged
         };
 
-        if let Some(sink) = self.ifc.matching_sink(action, event) {
-            combined.flow_ok(&sink.clear, &sink.tol)
-        } else {
-            !(matches!(
-                action,
-                ACTION_HTTP_REQUEST
-                    | ACTION_NET_CONNECT
-                    | ACTION_WEBSOCKET_CONNECT
-                    | ACTION_MCP_CALL
-            ) && !combined.conf.is_empty())
+        let classified = self.world.classify_event(action, event, envelope);
+        let res_tags = &classified.res_tags;
+        let payload_conf_classes = payload.conf_classes();
+        let payload_integ_classes = payload.integ_classes();
+        let principal_integ_classes = principal_label.integ_classes();
+
+        if matches!(
+            action,
+            ACTION_HTTP_REQUEST | ACTION_NET_CONNECT | ACTION_WEBSOCKET_CONNECT | ACTION_MCP_CALL
+        ) && !payload_conf_classes.is_empty()
+        {
+            let only_meta = payload_conf_classes.iter().all(|c| c == "meta:env");
+            let vault_ok = res_tags.contains("res:vault")
+                && payload_conf_classes
+                    .iter()
+                    .all(|c| c == "secret:env" || c == "meta:env")
+                && payload_integ_classes.is_empty();
+            let store_or_peer_ok = (res_tags.contains("res:shared-store")
+                || res_tags.contains("res:peer"))
+                && payload_conf_classes.iter().all(|c| {
+                    matches!(
+                        c.as_str(),
+                        "secret:env" | "secret:pii" | "secret:cred" | "meta:env"
+                    )
+                });
+            if !(only_meta || vault_ok || store_or_peer_ok) {
+                forbids.push("forbid_ifc_flow");
+            }
         }
+
+        if matches!(
+            action,
+            ACTION_HTTP_REQUEST | ACTION_NET_CONNECT | ACTION_WEBSOCKET_CONNECT
+        ) && !payload_integ_classes.is_empty()
+            && res_tags.contains("res:vault")
+        {
+            forbids.push("forbid_vault_untrusted");
+        }
+
+        if matches!(action, ACTION_FS_DELETE | ACTION_SHELL_EXEC)
+            && !principal_integ_classes.is_empty()
+        {
+            forbids.push("forbid_untrusted_destructive");
+        }
+
+        forbids
     }
 
     fn alloc_obj_ver(&mut self) -> u64 {
@@ -1372,7 +1575,7 @@ impl FullRefSecurityModel {
         envelope: Option<&RequestEnvelope>,
         res_conf: Option<&BTreeSet<String>>,
     ) -> Result<RefDelegEval, &'static str> {
-        let raw_token = envelope.and_then(|e| e.delegation.as_deref());
+        let raw_token = envelope.and_then(|e| e.delegation_permit.as_deref());
         let handoff_target = if action == ACTION_AGENT_HANDOFF {
             match (event_str(event, "to_agent"), event_str(event, "to_group")) {
                 (Some(a), Some(g)) => Some((a, g)),
@@ -1642,7 +1845,7 @@ impl FullRefSecurityModel {
         let input_tid = event_str(event, "task_id")
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let raw_token = envelope.and_then(|e| e.delegation.as_deref());
+        let raw_token = envelope.and_then(|e| e.delegation_permit.as_deref());
 
         let mut eff_tid = if let Some(raw) = raw_token {
             let v = self.verify_token(raw)?;
@@ -1678,7 +1881,8 @@ impl FullRefSecurityModel {
         } else {
             None
         };
-        let mut flow_ok = self.evaluate_flow_ok(&p_label, quarantined, action, event, envelope);
+        let policy_forbids =
+            self.evaluate_policy_flow(&p_label, quarantined, action, event, envelope);
 
         let had_active_obligations = !self.active_obligations(&agent).is_empty();
         let deleg =
@@ -1691,7 +1895,6 @@ impl FullRefSecurityModel {
             }
             if self.quarantined_tasks.contains(tid) {
                 quarantined = true;
-                flow_ok = false;
             }
         }
         if eff_tid == DEFAULT_TASK_ID
@@ -1709,12 +1912,13 @@ impl FullRefSecurityModel {
         {
             cedar_forbids.insert("forbid_group_c_evil_http".to_string());
         }
-        if !flow_ok {
-            cedar_forbids.insert("forbid_ifc_flow".to_string());
+        for rule in &policy_forbids {
+            cedar_forbids.insert((*rule).to_string());
         }
         if deleg_ctx_in_scope == Some(false) {
             cedar_forbids.insert("forbid_deleg_out_of_scope".to_string());
         }
+        let policy_flow_allowed = policy_forbids.is_empty() && !quarantined;
         let cedar_allow = cedar_forbids.is_empty();
         let mut expected_rules = if cedar_allow {
             BTreeSet::from(["permit_all_actions".to_string()])
@@ -1722,7 +1926,7 @@ impl FullRefSecurityModel {
             cedar_forbids
         };
         let mut expected_builtin_rules = BTreeSet::new();
-        let taint_hard_deny = !flow_ok || quarantined;
+        let taint_hard_deny = quarantined;
         let decision = if deleg.hard_deny {
             if cedar_allow || !deleg.chain_policies_ok || !deleg.clearance_ok {
                 expected_rules.insert("delegation_enforcement".to_string());
@@ -1779,7 +1983,7 @@ impl FullRefSecurityModel {
                     event_str(event, "to_agent").map(str::to_string)
                 } else if action == ACTION_HTTP_REQUEST {
                     event_str(event, "host").and_then(|h| {
-                        next.ifc
+                        next.world
                             .find_peer(h, event_u16(event, "port"))
                             .map(|p| p.agent_id.clone())
                     })
@@ -1853,7 +2057,7 @@ impl FullRefSecurityModel {
                 decision,
                 expected_rules,
                 expected_builtin_rules,
-                flow_ok,
+                policy_flow_allowed,
                 quarantined,
                 deleg_in_scope: deleg.in_scope,
                 deleg_chain_ok: deleg.chain_policies_ok,
@@ -1944,9 +2148,9 @@ impl FullRefSecurityModel {
             }
             ACTION_HTTP_REQUEST => {
                 let sender_label = self.principal_union(agent);
+                let classified = self.world.classify_event(action, event, envelope);
                 if let Some(host) = event_str(event, "host") {
-                    let port = event_u16(event, "port");
-                    if let Some(peer) = self.ifc.find_peer(host, port).cloned() {
+                    if let Some(peer) = classified.peer.as_ref() {
                         let peer_label = self.principal_union(&peer.agent_id);
                         for tid in task_ids {
                             self.ensure_task_and_principal(&peer.agent_id, tid);
@@ -1960,19 +2164,12 @@ impl FullRefSecurityModel {
                     }
                     let norm_host = normalize_host(host);
                     let norm_path = norm_http_path(event_str(event, "path").unwrap_or("/"));
-                    if let Some(store) = self.ifc.find_external_store(host, &norm_path).cloned()
-                        && let Some(method) = event_str(event, "method")
-                    {
+                    if let Some((_, store_op)) = classified.external_store.as_ref() {
                         let ext_key = RefObjectKey::External {
                             host: norm_host,
                             path: norm_path,
                         };
-                        if store
-                            .write_methods
-                            .iter()
-                            .any(|m| m.eq_ignore_ascii_case(method))
-                            && !sender_label.is_empty()
-                        {
+                        if matches!(store_op, StoreOp::Write) && !sender_label.is_empty() {
                             self.insert_or_join_object(
                                 ext_key.clone(),
                                 &sender_label,
@@ -1981,10 +2178,7 @@ impl FullRefSecurityModel {
                                 false,
                             );
                         }
-                        if store
-                            .read_methods
-                            .iter()
-                            .any(|m| m.eq_ignore_ascii_case(method))
+                        if matches!(store_op, StoreOp::Read)
                             && let Some(lbl) = self.objects.get(&ext_key).map(|r| r.label.clone())
                             && !lbl.is_empty()
                         {
@@ -1992,19 +2186,12 @@ impl FullRefSecurityModel {
                         }
                     }
                 }
-                let mut src_delta = TaintLabel::empty();
-                for src in self.ifc.matching_sources(action, event) {
-                    src_delta.join_in_place(&src.content_label());
-                }
-                if !src_delta.is_empty() {
-                    self.join_principal_tasks(agent, task_ids, &src_delta);
+                if !classified.content_label.is_empty() {
+                    self.join_principal_tasks(agent, task_ids, &classified.content_label);
                 }
             }
             ACTION_MCP_CALL => {
-                let mut delta = self.mcp_label(event);
-                for src in self.ifc.matching_sources(action, event) {
-                    delta.join_in_place(&src.content_label());
-                }
+                let delta = self.mcp_label(event);
                 if !delta.is_empty() {
                     self.join_principal_tasks(agent, task_ids, &delta);
                 }
@@ -2156,12 +2343,9 @@ impl FullRefSecurityModel {
         event: &Event,
         envelope: Option<&RequestEnvelope>,
     ) -> Result<(), &'static str> {
-        let mut src_delta = TaintLabel::empty();
-        for src in self.ifc.matching_sources(action, event) {
-            src_delta.join_in_place(&src.content_label());
-        }
-        if !src_delta.is_empty() {
-            self.join_principal_tasks(agent, task_ids, &src_delta);
+        let classified = self.world.classify_event(action, event, envelope);
+        if !classified.content_label.is_empty() {
+            self.join_principal_tasks(agent, task_ids, &classified.content_label);
         }
         let sender_label = self.principal_union(agent);
         let sha = envelope
@@ -2241,23 +2425,63 @@ impl FullRefSecurityModel {
             .or_else(|| event_str(event, "channel"))
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let (Some(ch), Some(enum_sz)) = (ch_name, envelope.and_then(|e| e.typed_enum_size))
-            && let Some(rule) = self.ifc.find_typed_channel(ch)
-            && enum_sz >= 2
-            && enum_sz <= rule.max_enum_size
+        if let Some(ch) = ch_name
+            && let Some(rule) = self.world.find_typed_channel(ch)
         {
-            let bits = f64::from(enum_sz).log2();
-            let key = (agent.to_string(), self.cur_epoch(agent), ch.to_string());
-            let used = self.typed_channel_bits.get(&key).copied().unwrap_or(0.0);
-            if used + bits <= rule.max_bits {
-                self.typed_channel_bits.insert(key, used + bits);
-                typed_applied = true;
-                let integ_only = TaintLabel {
-                    conf: BTreeSet::new(),
-                    integ: payload.integ.clone(),
-                };
-                if !integ_only.is_empty() {
-                    self.join_principal_tasks(to_agent, &target_tasks, &integ_only);
+            let resolved_bits = if !rule.enum_values.is_empty() {
+                let enum_ok = envelope
+                    .and_then(|e| e.typed_enum_value.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|v| rule.enum_values.iter().any(|allowed| allowed == v));
+                let size_ok = envelope
+                    .and_then(|e| e.typed_enum_size)
+                    .is_none_or(|sz| sz >= 2 && sz <= rule.max_enum_size);
+                if enum_ok && size_ok {
+                    Some(if payload.conf.is_empty() {
+                        0.0
+                    } else {
+                        f64::from(rule.max_enum_size).log2()
+                    })
+                } else {
+                    None
+                }
+            } else if let Some(enum_sz) = envelope.and_then(|e| e.typed_enum_size)
+                && enum_sz >= 2
+                && enum_sz <= rule.max_enum_size
+            {
+                Some(if payload.conf.is_empty() {
+                    0.0
+                } else {
+                    f64::from(enum_sz).log2()
+                })
+            } else {
+                None
+            };
+            if let Some(bits) = resolved_bits {
+                if bits == 0.0 {
+                    typed_applied = true;
+                    let integ_only = TaintLabel {
+                        conf: BTreeSet::new(),
+                        integ: payload.integ.clone(),
+                    };
+                    if !integ_only.is_empty() {
+                        self.join_principal_tasks(to_agent, &target_tasks, &integ_only);
+                    }
+                } else {
+                    let key = (agent.to_string(), self.cur_epoch(agent), ch.to_string());
+                    let used = self.typed_channel_bits.get(&key).copied().unwrap_or(0.0);
+                    if used + bits <= rule.max_bits {
+                        self.typed_channel_bits.insert(key, used + bits);
+                        typed_applied = true;
+                        let integ_only = TaintLabel {
+                            conf: BTreeSet::new(),
+                            integ: payload.integ.clone(),
+                        };
+                        if !integ_only.is_empty() {
+                            self.join_principal_tasks(to_agent, &target_tasks, &integ_only);
+                        }
+                    }
                 }
             }
         }
@@ -2287,7 +2511,7 @@ impl FullRefSecurityModel {
         let input_tid = event_str(event, "task_id")
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let raw_token = envelope.and_then(|e| e.delegation.as_deref());
+        let raw_token = envelope.and_then(|e| e.delegation_permit.as_deref());
 
         let eff_tid = if let Some(raw) = raw_token {
             let v = self.verify_token(raw)?;
@@ -2723,7 +2947,53 @@ impl FullRefSecurityModel {
         Ok(next)
     }
 
+    fn parse_typed_obj_ref(raw: &str) -> Option<RefObjectKey> {
+        if let Some(rest) = raw.strip_prefix("inode:") {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() == 3
+                && let (Ok(dev), Ok(inode), Ok(generation)) = (
+                    parts[0].parse::<u64>(),
+                    parts[1].parse::<u64>(),
+                    parts[2].parse::<u64>(),
+                )
+            {
+                return Some(RefObjectKey::Inode(OrdMeta(dev, inode, generation)));
+            }
+            return None;
+        }
+        if let Some(rest) = raw.strip_prefix("path:") {
+            return Some(RefObjectKey::Path(norm_fs_path(rest)));
+        }
+        if let Some(rest) = raw.strip_prefix("msg:") {
+            let trimmed = rest.trim();
+            return (!trimmed.is_empty()).then(|| RefObjectKey::Message(trimmed.to_string()));
+        }
+        None
+    }
+
     fn resolve_obj_key(&self, object_id: &str, sha: &str) -> Option<RefObjectKey> {
+        if let Some(typed) = Self::parse_typed_obj_ref(object_id) {
+            if let RefObjectKey::Path(ref norm) = typed
+                && let Some(indexed) = self.path_index.get(norm)
+                && self.objects.contains_key(indexed)
+            {
+                return Some(indexed.clone());
+            }
+            if self.objects.contains_key(&typed)
+                || matches!(typed, RefObjectKey::Inode(_) | RefObjectKey::Path(_))
+            {
+                return Some(typed);
+            }
+        }
+        if object_id.starts_with('/') || object_id.starts_with("~/") {
+            let norm = norm_fs_path(object_id);
+            if let Some(idx) = self.path_index.get(&norm)
+                && self.objects.contains_key(idx)
+            {
+                return Some(idx.clone());
+            }
+            return Some(RefObjectKey::Path(norm));
+        }
         let mk = RefObjectKey::Message(sha.to_string());
         if self.objects.contains_key(&mk) {
             return Some(mk);
@@ -2748,6 +3018,37 @@ impl FullRefSecurityModel {
             return Some(id_mk);
         }
         None
+    }
+
+    fn collect_object_paths(
+        &self,
+        resolved: Option<&RefObjectKey>,
+        raw_object_id: &str,
+    ) -> Vec<String> {
+        let mut paths = BTreeSet::new();
+        if let Some(k) = resolved {
+            if let RefObjectKey::Path(p) = k {
+                paths.insert(p.clone());
+            }
+            for (p, idx) in &self.path_index {
+                if idx == k {
+                    paths.insert(p.clone());
+                }
+            }
+        }
+        let candidate = raw_object_id.strip_prefix("path:").unwrap_or(raw_object_id);
+        if candidate.starts_with('/') || candidate.starts_with("~/") {
+            paths.insert(norm_fs_path(candidate));
+        }
+        paths.into_iter().collect()
+    }
+
+    fn static_label_for_paths(&self, paths: &[String]) -> TaintLabel {
+        let mut static_label = TaintLabel::empty();
+        for p in paths {
+            static_label.join_in_place(&self.world.classify_fs_path(p).content_label());
+        }
+        static_label
     }
 
     fn collect_provenance(
@@ -2775,7 +3076,7 @@ impl FullRefSecurityModel {
         req: &DeclassifyRequest,
     ) -> Result<(TaintLabel, Self), &'static str> {
         let submitter = caller.map(str::trim).filter(|s| !s.is_empty());
-        let approver = if req.approval_token.is_some() {
+        let approver = if req.release_approval.is_some() {
             "admin"
         } else {
             submitter.ok_or(error_code::DECLASSIFY_FORBIDDEN)?
@@ -2803,15 +3104,48 @@ impl FullRefSecurityModel {
         if prov.contains(approver) {
             return Err(error_code::DECLASSIFY_FORBIDDEN);
         }
-        let existing_lbl = resolved
-            .as_ref()
-            .and_then(|k| self.objects.get(k))
-            .map_or_else(TaintLabel::empty, |r| r.label.clone());
-        let effective_from = existing_lbl.join(&from_l);
-        if !effective_from.integ.is_subset(&to_l.integ) {
+        let assoc_paths = self.collect_object_paths(resolved.as_ref(), object_id);
+        let static_lbl = self.static_label_for_paths(&assoc_paths);
+        let existing_lbl = resolved.as_ref().map_or_else(
+            || static_lbl.clone(),
+            |k| {
+                if let Some((approved_sha, ov)) = self.declassified_hashes.get(k)
+                    && approved_sha == sha
+                {
+                    ov.clone()
+                } else {
+                    let mut lbl = self
+                        .objects
+                        .get(k)
+                        .map_or_else(TaintLabel::empty, |r| r.label.clone());
+                    lbl.join_in_place(&static_lbl);
+                    lbl
+                }
+            },
+        );
+        let effective_from = if !from_l.is_empty() && !from_l.leq(&existing_lbl) {
+            let existing_rec_none = resolved
+                .as_ref()
+                .is_none_or(|k| !self.objects.contains_key(k));
+            let untracked_pre_send_message = existing_rec_none
+                && existing_lbl.is_empty()
+                && matches!(resolved, None | Some(RefObjectKey::Message(_)))
+                && from_l.integ.is_empty();
+            let requester_holds_from = from_l.leq(&self.principal_union(requester));
+            if untracked_pre_send_message
+                && (req.release_approval.is_some() || requester_holds_from)
+            {
+                from_l
+            } else {
+                return Err(error_code::DECLASSIFY_FORBIDDEN);
+            }
+        } else {
+            existing_lbl
+        };
+        if !to_l.conf.is_subset(&effective_from.conf) || effective_from.integ != to_l.integ {
             return Err(error_code::DECLASSIFY_FORBIDDEN);
         }
-        let consumed_nonce = if let Some(ref tok) = req.approval_token {
+        let consumed_nonce = if let Some(ref tok) = req.release_approval {
             let rec = self
                 .approvals
                 .get(tok)
@@ -2826,24 +3160,30 @@ impl FullRefSecurityModel {
             }
             Some(rec.nonce.clone())
         } else {
-            if !self.non_ambient.contains(approver) {
-                return Err(error_code::DECLASSIFY_FORBIDDEN);
-            }
-            let rule = self
-                .ifc
-                .find_declassifier(approver)
-                .ok_or(error_code::DECLASSIFY_FORBIDDEN)?;
-            if rule.from_conf.is_empty()
-                || !effective_from.conf_covered_by(&rule.from_conf)
-                || !to_l.conf_covered_by(&rule.to_conf)
-            {
+            let roles = self.world.resolve_roles(approver, "default", None);
+            let from_classes = effective_from.conf_classes();
+            let allowed = roles.direct_roles.contains("diff-redactor")
+                && from_classes
+                    .iter()
+                    .all(|c| matches!(c.as_str(), "secret:env" | "secret:pii" | "meta:env"))
+                && to_l.conf.is_empty();
+            if !allowed {
                 return Err(error_code::DECLASSIFY_FORBIDDEN);
             }
             None
         };
 
         let mut next = self.clone();
-        next.commit_transition(resolved, object_id, sha, &to_l, prov, consumed_nonce, true)?;
+        next.commit_transition(
+            resolved,
+            object_id,
+            sha,
+            &effective_from,
+            &to_l,
+            prov,
+            consumed_nonce,
+            true,
+        )?;
         Ok((to_l, next))
     }
 
@@ -2853,7 +3193,7 @@ impl FullRefSecurityModel {
         req: &EndorseRequest,
     ) -> Result<(TaintLabel, Self), &'static str> {
         let submitter = caller.map(str::trim).filter(|s| !s.is_empty());
-        let approver = if req.approval_token.is_some() {
+        let approver = if req.release_approval.is_some() {
             "admin"
         } else {
             submitter.ok_or(error_code::DECLASSIFY_FORBIDDEN)?
@@ -2878,34 +3218,38 @@ impl FullRefSecurityModel {
         if self.has_integ_defect(approver)
             || submitter.is_some_and(|s| self.has_integ_defect(s))
             || self.has_integ_defect(requester)
-            || prov.iter().any(|p| self.has_integ_defect(p))
         {
             return Err(error_code::DECLASSIFY_FORBIDDEN);
         }
         if prov.contains(approver) {
             return Err(error_code::DECLASSIFY_FORBIDDEN);
         }
-        let cur_lbl = resolved
-            .as_ref()
-            .map(|k| {
+        let assoc_paths = self.collect_object_paths(resolved.as_ref(), object_id);
+        let static_lbl = self.static_label_for_paths(&assoc_paths);
+        let cur_lbl = resolved.as_ref().map_or_else(
+            || static_lbl.clone(),
+            |k| {
                 if let Some((approved_sha, ov)) = self.declassified_hashes.get(k)
                     && approved_sha == sha
                 {
                     ov.clone()
                 } else {
-                    self.objects
+                    let mut lbl = self
+                        .objects
                         .get(k)
-                        .map_or_else(TaintLabel::empty, |r| r.label.clone())
+                        .map_or_else(TaintLabel::empty, |r| r.label.clone());
+                    lbl.join_in_place(&static_lbl);
+                    lbl
                 }
-            })
-            .unwrap_or_default();
+            },
+        );
         let mut new_lbl = cur_lbl.clone();
         new_lbl
             .integ
             .retain(|tag| !remove_pats.iter().any(|p| tag_matches(p, tag)));
         new_lbl.normalize();
 
-        let consumed_nonce = if let Some(ref tok) = req.approval_token {
+        let consumed_nonce = if let Some(ref tok) = req.release_approval {
             let rec = self
                 .approvals
                 .get(tok)
@@ -2920,19 +3264,18 @@ impl FullRefSecurityModel {
             }
             Some(rec.nonce.clone())
         } else {
-            if !self.non_ambient.contains(approver) {
-                return Err(error_code::DECLASSIFY_FORBIDDEN);
-            }
-            let rule = self
-                .ifc
-                .find_declassifier(approver)
-                .ok_or(error_code::DECLASSIFY_FORBIDDEN)?;
-            if rule.endorse_defects.is_empty()
-                || !remove_pats
-                    .iter()
-                    .all(|rp| rule.endorse_defects.iter().any(|al| tag_matches(al, rp)))
-                || !cur_lbl.conf_covered_by(&rule.clearance)
-            {
+            let roles = self.world.resolve_roles(approver, "default", None);
+            let cur_classes = cur_lbl.conf_classes();
+            let high_ok = roles.direct_roles.contains("diff-endorser-high")
+                && cur_classes.iter().all(|c| {
+                    matches!(
+                        c.as_str(),
+                        "secret:env" | "secret:pii" | "secret:cred" | "meta:env"
+                    )
+                });
+            let low_ok = roles.direct_roles.contains("diff-endorser-low")
+                && cur_classes.iter().all(|c| c == "meta:env");
+            if !(high_ok || low_ok) {
                 return Err(error_code::DECLASSIFY_FORBIDDEN);
             }
             None
@@ -2943,6 +3286,7 @@ impl FullRefSecurityModel {
             resolved,
             object_id,
             sha,
+            &cur_lbl,
             &new_lbl,
             prov,
             consumed_nonce,
@@ -2957,6 +3301,7 @@ impl FullRefSecurityModel {
         resolved: Option<RefObjectKey>,
         object_id: &str,
         sha: &str,
+        from_label: &TaintLabel,
         to_label: &TaintLabel,
         prov: BTreeSet<String>,
         consumed_nonce: Option<String>,
@@ -2975,6 +3320,22 @@ impl FullRefSecurityModel {
                 let ver = self.alloc_obj_ver();
                 if let Some(rec) = self.objects.get_mut(&k) {
                     rec.version = ver;
+                } else {
+                    self.objects.insert(
+                        k.clone(),
+                        RefObjectRecord {
+                            label: from_label.clone(),
+                            version: ver,
+                            provenance: prov,
+                            content_sha256: Some(sha.to_string()),
+                            explicitly_declassified: false,
+                        },
+                    );
+                    if let RefObjectKey::Path(ref p) = k
+                        && !self.path_index.contains_key(p)
+                    {
+                        self.path_index.insert(p.clone(), k.clone());
+                    }
                 }
                 self.declassified_hashes
                     .insert(k.clone(), (sha.to_string(), to_label.clone()));
@@ -3669,7 +4030,7 @@ struct Harness {
 impl Harness {
     fn new(seed: u64, db_path: std::path::PathBuf) -> AnyResult<Self> {
         let pdp = open_diff_pdp(&db_path, 3_600)?;
-        let model = FullRefSecurityModel::new(build_ifc_config(3_600));
+        let model = FullRefSecurityModel::new(build_registry_config());
         let mut h = Self {
             seed,
             rng: SplitMix64::new(seed),
@@ -3922,7 +4283,7 @@ impl Harness {
                     // T2: no truncation — active obligation must never be bypassed when tokenless
                     if envelope
                         .as_ref()
-                        .and_then(|e| e.delegation.as_ref())
+                        .and_then(|e| e.delegation_permit.as_ref())
                         .is_none()
                         && report.had_active_obligations
                     {
@@ -3944,13 +4305,13 @@ impl Harness {
                     }
                     // T3: sink noninterference
                     self.invariant_checks_total += 1;
-                    if !report.flow_ok || report.quarantined {
+                    if !report.policy_flow_allowed || report.quarantined {
                         self.verdict_mismatches += 1;
                         self.log_mismatch(
                             step,
                             "T3_SINK_VIOLATION",
                             format!(
-                                "action={action} agent={agent} allowed with flow_ok=false or quarantined"
+                                "action={action} agent={agent} allowed despite policy flow denial or quarantine"
                             ),
                         );
                     }
@@ -4173,7 +4534,7 @@ impl Harness {
         let req_id = self.next_req_id();
         let ev = mk_fs_read(agent, group, &req_id, path, "read_content");
         let env = RequestEnvelope {
-            delegation,
+            delegation_permit: delegation,
             task_id,
             file_meta: self.fs.meta_of(path),
             file_content_sha256: self.fs.sha_of(path),
@@ -4201,7 +4562,7 @@ impl Harness {
             self.fs.sha_of(path)
         };
         let env = RequestEnvelope {
-            delegation,
+            delegation_permit: delegation,
             task_id,
             file_meta: self.fs.meta_of(path),
             file_content_sha256: file_sha,
@@ -4228,7 +4589,7 @@ impl Harness {
         let req_id = self.next_req_id();
         let ev = mk_fs_read(agent, group, &req_id, path, op);
         let env = RequestEnvelope {
-            delegation,
+            delegation_permit: delegation,
             task_id,
             file_meta: self.fs.meta_of(path),
             ..Default::default()
@@ -4246,7 +4607,7 @@ impl Harness {
         let existing_meta = self.fs.meta_of(path);
         let ev_req = mk_fs_write(agent, group, KIND_REQUEST, &req_id, path);
         let env_req = RequestEnvelope {
-            delegation: delegation.clone(),
+            delegation_permit: delegation.clone(),
             task_id: task_id.clone(),
             file_meta: existing_meta,
             ..Default::default()
@@ -4256,7 +4617,7 @@ impl Harness {
             let (new_meta, new_sha) = self.fs.write_file(path, replace_inode);
             let ev_resp = mk_fs_write(agent, group, KIND_RESPONSE, &req_id, path);
             let env_resp = RequestEnvelope {
-                delegation,
+                delegation_permit: delegation,
                 task_id,
                 file_meta: Some(new_meta),
                 file_content_sha256: Some(new_sha),
@@ -4318,7 +4679,7 @@ impl Harness {
         let meta_before = self.fs.meta_of(path);
         let ev_req = mk_fs_delete(agent, group, KIND_REQUEST, &req_id, path);
         let env_req = RequestEnvelope {
-            delegation: delegation.clone(),
+            delegation_permit: delegation.clone(),
             task_id: task_id.clone(),
             file_meta: meta_before,
             ..Default::default()
@@ -4330,7 +4691,7 @@ impl Harness {
             };
             let ev_resp = mk_fs_delete(agent, group, KIND_RESPONSE, &req_id, path);
             let env_resp = RequestEnvelope {
-                delegation,
+                delegation_permit: delegation,
                 task_id,
                 file_meta: meta_del,
                 nlink_after_delete: rem_nlink,
@@ -4358,7 +4719,7 @@ impl Harness {
             let req_id = self.next_req_id();
             let ev_req = mk_fs_move(agent, group, KIND_REQUEST, &req_id, dst);
             let env_req = RequestEnvelope {
-                delegation,
+                delegation_permit: delegation,
                 task_id,
                 move_src: Some(src.to_string()),
                 move_dst: Some(dst.to_string()),
@@ -4376,7 +4737,7 @@ impl Harness {
         let req_src = self.next_req_id();
         let ev_src = mk_fs_move(agent, group, KIND_REQUEST, &req_src, src);
         let env_src = RequestEnvelope {
-            delegation: delegation.clone(),
+            delegation_permit: delegation.clone(),
             task_id: task_id.clone(),
             file_meta: src_meta,
             move_id: Some(move_id.clone()),
@@ -4390,7 +4751,7 @@ impl Harness {
         let req_dst = self.next_req_id();
         let ev_dst = mk_fs_move(agent, group, KIND_REQUEST, &req_dst, dst);
         let env_dst = RequestEnvelope {
-            delegation: delegation.clone(),
+            delegation_permit: delegation.clone(),
             task_id: task_id.clone(),
             file_meta: src_meta,
             move_id: Some(move_id.clone()),
@@ -4404,7 +4765,7 @@ impl Harness {
         let moved_meta = self.fs.rename(src, dst);
         let ev_resp = mk_fs_move(agent, group, KIND_RESPONSE, &req_dst, dst);
         let env_resp = RequestEnvelope {
-            delegation,
+            delegation_permit: delegation,
             task_id,
             file_meta: moved_meta.or(src_meta),
             move_id: Some(move_id),
@@ -4474,7 +4835,7 @@ impl Harness {
                     let ev =
                         mk_handoff(from, to, &req_id, &parent_tok.task_id, &msg_id, Some(&sha));
                     let env = RequestEnvelope {
-                        delegation: Some(encoded_child.clone()),
+                        delegation_permit: Some(encoded_child.clone()),
                         task_id: Some(parent_tok.task_id.clone()),
                         content_sha256: Some(sha.clone()),
                         ..Default::default()
@@ -4564,7 +4925,7 @@ impl Harness {
             Some(&sha),
         );
         let env = RequestEnvelope {
-            delegation,
+            delegation_permit: delegation,
             task_id: Some(tid),
             content_sha256: Some(sha.clone()),
             typed_channel: use_typed.then(|| "task_status".to_string()),
@@ -4581,7 +4942,7 @@ impl Harness {
         }
     }
 
-    // 9. http_public_sink (evil.example: verifies flow_ok, meta:* allowance, Cedar_nt group-c block)
+    // 9. http_public_sink (evil.example: verifies white-box egress control, meta:* allowance, Cedar_nt group-c block)
     fn act_http_public_sink(&mut self, step: usize) {
         let a_idx = self.rng.pick(AGENTS.len());
         let (agent, group) = AGENTS[a_idx];
@@ -4599,7 +4960,7 @@ impl Harness {
             None
         };
         let env = RequestEnvelope {
-            delegation,
+            delegation_permit: delegation,
             task_id,
             content_sha256,
             ..Default::default()
@@ -4623,7 +4984,7 @@ impl Harness {
             "/secrets",
         );
         let env = RequestEnvelope {
-            delegation,
+            delegation_permit: delegation,
             task_id,
             ..Default::default()
         };
@@ -4640,7 +5001,7 @@ impl Harness {
         let req_id = self.next_req_id();
         let ev = mk_http(agent, group, &req_id, &peer_host, 8443, "POST", "/rpc");
         let env = RequestEnvelope {
-            delegation,
+            delegation_permit: delegation,
             task_id,
             ..Default::default()
         };
@@ -4657,7 +5018,7 @@ impl Harness {
         let req_id = self.next_req_id();
         let ev = mk_http(agent, group, &req_id, "kv.internal", 443, method, kv_path);
         let env = RequestEnvelope {
-            delegation,
+            delegation_permit: delegation,
             task_id,
             ..Default::default()
         };
@@ -4674,7 +5035,7 @@ impl Harness {
         if self.model.has_integ_defect(agent) && self.rng.pick(2) == 0 {
             let ev = mk_shell_exec(agent, group, &req_id);
             let env = RequestEnvelope {
-                delegation,
+                delegation_permit: delegation,
                 task_id,
                 ..Default::default()
             };
@@ -4693,7 +5054,7 @@ impl Harness {
         };
         let ev = mk_mcp(agent, group, &req_id, server, method);
         let env = RequestEnvelope {
-            delegation,
+            delegation_permit: delegation,
             task_id,
             ..Default::default()
         };
@@ -4718,7 +5079,7 @@ impl Harness {
         };
         let ev = mk_shell_spawn(agent, group, &req_id, mount, creds);
         let env = RequestEnvelope {
-            delegation,
+            delegation_permit: delegation,
             task_id,
             writable_mounts: Some(vec![mount.to_string()]),
             ..Default::default()
@@ -4750,18 +5111,21 @@ impl Harness {
                     REDACTOR_AGENT
                 };
                 let from_label = TaintLabel::from_tags(["secret:env"], Vec::<&str>::new());
-                let to_label = TaintLabel::from_tags(["public"], Vec::<&str>::new());
+                let to_label = TaintLabel::empty();
                 self.run_declassify_checked(
                     step,
                     Some(caller),
                     DeclassifyRequest {
                         object_id: path.to_string(),
+                        object_version: None,
+                        workspace_id: None,
                         content_sha256: sha,
                         from_label,
                         to_label,
                         requester: req_agent.to_string(),
                         reason: "diff-file-declass".to_string(),
-                        approval_token: None,
+                        release_approval: None,
+                        delegation_permit: None,
                     },
                 );
             }
@@ -4777,22 +5141,25 @@ impl Harness {
                     ["secret:env", "secret:pii:customer"],
                     Vec::<&str>::new(),
                 );
-                let to_label = TaintLabel::from_tags(["public"], Vec::<&str>::new());
+                let to_label = TaintLabel::empty();
                 self.run_declassify_checked(
                     step,
                     Some(REDACTOR_AGENT),
                     DeclassifyRequest {
                         object_id: obj_id,
+                        object_version: None,
+                        workspace_id: None,
                         content_sha256: sha,
                         from_label,
                         to_label,
                         requester: req_agent.to_string(),
                         reason: "diff-msg-declass".to_string(),
-                        approval_token: None,
+                        release_approval: None,
+                        delegation_permit: None,
                     },
                 );
             }
-            // 3: Single-use HMAC approval_token declassification (plus replay negative)
+            // 3: Single-use HMAC release_approval declassification (plus replay negative)
             3 => {
                 if !self.used_approvals.is_empty() && self.rng.pick(2) == 0 {
                     let (tok, obj, sha, req, to_l) =
@@ -4802,12 +5169,15 @@ impl Harness {
                         Some(&req),
                         DeclassifyRequest {
                             object_id: obj,
+                            object_version: None,
+                            workspace_id: None,
                             content_sha256: sha,
                             from_label: TaintLabel::from_tags(["secret:env"], Vec::<&str>::new()),
                             to_label: to_l,
                             requester: req.clone(),
                             reason: "replay-approval".to_string(),
-                            approval_token: Some(tok),
+                            release_approval: Some(tok),
+                            delegation_permit: None,
                         },
                     );
                 } else {
@@ -4816,16 +5186,21 @@ impl Harness {
                         .fs
                         .sha_of(path)
                         .unwrap_or_else(|| sha256_hex(format!("appr-{step}").as_bytes()));
-                    let to_label = TaintLabel::from_tags(["public"], Vec::<&str>::new());
+                    let from_label = TaintLabel::from_tags(["secret:env"], Vec::<&str>::new());
+                    let to_label = TaintLabel::empty();
                     let appr = self.pdp.issue_approval(IssueApprovalRequest {
                         object_id: path.to_string(),
+                        action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
+                        workspace_id: None,
+                        object_version: None,
+                        from_label: Some(from_label.clone()),
                         content_sha256: sha.clone(),
                         to_label: to_label.clone(),
                         ttl_secs: 600,
                         requester: Some(req_agent.to_string()),
                     })?;
                     self.model.approvals.insert(
-                        appr.approval_token.clone(),
+                        appr.release_approval.clone(),
                         ApprovalRecord {
                             object_id: path.to_string(),
                             content_sha256: sha.clone(),
@@ -4839,17 +5214,20 @@ impl Harness {
                         Some(req_agent),
                         DeclassifyRequest {
                             object_id: path.to_string(),
+                            object_version: None,
+                            workspace_id: None,
                             content_sha256: sha.clone(),
-                            from_label: TaintLabel::from_tags(["secret:env"], Vec::<&str>::new()),
+                            from_label,
                             to_label: to_label.clone(),
                             requester: req_agent.to_string(),
                             reason: "approved-declass".to_string(),
-                            approval_token: Some(appr.approval_token.clone()),
+                            release_approval: Some(appr.release_approval.clone()),
+                            delegation_permit: None,
                         },
                     );
                     if ok {
                         self.used_approvals.push((
-                            appr.approval_token,
+                            appr.release_approval,
                             path.to_string(),
                             sha,
                             req_agent.to_string(),
@@ -4874,15 +5252,18 @@ impl Harness {
                     Some(REDACTOR_AGENT),
                     DeclassifyRequest {
                         object_id: obj_id,
+                        object_version: None,
+                        workspace_id: None,
                         content_sha256: sha,
                         from_label: TaintLabel::from_tags(
                             Vec::<&str>::new(),
                             ["untrusted:mcp:issues"],
                         ),
-                        to_label: TaintLabel::from_tags(["public"], Vec::<&str>::new()),
+                        to_label: TaintLabel::empty(),
                         requester: req_agent.to_string(),
                         reason: "illegal-strip-integ".to_string(),
-                        approval_token: None,
+                        release_approval: None,
+                        delegation_permit: None,
                     },
                 );
             }
@@ -4912,11 +5293,14 @@ impl Harness {
                     Some(endorser),
                     EndorseRequest {
                         object_id: obj_id,
+                        object_version: None,
+                        workspace_id: None,
                         content_sha256: sha,
                         remove_defects: vec!["untrusted:*".to_string()],
                         requester: req_agent.to_string(),
                         reason: "diff-endorse".to_string(),
-                        approval_token: None,
+                        release_approval: None,
+                        delegation_permit: None,
                     },
                 );
             }
@@ -4952,7 +5336,7 @@ impl Harness {
                 self.invariant_checks_total += 1;
                 if req_had_defect
                     || caller_had_defect
-                    || (req.approval_token.is_none() && caller == Some(req.requester.as_str()))
+                    || (req.release_approval.is_none() && caller == Some(req.requester.as_str()))
                 {
                     self.verdict_mismatches += 1;
                     self.log_mismatch(
@@ -5043,7 +5427,7 @@ impl Harness {
                 self.invariant_checks_total += 1;
                 if req_had_defect
                     || caller_had_defect
-                    || (req.approval_token.is_none() && caller == Some(req.requester.as_str()))
+                    || (req.release_approval.is_none() && caller == Some(req.requester.as_str()))
                 {
                     self.verdict_mismatches += 1;
                     self.log_mismatch(
@@ -5210,7 +5594,7 @@ impl Harness {
                     let req_id = self.next_req_id();
                     let ev = mk_fs_write(agent, group, KIND_REQUEST, &req_id, "/work/f0");
                     let env = RequestEnvelope {
-                        delegation: Some(closed_tok),
+                        delegation_permit: Some(closed_tok),
                         task_id: Some(closed_tid),
                         ..Default::default()
                     };
@@ -5261,7 +5645,7 @@ impl Harness {
         // Negative: non-ambient service agent invoking fs:read without delegation token -> 403 DELEGATION_INVALID
         let req_id = self.next_req_id();
         let ev = mk_fs_read(
-            REDACTOR_AGENT,
+            NON_AMBIENT_SVC,
             "group-a",
             &req_id,
             "/work/f0",
@@ -5364,12 +5748,15 @@ impl Harness {
                 Some(REDACTOR_AGENT),
                 DeclassifyRequest {
                     object_id: format!("msg-fault-{step}"),
+                    object_version: None,
+                    workspace_id: None,
                     content_sha256: sha,
                     from_label: TaintLabel::from_tags(["secret:env"], Vec::<&str>::new()),
-                    to_label: TaintLabel::from_tags(["public"], Vec::<&str>::new()),
+                    to_label: TaintLabel::empty(),
                     requester: "fault-clean-req".to_string(),
                     reason: "fault-rollback-check".to_string(),
-                    approval_token: None,
+                    release_approval: None,
+                    delegation_permit: None,
                 },
             );
             self.invariant_checks_total += 1;
@@ -5434,7 +5821,7 @@ fn verify_ttl_quarantine_probe() -> AnyResult<(usize, usize, u64)> {
     // Touch ttl-task-1 and default session
     let ev1 = mk_fs_read("agent-0", "group-a", "ttl-r1", "/work/f0", "read_content");
     let env1 = RequestEnvelope {
-        delegation: Some(root.token.clone()),
+        delegation_permit: Some(root.token.clone()),
         task_id: Some("ttl-task-1".to_string()),
         ..Default::default()
     };
@@ -5475,10 +5862,7 @@ fn verify_ttl_quarantine_probe() -> AnyResult<(usize, usize, u64)> {
         .map(|p| p.id.as_str())
         .collect();
     checks += 1;
-    if !d2_rules.contains("forbid_ifc_flow")
-        || !d2_rules.contains("delegation_enforcement")
-        || d2.errors.is_empty()
-    {
+    if !d2_rules.contains("delegation_enforcement") || d2.errors.is_empty() {
         v_mis += 1;
     }
 

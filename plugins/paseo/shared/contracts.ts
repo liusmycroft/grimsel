@@ -10,6 +10,8 @@ export const dboxHealthSchema = z.object({
   status: z.string(),
   generation: z.number(),
   policy_hash: z.string(),
+  registry_hash: z.string().optional(),
+  model_hash: z.string().optional(),
   retained_events: z.number(),
   retention_secs: z.number(),
   poisoned: z.boolean(),
@@ -30,9 +32,25 @@ export const getPoliciesResponseSchema = z.object({
   rules: z.array(policyRuleInfoSchema),
 });
 
+export const agentRestrictionSourceSchema = z.enum([
+  "admin",
+  "task_ttl",
+  "delegation_risk",
+]);
+
+export const agentRestrictionSchema = z.object({
+  source: agentRestrictionSourceSchema,
+  reason: z.string(),
+  scope: z.string().nullable().optional(),
+  expires_at_ns: z.number().nullable().optional(),
+});
+
 export const agentAssetSchema = z.object({
   agent_id: z.string(),
   group_id: z.string(),
+  workspace_id: z.string().optional(),
+  instance_id: z.string().nullable().optional(),
+  roles: z.array(z.string()).optional(),
   mode: z.string(),
   host: z.string().nullable().optional(),
   pid: z.number().nullable().optional(),
@@ -45,6 +63,7 @@ export const agentAssetSchema = z.object({
   taints: taintLabelSchema,
   risk: z.number(),
   quarantined: z.boolean(),
+  restrictions: z.array(agentRestrictionSchema).optional(),
   deny_count: z.number(),
   labels: z.record(z.string(), z.string()).optional(),
 });
@@ -73,7 +92,12 @@ export const auditDelegationInfoSchema = z.object({
 export const auditTaintsInfoSchema = z.object({
   conf: z.array(z.string()),
   integ: z.array(z.string()),
-  flow_ok: z.boolean(),
+  conf_classes: z.array(z.string()).optional(),
+  integ_classes: z.array(z.string()).optional(),
+  payload_conf: z.array(z.string()).optional(),
+  payload_integ: z.array(z.string()).optional(),
+  payload_conf_classes: z.array(z.string()).optional(),
+  payload_integ_classes: z.array(z.string()).optional(),
   risk: z.number(),
 });
 
@@ -90,8 +114,11 @@ export const decisionAuditRecordSchema = z.object({
   errors: z.array(z.string()),
   generation: z.number(),
   policy_hash: z.string(),
+  model_hash: z.string().optional(),
   delegation: auditDelegationInfoSchema.nullable().optional(),
   taints: auditTaintsInfoSchema.nullable().optional(),
+  roles: z.array(z.string()).optional(),
+  resource_tags: z.array(z.string()).optional(),
 });
 
 export const auditLaggedPayloadSchema = z.object({
@@ -127,15 +154,25 @@ export const quarantineResponseSchema = z.object({
 
 export const resetRiskResponseSchema = z.object({
   agent_id: z.string(),
-  reset: z.boolean(),
-  quarantined: z.boolean().optional(),
-  risk: z.number().optional(),
+  previous_risk: z.number(),
+  risk: z.number(),
+  quarantined: z.boolean(),
+  reset: z.boolean().optional(),
+});
+
+export const closeTaskResponseSchema = z.object({
+  task_id: z.string(),
+  closed: z.boolean(),
 });
 
 export const issueApprovalResponseSchema = z.object({
-  approval_token: z.string(),
+  release_approval: z.string(),
+  approval_token: z.string().optional(),
   nonce: z.string(),
   expires_at_ns: z.number(),
+  action: z.string().nullable().optional(),
+  workspace_id: z.string().nullable().optional(),
+  object_version: z.number().nullable().optional(),
 });
 
 export const protectionStateSchema = z.enum([
@@ -297,12 +334,28 @@ export const grimselQuarantineAgentRpc = defineRpc({
   output: quarantineResponseSchema,
 });
 
+export const grimselUnquarantineAgentRpc = defineRpc({
+  name: "grimsel.unquarantine_agent",
+  input: z.object({
+    agentId: z.string().min(1),
+  }),
+  output: quarantineResponseSchema,
+});
+
 export const grimselResetAgentRiskRpc = defineRpc({
   name: "grimsel.reset_agent_risk",
   input: z.object({
     agentId: z.string().min(1),
   }),
   output: resetRiskResponseSchema,
+});
+
+export const grimselCloseTaskRpc = defineRpc({
+  name: "grimsel.close_task",
+  input: z.object({
+    taskId: z.string().min(1),
+  }),
+  output: closeTaskResponseSchema,
 });
 
 export const grimselIssueApprovalRpc = defineRpc({
@@ -313,6 +366,9 @@ export const grimselIssueApprovalRpc = defineRpc({
     toLabel: taintLabelSchema,
     ttlSecs: z.number().int().min(10).max(86400).default(300),
     requester: z.string().trim().min(1).optional(),
+    action: z.string().trim().min(1).optional(),
+    workspaceId: z.string().trim().min(1).optional(),
+    objectVersion: z.number().int().min(0).optional(),
   }),
   output: issueApprovalResponseSchema,
 });
@@ -345,7 +401,11 @@ export const grimselAuditStreamSub = defineSubscription({
 
 export type DboxHealth = z.infer<typeof dboxHealthSchema>;
 export type GetPoliciesResponse = z.infer<typeof getPoliciesResponseSchema>;
+export type AgentRestrictionSource = z.infer<typeof agentRestrictionSourceSchema>;
+export type AgentRestriction = z.infer<typeof agentRestrictionSchema>;
 export type AgentAsset = z.infer<typeof agentAssetSchema>;
+export type ResetRiskResponse = z.infer<typeof resetRiskResponseSchema>;
+export type CloseTaskResponse = z.infer<typeof closeTaskResponseSchema>;
 export type GroupSummary = z.infer<typeof groupSummarySchema>;
 export type DecisionAuditRecord = z.infer<typeof decisionAuditRecordSchema>;
 export type AuditLaggedPayload = z.infer<typeof auditLaggedPayloadSchema>;

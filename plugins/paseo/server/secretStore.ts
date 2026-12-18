@@ -89,13 +89,17 @@ function readTokenFromSecretFile(filePath: string): string | null {
 }
 
 function readTokenFromEnv(env: NodeJS.ProcessEnv): string | null {
-  const primary = env.DBOX_ADMIN_TOKEN?.trim();
-  if (primary && primary.length > 0) {
-    return primary;
+  const adminKey = env.GRIMSEL_ADMIN_KEY?.trim();
+  if (adminKey && adminKey.length > 0) {
+    return adminKey;
   }
-  const fallback = env.GRIMSEL_ADMIN_TOKEN?.trim();
-  if (fallback && fallback.length > 0) {
-    return fallback;
+  const legacyGrimsel = env.GRIMSEL_ADMIN_TOKEN?.trim();
+  if (legacyGrimsel && legacyGrimsel.length > 0) {
+    return legacyGrimsel;
+  }
+  const legacyDbox = env.DBOX_ADMIN_TOKEN?.trim();
+  if (legacyDbox && legacyDbox.length > 0) {
+    return legacyDbox;
   }
   return null;
 }
@@ -135,8 +139,9 @@ export function createSecretStore(options: SecretStoreOptions = {}): SecretStore
       env: options.env,
       pairingFilePath: options.pairingFilePath,
     });
-    if (pairing.data?.adminToken) {
-      return { token: pairing.data.adminToken, source: "pairing" };
+    const pairingKey = pairing.data?.adminKey ?? pairing.data?.adminToken ?? null;
+    if (pairingKey) {
+      return { token: pairingKey, source: "pairing" };
     }
     return { token: null, source: "none" };
   };

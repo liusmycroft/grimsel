@@ -51,6 +51,55 @@ const GRIMSEL_PROTECTED_PROFILES = [
 
 type ScopedPanelTab = 'agents' | 'audit' | 'policy';
 
+type PendingContainmentAction =
+  | { kind: 'quarantine'; agent: AgentAsset }
+  | { kind: 'unquarantine'; agent: AgentAsset }
+  | { kind: 'reset_risk'; agent: AgentAsset }
+  | { kind: 'close_task'; agent: AgentAsset; taskId: string };
+
+const SESSION_TOKEN_KEY = 'grimsel:session-tokens:v1';
+
+function readSessionAdminKey(): string {
+  try {
+    const raw = window.sessionStorage?.getItem(SESSION_TOKEN_KEY);
+    if (!raw) return '';
+    const parsed = JSON.parse(raw) as { adminToken?: unknown };
+    return typeof parsed.adminToken === 'string' ? parsed.adminToken : '';
+  } catch {
+    return '';
+  }
+}
+
+function writeSessionAdminKey(adminKey: string): void {
+  try {
+    const existingRaw = window.sessionStorage?.getItem(SESSION_TOKEN_KEY);
+    const existing = existingRaw
+      ? (JSON.parse(existingRaw) as { adminToken?: string; analyzerApiToken?: string })
+      : {};
+    const nextAdmin = adminKey.trim();
+    const nextAnalyzer = typeof existing.analyzerApiToken === 'string' ? existing.analyzerApiToken : '';
+    if (!nextAdmin && !nextAnalyzer) {
+      window.sessionStorage?.removeItem(SESSION_TOKEN_KEY);
+    } else {
+      window.sessionStorage?.setItem(
+        SESSION_TOKEN_KEY,
+        JSON.stringify({ adminToken: nextAdmin, analyzerApiToken: nextAnalyzer }),
+      );
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function agentListKey(agent: AgentAsset): string {
+  const ws = agent.workspace_id || agent.group_id;
+  return `${agent.agent_id}@${ws}:${agent.instance_id ?? ''}`;
+}
+
+function shortHash(hash: string, maxLen = 10): string {
+  return hash.length > maxLen ? `${hash.slice(0, maxLen)}…` : hash;
+}
+
 export interface ConversationRuntimePanelProps {
   host: CanvasExtensionHost;
   conversationId?: string;
@@ -78,11 +127,15 @@ export function ConversationRuntimePanel({
 
   const [actionBusyAgentId, setActionBusyAgentId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingContainmentAction | null>(null);
 
+  const [sessionAdminKey, setSessionAdminKey] = useState<string>(() => readSessionAdminKey());
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [draftGrimselUrl, setDraftGrimselUrl] = useState('');
   const [draftUseMock, setDraftUseMock] = useState(false);
+  const [draftAdminKey, setDraftAdminKey] = useState('');
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [settingsRetryable, setSettingsRetryable] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -105,9 +158,15 @@ export function ConversationRuntimePanel({
     [stored, host],
   );
 
+  const effectiveAdminKey = resolved.adminKey || sessionAdminKey;
+
   const client = useMemo(
-    () => new GrimselApiClient(toExtensionConnectionConfig(resolved)),
-    [resolved],
+    () =>
+      new GrimselApiClient({
+        ...toExtensionConnectionConfig(resolved),
+        adminToken: effectiveAdminKey,
+      }),
+    [resolved, effectiveAdminKey],
   );
 
   const normalizedConvId = (conversationId || '').trim();
@@ -169,7 +228,11 @@ export function ConversationRuntimePanel({
   const matchedAgentIdsKey = matchedAgentIds.join(',');
   const matchedAgentIdSet = useMemo(() => new Set(matchedAgentIds), [matchedAgentIdsKey]);
 
-  const lastAuditIdRef = useRef<number>(0);
+  const lastAuditIdByAgentRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    lastAuditIdByAgentRef.current.clear();
+  }, [client, normalizedConvId]);
 
   // Load and stream audit decisions strictly for agents bound to this conversation.
   useEffect(() => {
@@ -198,8 +261,9 @@ export function ConversationRuntimePanel({
           for (const rec of res.items) {
             if (matchedAgentIdSet.has(rec.agent_id)) {
               byId.set(rec.audit_id, rec);
-              if (rec.audit_id > lastAuditIdRef.current) {
-                lastAuditIdRef.current = rec.audit_id;
+              const prevMax = lastAuditIdByAgentRef.current.get(rec.agent_id) ?? 0;
+              if (rec.audit_id > prevMax) {
+                lastAuditIdByAgentRef.current.set(rec.agent_id, rec.audit_id);
               }
             }
           }
@@ -219,14 +283,17 @@ export function ConversationRuntimePanel({
       client.subscribeAuditStream(
         {
           agent_id: agentId,
-          getLastEventId: () =>
-            lastAuditIdRef.current > 0 ? String(lastAuditIdRef.current) : undefined,
+          getLastEventId: () => {
+            const last = lastAuditIdByAgentRef.current.get(agentId) ?? 0;
+            return last > 0 ? String(last) : undefined;
+          },
         },
         {
           onDecision: (rec) => {
             if (!matchedAgentIdSet.has(rec.agent_id)) return;
-            if (rec.audit_id > lastAuditIdRef.current) {
-              lastAuditIdRef.current = rec.audit_id;
+            const prevMax = lastAuditIdByAgentRef.current.get(rec.agent_id) ?? 0;
+            if (rec.audit_id > prevMax) {
+              lastAuditIdByAgentRef.current.set(rec.agent_id, rec.audit_id);
             }
             setAuditRecords((prev) => {
               const map = new Map<number, DecisionAuditRecord>();
@@ -248,18 +315,14 @@ export function ConversationRuntimePanel({
     };
   }, [client, matchedAgentIdsKey, selectedAuditAgentId, storageReady]);
 
-  const handleQuarantineOrReset = async (agent: AgentAsset) => {
+  const handleQuarantineAgent = async (agent: AgentAsset) => {
     setActionBusyAgentId(agent.agent_id);
     setActionError(null);
     try {
-      if (agent.quarantined) {
-        await client.resetAgentRisk(agent.agent_id);
-      } else {
-        await client.quarantineAgent(
-          agent.agent_id,
-          `OpenHands conversation panel containment (${normalizedConvId})`,
-        );
-      }
+      await client.quarantineAgent(
+        agent.agent_id,
+        `OpenHands conversation panel containment (${normalizedConvId})`,
+      );
       await refreshConversationAgents();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -268,27 +331,103 @@ export function ConversationRuntimePanel({
     }
   };
 
-  const handleSaveSettings = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleUnquarantineAgent = async (agent: AgentAsset) => {
+    setActionBusyAgentId(agent.agent_id);
+    setActionError(null);
+    try {
+      await client.unquarantineAgent(agent.agent_id);
+      await refreshConversationAgents();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActionBusyAgentId(null);
+    }
+  };
+
+  const handleResetAgentRisk = async (agent: AgentAsset) => {
+    setActionBusyAgentId(agent.agent_id);
+    setActionError(null);
+    try {
+      await client.resetAgentRisk(agent.agent_id);
+      await refreshConversationAgents();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActionBusyAgentId(null);
+    }
+  };
+
+  const handleCloseTask = async (agent: AgentAsset, taskId: string) => {
+    setActionBusyAgentId(agent.agent_id);
+    setActionError(null);
+    try {
+      await client.closeTask(taskId);
+      await refreshConversationAgents();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActionBusyAgentId(null);
+    }
+  };
+
+  const handleConfirmPendingAction = async () => {
+    if (!pendingAction) return;
+    const action = pendingAction;
+    setPendingAction(null);
+    if (action.kind === 'quarantine') {
+      await handleQuarantineAgent(action.agent);
+    } else if (action.kind === 'unquarantine') {
+      await handleUnquarantineAgent(action.agent);
+    } else if (action.kind === 'reset_risk') {
+      await handleResetAgentRisk(action.agent);
+    } else if (action.kind === 'close_task') {
+      await handleCloseTask(action.agent, action.taskId);
+    }
+  };
+
+  const performSaveSettings = async () => {
     setSettingsError(null);
-    const result = await saveExtensionConfig(host.storage, {
-      grimselUrl: draftGrimselUrl.trim() || '/',
-      useMock: draftUseMock,
-    });
+    setSettingsRetryable(false);
+    const result = await saveExtensionConfig(
+      host.storage,
+      {
+        grimselUrl: draftGrimselUrl.trim() || '/',
+        useMock: draftUseMock,
+      },
+      stored,
+    );
     if (!result.ok) {
       setSettingsError(result.error);
+      setSettingsRetryable(result.retryable);
       return;
+    }
+    if (!resolved.adminKey) {
+      const trimmedKey = draftAdminKey.trim();
+      setSessionAdminKey(trimmedKey);
+      writeSessionAdminKey(trimmedKey);
     }
     setStored(result.config);
     setSettingsOpen(false);
   };
 
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await performSaveSettings();
+  };
+
   const openSettings = () => {
     setDraftGrimselUrl(resolved.grimselUrl);
     setDraftUseMock(resolved.useMock);
+    setDraftAdminKey(sessionAdminKey);
     setSettingsError(null);
+    setSettingsRetryable(false);
     setSettingsOpen((prev) => !prev);
   };
+
+  const healthStorageError =
+    health !== null && (health.status === 'storage_error' || Boolean(health.storage_error));
+  const healthUnhealthy =
+    health !== null && (health.poisoned || healthStorageError || health.status !== 'ok');
 
   const renderSettingsForm = () =>
     settingsOpen && (
@@ -306,6 +445,26 @@ export function ConversationRuntimePanel({
           placeholder="http://127.0.0.1:8000 或 /"
           className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
         />
+        {!resolved.adminKey && (
+          <div className="space-y-1">
+            <label
+              className="block text-[11px] font-medium text-slate-700"
+              htmlFor="conversation-session-admin-key"
+            >
+              Session Admin Key（仅存当前会话内存 / sessionStorage，绝不写入 config.json）
+            </label>
+            <input
+              id="conversation-session-admin-key"
+              type="password"
+              aria-label="Session Admin Key"
+              autoComplete="off"
+              value={draftAdminKey}
+              onChange={(e) => setDraftAdminKey(e.target.value)}
+              placeholder="输入 dbox-server Admin Key（当宿主机未注入时）"
+              className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
+            />
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
@@ -331,8 +490,22 @@ export function ConversationRuntimePanel({
           </label>
         </div>
         {settingsError && (
-          <div className="text-[11px] text-rose-700" role="alert">
-            {settingsError}
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700"
+            role="alert"
+            data-testid="conversation-settings-error"
+          >
+            <span>{settingsError}</span>
+            {settingsRetryable && (
+              <button
+                type="button"
+                data-testid="conversation-settings-retry"
+                onClick={() => void performSaveSettings()}
+                className="rounded border border-rose-300 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
+              >
+                重试保存
+              </button>
+            )}
           </div>
         )}
         <div className="flex justify-end gap-2">
@@ -364,9 +537,11 @@ export function ConversationRuntimePanel({
           <div className="flex items-center gap-2">
             <div
               className={`flex h-6 w-6 items-center justify-center rounded ${
-                matchedAgents.length > 0
-                  ? 'bg-emerald-600 text-white'
-                  : 'bg-slate-200 text-slate-600'
+                healthUnhealthy
+                  ? 'bg-rose-600 text-white'
+                  : matchedAgents.length > 0
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-slate-200 text-slate-600'
               }`}
             >
               <Shield className="h-3.5 w-3.5" />
@@ -381,9 +556,19 @@ export function ConversationRuntimePanel({
 
           <div className="flex items-center gap-1.5">
             {health && matchedAgents.length > 0 && (
-              <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] text-slate-700">
-                gen-{health.generation}
-              </span>
+              <>
+                <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] text-slate-700">
+                  gen-{health.generation}
+                </span>
+                {health.model_hash && (
+                  <span
+                    className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] text-slate-600"
+                    title={health.model_hash}
+                  >
+                    model:{shortHash(health.model_hash)}
+                  </span>
+                )}
+              </>
             )}
             <button
               type="button"
@@ -447,16 +632,31 @@ export function ConversationRuntimePanel({
                 onClick={openSettings}
                 className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
               >
-                配置 Grimsel 地址
+                配置 Grimsel 地址 / Admin Key
               </button>
             </div>
           </div>
         ) : matchedAgents.length === 0 ? (
           /* CRITICAL UX RULE: Unmanaged conversation empty state — NEVER display unrelated agents */
-          <div
-            className="space-y-4 rounded-lg border border-amber-200 bg-white p-4"
-            data-testid="grimsel-unmanaged-conversation"
-          >
+          <div className="space-y-3">
+            {healthUnhealthy && (
+              <div
+                role="alert"
+                data-testid="conversation-health-error"
+                className="flex items-center gap-2 rounded-lg border border-rose-400 bg-rose-100 px-3 py-2 text-[11px] font-semibold text-rose-950"
+              >
+                <AlertOctagon className="h-4 w-4 shrink-0 text-rose-700" />
+                {health?.poisoned
+                  ? 'dbox-server 处于 Poisoned（Fail-Closed）状态'
+                  : healthStorageError
+                    ? `STORAGE ERROR：dbox-server 存储异常（${health?.storage_error || 'storage_error'}），控制面处于降级故障态`
+                    : `dbox-server 状态异常（status=${health?.status}），请检查控制面健康状态`}
+              </div>
+            )}
+            <div
+              className="space-y-4 rounded-lg border border-amber-200 bg-white p-4"
+              data-testid="grimsel-unmanaged-conversation"
+            >
             <div className="flex items-start gap-3">
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-100 text-amber-700">
                 <ShieldOff className="h-5 w-5" />
@@ -528,12 +728,14 @@ export function ConversationRuntimePanel({
               </button>
             </div>
           </div>
+          </div>
         ) : (
           /* Protected Conversation View (Strictly Scoped Panel 1) */
           <div className="flex flex-1 flex-col gap-3" data-testid="grimsel-protected-conversation">
             {health?.poisoned && (
               <div
                 role="alert"
+                data-testid="conversation-health-error"
                 className="flex items-center gap-2 rounded-lg border border-rose-400 bg-rose-100 px-3 py-2 text-[11px] font-semibold text-rose-950"
               >
                 <AlertOctagon className="h-4 w-4 shrink-0 text-rose-700" />
@@ -541,15 +743,55 @@ export function ConversationRuntimePanel({
               </div>
             )}
 
-            <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-900">
-              <span className="inline-flex items-center gap-1.5 font-semibold">
-                <ShieldCheck className="h-4 w-4 text-emerald-600" />
-                Grimsel 保护已启用 · {matchedAgents.length} 个受控 Agent
-              </span>
-              <span className="font-mono text-[10px] text-emerald-700">
-                Deny 总计: {matchedAgents.reduce((acc, a) => acc + a.deny_count, 0)}
-              </span>
-            </div>
+            {healthStorageError && !health?.poisoned && (
+              <div
+                role="alert"
+                data-testid="conversation-health-error"
+                className="flex items-center gap-2 rounded-lg border border-rose-400 bg-rose-100 px-3 py-2 text-[11px] font-semibold text-rose-950"
+              >
+                <AlertOctagon className="h-4 w-4 shrink-0 text-rose-700" />
+                STORAGE ERROR：dbox-server 存储异常（{health?.storage_error || 'storage_error'}），控制面处于降级故障态
+              </div>
+            )}
+
+            {health && !health.poisoned && !healthStorageError && health.status !== 'ok' && (
+              <div
+                role="alert"
+                data-testid="conversation-health-error"
+                className="flex items-center gap-2 rounded-lg border border-rose-400 bg-rose-100 px-3 py-2 text-[11px] font-semibold text-rose-950"
+              >
+                <AlertOctagon className="h-4 w-4 shrink-0 text-rose-700" />
+                dbox-server 状态异常（status={health.status}），请检查控制面健康状态
+              </div>
+            )}
+
+            {healthUnhealthy ? (
+              <div
+                data-testid="conversation-status-degraded"
+                className="flex items-center justify-between rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-[11px] text-rose-900"
+              >
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  <ShieldAlert className="h-4 w-4 text-rose-600" />
+                  Grimsel 控制面异常（已降级 · {health?.status}）· {matchedAgents.length} 个受控 Agent
+                </span>
+                <span className="font-mono text-[10px] text-rose-700">
+                  Deny 总计: {matchedAgents.reduce((acc, a) => acc + a.deny_count, 0)}
+                </span>
+              </div>
+            ) : (
+              <div
+                data-testid="conversation-status-healthy"
+                className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-900"
+              >
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  <ShieldCheck className="h-4 w-4 text-emerald-600" />
+                  Grimsel 保护已启用 · {matchedAgents.length} 个受控 Agent
+                </span>
+                <span className="font-mono text-[10px] text-emerald-700">
+                  Deny 总计: {matchedAgents.reduce((acc, a) => acc + a.deny_count, 0)}
+                </span>
+              </div>
+            )}
 
             <nav className="flex items-center gap-1 border-b border-slate-200 pb-2">
               {(
@@ -585,11 +827,73 @@ export function ConversationRuntimePanel({
               </div>
             )}
 
+            {pendingAction && (
+              <div
+                role="alertdialog"
+                aria-label="确认风控处置操作"
+                data-testid="containment-confirm-dialog"
+                className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-[11px] text-amber-950"
+              >
+                <div className="font-semibold">
+                  {pendingAction.kind === 'quarantine'
+                    ? `确认手动隔离主体 ${pendingAction.agent.agent_id}？`
+                    : pendingAction.kind === 'unquarantine'
+                      ? `确认解除主体 ${pendingAction.agent.agent_id} 的手动隔离？`
+                      : pendingAction.kind === 'reset_risk'
+                        ? `确认重置主体 ${pendingAction.agent.agent_id} 的委托风险分？`
+                        : `确认关闭超期任务 ${pendingAction.taskId}（主体 ${pendingAction.agent.agent_id}）？`}
+                </div>
+                <div className="text-amber-900">
+                  {pendingAction.kind === 'quarantine'
+                    ? `将调用 POST /v1/agent/${pendingAction.agent.agent_id}/quarantine，立即阻断该主体的后续受控调用。`
+                    : pendingAction.kind === 'unquarantine'
+                      ? `将调用 DELETE /v1/agent/${pendingAction.agent.agent_id}/quarantine，仅解除管理员手动隔离（不影响委托风险分或任务超期限制）。`
+                      : pendingAction.kind === 'reset_risk'
+                        ? `将调用 POST /v1/agent/${pendingAction.agent.agent_id}/risk/reset，将该主体委托风险分归零（不会解除管理员手动隔离）。`
+                        : `将调用 POST /v1/task/${pendingAction.taskId}/close，关闭该任务并释放对应的 task_ttl 限制。`}
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPendingAction(null)}
+                    className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="containment-confirm-submit"
+                    disabled={actionBusyAgentId === pendingAction.agent.agent_id}
+                    onClick={() => void handleConfirmPendingAction()}
+                    className={`rounded px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50 ${
+                      pendingAction.kind === 'quarantine'
+                        ? 'bg-rose-600 hover:bg-rose-700'
+                        : 'bg-amber-700 hover:bg-amber-800'
+                    }`}
+                  >
+                    确认执行
+                  </button>
+                </div>
+              </div>
+            )}
+
             {activeTab === 'agents' && (
               <div className="space-y-2.5" data-testid="scoped-agents-list">
-                {matchedAgents.map((agent) => (
+                {matchedAgents.map((agent) => {
+                  const restrictions = agent.restrictions ?? [];
+                  const hasRestrictionsField = agent.restrictions_present !== false;
+                  const hasAdminRestriction = hasRestrictionsField
+                    ? restrictions.some((r) => r.source === 'admin')
+                    : agent.quarantined;
+                  const hasDelegationRisk = hasRestrictionsField
+                    ? restrictions.some((r) => r.source === 'delegation_risk')
+                    : agent.risk > 0;
+                  const taskTtlRestrictions = restrictions.filter(
+                    (r) => r.source === 'task_ttl' && Boolean(r.scope),
+                  );
+                  return (
                   <div
-                    key={agent.agent_id}
+                    key={agentListKey(agent)}
                     data-testid={`scoped-agent-${agent.agent_id}`}
                     className="space-y-2 rounded-lg border border-slate-200 bg-white p-3"
                   >
@@ -654,7 +958,27 @@ export function ConversationRuntimePanel({
                       )}
                     </div>
 
-                    <div className="flex items-center justify-end gap-1.5 border-t border-slate-100 pt-2">
+                    {restrictions.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                        {restrictions.map((r, idx) => (
+                          <span
+                            key={`r-${r.source}-${r.scope ?? idx}`}
+                            title={r.reason}
+                            className={`rounded border px-1.5 py-0.5 font-mono ${
+                              r.source === 'delegation_risk'
+                                ? 'border-amber-200 bg-amber-50 text-amber-800'
+                                : 'border-rose-200 bg-rose-50 text-rose-800'
+                            }`}
+                          >
+                            {r.source}
+                            {r.scope ? `:${r.scope}` : ''}
+                            {r.expires_at_ns ? ` · 至 ${formatNsTime(r.expires_at_ns)}` : ''}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-slate-100 pt-2">
                       <button
                         type="button"
                         onClick={() => {
@@ -665,31 +989,55 @@ export function ConversationRuntimePanel({
                       >
                         查看拦截
                       </button>
-                      <button
-                        type="button"
-                        disabled={actionBusyAgentId === agent.agent_id}
-                        onClick={() => void handleQuarantineOrReset(agent)}
-                        className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium ${
-                          agent.quarantined
-                            ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                            : 'border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100'
-                        }`}
-                      >
-                        {agent.quarantined ? (
-                          <>
-                            <ShieldCheck className="h-3 w-3" />
-                            解封
-                          </>
-                        ) : (
-                          <>
-                            <ShieldAlert className="h-3 w-3" />
-                            隔离
-                          </>
-                        )}
-                      </button>
+                      {hasAdminRestriction ? (
+                        <button
+                          type="button"
+                          disabled={actionBusyAgentId === agent.agent_id}
+                          onClick={() => setPendingAction({ kind: 'unquarantine', agent })}
+                          className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100"
+                        >
+                          <ShieldCheck className="h-3 w-3" />
+                          解除手动隔离
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={actionBusyAgentId === agent.agent_id}
+                          onClick={() => setPendingAction({ kind: 'quarantine', agent })}
+                          className="inline-flex items-center gap-1 rounded border border-rose-300 bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-800 hover:bg-rose-100"
+                        >
+                          <ShieldAlert className="h-3 w-3" />
+                          隔离
+                        </button>
+                      )}
+                      {hasDelegationRisk && (
+                        <button
+                          type="button"
+                          disabled={actionBusyAgentId === agent.agent_id}
+                          onClick={() => setPendingAction({ kind: 'reset_risk', agent })}
+                          className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          重置风险分
+                        </button>
+                      )}
+                      {taskTtlRestrictions.map((r) => (
+                        <button
+                          key={`close-${r.scope}`}
+                          type="button"
+                          disabled={actionBusyAgentId === agent.agent_id}
+                          onClick={() =>
+                            setPendingAction({ kind: 'close_task', agent, taskId: r.scope! })
+                          }
+                          className="inline-flex items-center gap-1 rounded border border-indigo-300 bg-indigo-50 px-2 py-1 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100"
+                        >
+                          关闭任务 ({r.scope})
+                        </button>
+                      ))}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
@@ -706,7 +1054,7 @@ export function ConversationRuntimePanel({
                     >
                       <option value="">当前会话全部 Agent</option>
                       {matchedAgents.map((a) => (
-                        <option key={a.agent_id} value={a.agent_id}>
+                        <option key={agentListKey(a)} value={a.agent_id}>
                           {a.agent_id}
                         </option>
                       ))}
@@ -724,29 +1072,93 @@ export function ConversationRuntimePanel({
                   </div>
                 ) : (
                   <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white">
-                    {auditRecords.map((rec) => (
-                      <div key={rec.audit_id} className="space-y-1 p-2.5 text-[11px]">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5">
-                            <DecisionBadge decision={rec.decision} />
-                            <span className="font-mono font-semibold text-slate-900">
-                              {rec.action}
+                    {auditRecords.map((rec) => {
+                      const taints = rec.taints;
+                      const confClasses =
+                        taints?.conf_classes && taints.conf_classes.length > 0
+                          ? taints.conf_classes
+                          : (taints?.conf ?? []);
+                      const integClasses =
+                        taints?.integ_classes && taints.integ_classes.length > 0
+                          ? taints.integ_classes
+                          : (taints?.integ ?? []);
+                      const payloadConf =
+                        taints?.payload_conf_classes && taints.payload_conf_classes.length > 0
+                          ? taints.payload_conf_classes
+                          : (taints?.payload_conf ?? []);
+                      const resTags = rec.resource_tags ?? [];
+
+                      return (
+                        <div key={rec.audit_id} className="space-y-1 p-2.5 text-[11px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                              <DecisionBadge decision={rec.decision} />
+                              <span className="font-mono font-semibold text-slate-900">
+                                {rec.action}
+                              </span>
+                            </div>
+                            <span className="font-mono text-[10px] text-slate-400">
+                              {formatNsTime(rec.ts_ns)}
                             </span>
                           </div>
-                          <span className="font-mono text-[10px] text-slate-400">
-                            {formatNsTime(rec.ts_ns)}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-600">
-                          <span>{rec.agent_id}</span>
-                          {rec.determining_policies.length > 0 && (
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">
-                              {rec.determining_policies.join(', ')}
-                            </span>
+                          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-600">
+                            <span>{rec.agent_id}</span>
+                            {rec.determining_policies.length > 0 && (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">
+                                {rec.determining_policies.join(', ')}
+                              </span>
+                            )}
+                            {rec.model_hash && (
+                              <span
+                                className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-slate-500"
+                                title={rec.model_hash}
+                              >
+                                model:{shortHash(rec.model_hash)}
+                              </span>
+                            )}
+                          </div>
+                          {(confClasses.length > 0 ||
+                            integClasses.length > 0 ||
+                            payloadConf.length > 0 ||
+                            resTags.length > 0) && (
+                            <div className="flex flex-wrap items-center gap-1 font-mono text-[10px]">
+                              {confClasses.map((c) => (
+                                <span
+                                  key={`cc-${rec.audit_id}-${c}`}
+                                  className="rounded border border-purple-200 bg-purple-50 px-1.5 py-0.5 text-purple-800"
+                                >
+                                  conf:{c}
+                                </span>
+                              ))}
+                              {payloadConf.map((pc) => (
+                                <span
+                                  key={`pc-${rec.audit_id}-${pc}`}
+                                  className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-rose-800"
+                                >
+                                  payload:{pc}
+                                </span>
+                              ))}
+                              {integClasses.map((ic) => (
+                                <span
+                                  key={`ic-${rec.audit_id}-${ic}`}
+                                  className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-amber-800"
+                                >
+                                  integ:{ic}
+                                </span>
+                              ))}
+                              {resTags.map((tag) => (
+                                <span
+                                  key={`rt-${rec.audit_id}-${tag}`}
+                                  className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-sky-800"
+                                >
+                                  res:{tag}
+                                </span>
+                              ))}
+                            </div>
                           )}
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

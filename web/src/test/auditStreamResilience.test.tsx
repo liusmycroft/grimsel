@@ -521,6 +521,27 @@ describe('SSE Resilience Regression Tests: stability, lagged merge, exact filter
     let firstStreamController!: ReadableStreamDefaultController<Uint8Array>;
 
     const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url.includes('/operations/completions/stream')) {
+        const compStream = new ReadableStream<Uint8Array>({
+          start() {},
+        });
+        return Promise.resolve(
+          new Response(compStream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          }),
+        );
+      }
+
+      if (url.includes('/operations/completions')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ completions: [], latest_completion_id: 0, latest_updated_seq: 0 }),
+            { status: 200 },
+          ),
+        );
+      }
+
       if (url.includes('/audit/stream')) {
         sseFetchCount += 1;
         sseRequestHeaders.push({ ...(init?.headers as Record<string, string>) });

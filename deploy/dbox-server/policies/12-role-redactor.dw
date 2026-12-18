@@ -1,0 +1,61 @@
+// Layer 1 (role): Direct-role declassification and completion review permissions for "env-redactor" and outbox gate.
+
+@id("role_env_redactor_outbox_read")
+@description("Allow direct env-redactor principals to inspect files staged under /workspace/outbox/* or ~/proj/outbox/*.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("env-redactor") &&
+    (context.input.path like "/workspace/outbox/*" ||
+     context.input.path like "~/proj/outbox/*")
+};
+
+@id("role_env_redactor_review_status")
+@description("Allow direct env-redactor principals to transition outbox file completion review statuses.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("env-redactor")
+};
+
+@id("role_env_redactor_declassify")
+@description("Allow direct env-redactor principals to declassify objects carrying only secret:env classes.")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("env-redactor") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:env"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};
+
+@id("outbox_block_unredacted_read")
+@description("Block downstream agents from reading outbox files until declassification clears res_conf.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (context.input.path like "/workspace/outbox/*" ||
+     context.input.path like "~/proj/outbox/*") &&
+    context has dbox &&
+    context.dbox has res_conf &&
+    !context.dbox.res_conf.isEmpty()
+}
+unless {
+    context.dbox.direct_roles.contains("env-redactor")
+};

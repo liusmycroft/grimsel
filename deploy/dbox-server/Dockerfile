@@ -9,16 +9,18 @@ COPY grimsel-box ./grimsel-box
 COPY grimsel ./grimsel
 
 WORKDIR /src/grimsel
-RUN cargo build --release --bin dbox-server
+RUN cargo build --release --bin dbox-server --bin dbox-redactor
 
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /data /etc/grimsel
+    && mkdir -p /data /etc/grimsel /var/lib/grimsel /mnt/outbox-ro \
+    && chown 65532:65532 /var/lib/grimsel
 
 COPY --from=builder /src/grimsel/target/release/dbox-server /usr/local/bin/dbox-server
+COPY --from=builder /src/grimsel/target/release/dbox-redactor /usr/local/bin/dbox-redactor
 
 EXPOSE 8080
 VOLUME ["/data"]

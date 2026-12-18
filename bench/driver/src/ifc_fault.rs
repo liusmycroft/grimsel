@@ -7,11 +7,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dbox_proto::{
     ACTION_AGENT_HANDOFF, ACTION_FS_DELETE, ACTION_HTTP_REQUEST, DecideRequest, DecisionKind,
-    DelegationCaveat, DelegationToken, Event, EventsQuery, ExternalStoreRule,
-    FS_DELETE_OPERATION_TYPE, FS_RESPONSE_RESULT_TYPE, FileObjectMeta, IfcConfig,
-    IssueDelegationRequest, KIND_REQUEST, KIND_RESPONSE, NodeIdentity, RecordRequest,
-    RequestEnvelope, SinkRule, SourceRule, Value, build_event, entity_value, error_code,
-    event_to_json, sha256_hex,
+    DelegationCaveat, DelegationToken, Event, EventsQuery, FS_DELETE_OPERATION_TYPE,
+    FS_RESPONSE_RESULT_TYPE, FileObjectMeta, IssueDelegationRequest, KIND_REQUEST, KIND_RESPONSE,
+    NodeIdentity, RecordRequest, RegistryConfig, RequestEnvelope, RuntimeControlsConfig, Value,
+    build_event, entity_value, error_code, event_to_json, sha256_hex,
 };
 use dbox_server::{
     DelegationConfig, EgressBudgetConfig, PdpConfig, PdpService, RetentionConfig, RuntimeOptions,
@@ -97,19 +96,24 @@ forbid (
     action in [
         Box::Action::"http:request",
         Box::Action::"net:connect",
-        Box::Action::"mcp:call",
-        Box::Action::"shell:exec",
-        Box::Action::"fs:delete",
-        Box::Action::"fs:write",
-        Box::Action::"fs:move",
-        Box::Action::"agent:handoff",
-        Box::Action::"agent:message"
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
     ],
     resource
 )
 when {
     context has dbox &&
-    !context.dbox.flow_ok
+    !context.dbox.payload_conf_classes.isEmpty()
+}
+unless {
+    context.dbox has res_tags &&
+    (
+        (context.dbox.res_tags.contains("res:vault") &&
+         ["secret:env", "meta:env"].containsAll(context.dbox.payload_conf_classes) &&
+         context.dbox.payload_integ_classes.isEmpty()) ||
+        (context.dbox.res_tags.contains("res:shared-store") &&
+         ["secret:env", "meta:env"].containsAll(context.dbox.payload_conf_classes))
+    )
 };
 
 @id("ifc_block_untrusted_delete")
@@ -123,9 +127,7 @@ forbid (
 )
 when {
     context has dbox &&
-    (context.dbox.integ.contains("untrusted:web") ||
-     context.dbox.integ.contains("untrusted:mcp") ||
-     context.dbox.integ.contains("untrusted:external_doc"))
+    !context.dbox.integ_classes.isEmpty()
 };
 "#;
 
@@ -199,60 +201,32 @@ fn fault_deleg_config() -> DelegationConfig {
     DelegationConfig::with_key("k1", DELEG_KEY.to_vec())
 }
 
-fn fault_ifc_config(max_objects: usize, max_task_ttl_secs: u64) -> IfcConfig {
-    IfcConfig {
-        sources: vec![
-            SourceRule {
-                match_spec: "fs:read:path=~/proj/.env".to_string(),
-                conf: vec!["secret:env".to_string()],
-                integ: Vec::new(),
-                meta_conf: vec!["meta:env".to_string()],
-            },
-            SourceRule {
-                match_spec: "http:request:host=untrusted.example".to_string(),
-                conf: Vec::new(),
-                integ: vec!["untrusted:web".to_string()],
-                meta_conf: Vec::new(),
-            },
-        ],
-        sinks: vec![
-            SinkRule {
-                match_spec: "http:request:host=vault.internal".to_string(),
-                clear: vec!["secret:env:*".to_string(), "public".to_string()],
-                tol: Vec::new(),
-            },
-            SinkRule {
-                match_spec: "http:request:host=kv.internal".to_string(),
-                clear: vec!["secret:env:*".to_string(), "public".to_string()],
-                tol: vec!["untrusted:*".to_string()],
-            },
-            SinkRule {
-                match_spec: "http:request".to_string(),
-                clear: vec!["public".to_string()],
-                tol: vec!["untrusted:*".to_string()],
-            },
-            SinkRule {
-                match_spec: "fs:delete".to_string(),
-                clear: vec!["*".to_string()],
-                tol: Vec::new(),
-            },
-            SinkRule {
-                match_spec: "shell:exec".to_string(),
-                clear: vec!["*".to_string()],
-                tol: Vec::new(),
-            },
-        ],
-        external_stores: vec![ExternalStoreRule {
-            host: "kv.internal".to_string(),
-            path_pattern: None,
-            write_methods: vec!["PUT".to_string(), "POST".to_string(), "PATCH".to_string()],
-            read_methods: vec!["GET".to_string(), "HEAD".to_string()],
-        }],
-        max_objects,
-        max_task_ttl_secs,
-        spread_alert_threshold: 0.99,
-        ..IfcConfig::default()
-    }
+fn fault_registry_config() -> RegistryConfig {
+    RegistryConfig::from_toml_str(
+        r#"
+[[resources]]
+id = "proj-env"
+match = ["fs:~/proj/.env"]
+tags = ["secret:env", "meta:env"]
+
+[[resources]]
+id = "untrusted-web"
+match = ["http:untrusted.example/**"]
+tags = ["untrusted:web"]
+
+[[resources]]
+id = "internal-vault"
+match = ["http:vault.internal/**", "net:vault.internal"]
+tags = ["res:vault"]
+
+[[resources]]
+id = "shared-kv"
+match = ["http:kv.internal/**"]
+tags = ["res:shared-store"]
+shared = true
+"#,
+    )
+    .expect("compile fault registry")
 }
 
 fn open_fault_pdp(
@@ -274,7 +248,15 @@ fn open_fault_pdp(
         RuntimeOptions::default(),
         SecurityConfig {
             delegation: enable_delegation.then(fault_deleg_config),
-            ifc: Some(fault_ifc_config(max_objects, max_task_ttl_secs)),
+            registry: Some(fault_registry_config()),
+            legacy_sources: Vec::new(),
+            runtime_controls: Some(RuntimeControlsConfig {
+                max_objects,
+                max_task_ttl_secs,
+                spread_alert_threshold: 0.99,
+                ..RuntimeControlsConfig::default()
+            }),
+            ifc_enabled: true,
             approval_key: Some(APPROVAL_KEY.to_vec()),
         },
     )?;
@@ -444,7 +426,7 @@ fn run_cutpoint_decide_meta_batch_fail(
 
         // Taint agent-a inside task-cp1-{i}.
         let env_root = RequestEnvelope {
-            delegation: Some(root.token.clone()),
+            delegation_permit: Some(root.token.clone()),
             task_id: Some(tid.clone()),
             ..Default::default()
         };
@@ -479,7 +461,7 @@ fn run_cutpoint_decide_meta_batch_fail(
         )?;
         let sha = sha256_hex(format!("handoff-payload-{i}").as_bytes());
         let ho_env = RequestEnvelope {
-            delegation: Some(child_tok),
+            delegation_permit: Some(child_tok),
             task_id: Some(tid.clone()),
             content_sha256: Some(sha.clone()),
             ..Default::default()
@@ -1491,7 +1473,7 @@ fn run_cutpoint_close_and_quarantine_batch_fail(
             clearance: vec!["secret:env:*".to_string()],
         })?;
         let env = RequestEnvelope {
-            delegation: Some(root.token.clone()),
+            delegation_permit: Some(root.token.clone()),
             task_id: Some(tid.clone()),
             ..Default::default()
         };
@@ -1669,7 +1651,7 @@ fn run_cutpoint_close_and_quarantine_batch_fail(
                 clearance: vec!["secret:env:*".to_string()],
             })?;
             let env = RequestEnvelope {
-                delegation: Some(root.token.clone()),
+                delegation_permit: Some(root.token.clone()),
                 task_id: Some(tid.clone()),
                 ..Default::default()
             };
@@ -2102,7 +2084,7 @@ fn verify_post_prune_restart(
                 None,
             )),
             RequestEnvelope {
-                delegation: Some(tok.clone()),
+                delegation_permit: Some(tok.clone()),
                 task_id: Some(tid.clone()),
                 ..Default::default()
             },

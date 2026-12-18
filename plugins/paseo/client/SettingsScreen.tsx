@@ -25,6 +25,7 @@ import {
   grimselSetAdminTokenRpc,
 } from "../shared/contracts";
 import { isValidHttpUrl } from "../shared/identity";
+import { isHealthStorageError, isHealthUnhealthy } from "../shared/pillState";
 import {
   DEFAULT_DBOX_URL,
   DEFAULT_GRIMSEL_SETTINGS,
@@ -135,7 +136,7 @@ export function GrimselSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         return;
       }
       if (!res.authenticated) {
-        toast.show("控制面可达，但 Admin Token 鉴权未通过或未配置", {
+        toast.show("控制面可达，但 Admin Key 鉴权未通过或未配置", {
           variant: "warning",
         });
         return;
@@ -158,20 +159,20 @@ export function GrimselSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       if (token.trim().length === 0) {
         toast.show(
           res.source === "env"
-            ? "已清除文件 Token（当前回退使用环境变量 Token）"
+            ? "已清除文件密钥（当前回退使用环境变量 Admin Key）"
             : res.source === "pairing"
-              ? "已清除文件 Token（当前回退使用自动配对 Token）"
-              : "已清除已保存的 Admin Token",
+              ? "已清除文件密钥（当前回退使用自动配对 Admin Key）"
+              : "已清除已保存的 Admin Key",
           { variant: "info" },
         );
       } else {
-        toast.show("Admin Token 已安全保存至 Paseo Daemon 侧", {
+        toast.show("Admin Key 已安全保存至 Paseo Daemon 侧", {
           variant: "success",
         });
       }
     },
     onError: (err) => {
-      toast.error(getErrorMessage(err, "保存 Admin Token 失败"));
+      toast.error(getErrorMessage(err, "保存 Admin Key 失败"));
     },
   });
 
@@ -378,7 +379,7 @@ export function GrimselSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         ? "未发现 Launcher"
         : !wrapperReady
           ? "Launcher 不可执行"
-          : "缺少 strands-box";
+          : "缺少 Grimsel Box 运行时 (strands-box)";
 
   const managedProviders = configStatus?.managedProviders ?? [];
   const legacyWrapEffective = draft.wrapAllLegacyProviders || draft.wrapAgents;
@@ -500,10 +501,10 @@ export function GrimselSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           </SettingsRow>
 
           <SettingsRow
-            label="Admin Token 凭据（仅保存在 Daemon 侧）"
+            label="Admin Key 凭据（仅保存在 Daemon 侧）"
             hint={
               configStatus
-                ? `当前由插件跟踪的活跃短期令牌数: ${configStatus.activeTokenCount}`
+                ? `当前由插件跟踪的活跃短期 Agent Key 数: ${configStatus.activeTokenCount}`
                 : "正在查询 Daemon 凭据状态..."
             }
           >
@@ -533,7 +534,7 @@ export function GrimselSettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
           <SettingsAction
             label="测试连接 (GET /v1/health)"
-            hint="验证当前控制面可达性、Admin Token 鉴权有效性及线上策略版本。"
+            hint="验证当前控制面可达性、Admin Key 鉴权有效性及线上策略版本。"
             actionLabel={healthMutation.isPending ? "测试中..." : "测试连接"}
             disabled={healthMutation.isPending || Boolean(validation.errors.dboxUrl)}
             onPress={() => healthMutation.mutate()}
@@ -544,9 +545,7 @@ export function GrimselSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           <Card
             theme={theme}
             borderColor={
-              !healthResult.reachable ||
-              healthResult.health?.poisoned ||
-              healthResult.health?.storage_error
+              !healthResult.reachable || isHealthUnhealthy(healthResult.health)
                 ? theme.colors.statusDanger
                 : healthResult.authenticated
                   ? theme.colors.statusSuccess
@@ -564,8 +563,22 @@ export function GrimselSettingsScreen({ theme, layout }: PluginSurfaceProps) {
               <StatusBadge
                 theme={theme}
                 showDot
-                tone={healthResult.reachable ? "success" : "danger"}
-                label={healthResult.reachable ? "控制面可达" : "控制面不可达"}
+                tone={
+                  !healthResult.reachable || isHealthUnhealthy(healthResult.health)
+                    ? "danger"
+                    : "success"
+                }
+                label={
+                  !healthResult.reachable
+                    ? "控制面不可达"
+                    : healthResult.health?.poisoned
+                      ? "控制面 POISONED"
+                      : isHealthStorageError(healthResult.health)
+                        ? "存储异常 (storage_error)"
+                        : isHealthUnhealthy(healthResult.health)
+                          ? `状态异常 (${healthResult.health?.status})`
+                          : "控制面运行正常"
+                }
               />
               <StatusBadge
                 theme={theme}
@@ -594,8 +607,11 @@ export function GrimselSettingsScreen({ theme, layout }: PluginSurfaceProps) {
             {healthResult.health ? (
               <Text style={{ color: theme.colors.foreground, fontSize: fonts.sm }}>
                 状态: {healthResult.health.status} · Policy Hash:{" "}
-                {formatShortHash(healthResult.health.policy_hash, 14)} · 留存事件:{" "}
-                {healthResult.health.retained_events}
+                {formatShortHash(healthResult.health.policy_hash, 14)}
+                {healthResult.health.model_hash
+                  ? ` · Model Hash: ${formatShortHash(healthResult.health.model_hash, 14)}`
+                  : ""}{" "}
+                · 留存事件: {healthResult.health.retained_events}
               </Text>
             ) : null}
 
@@ -710,17 +726,17 @@ export function GrimselSettingsScreen({ theme, layout }: PluginSurfaceProps) {
               />
               <SettingsInput
                 ref={adminTokenInputRef}
-                label="手动覆盖 Daemon Admin Token（只写不回显）"
+                label="手动覆盖 Daemon Admin Key（只写不回显）"
                 hint="优先级高于环境变量与自动配对文件；仅保存在 Paseo Daemon 主机。"
                 initialValue=""
                 secureTextEntry
-                placeholder="输入新的 dbox-server Admin Token"
+                placeholder="输入新的 dbox-server Admin Key"
                 onChangeText={setAdminTokenDraft}
               />
               <SettingsAction
-                label="写入手动 Admin Token"
+                label="写入手动 Admin Key"
                 hint="写入 Daemon 侧 0600 凭据文件并清空输入框。"
-                actionLabel={saveTokenMutation.isPending ? "写入中..." : "保存 Token"}
+                actionLabel={saveTokenMutation.isPending ? "写入中..." : "保存密钥"}
                 disabled={
                   saveTokenMutation.isPending || adminTokenDraft.trim().length === 0
                 }
@@ -728,9 +744,9 @@ export function GrimselSettingsScreen({ theme, layout }: PluginSurfaceProps) {
               />
               {configStatus?.adminTokenSource === "file" ? (
                 <SettingsAction
-                  label="清除手动保存的 Admin Token"
+                  label="清除手动保存的 Admin Key"
                   hint="清除后将回退到环境变量或自动配对文件。"
-                  actionLabel="清除 Token"
+                  actionLabel="清除密钥"
                   disabled={saveTokenMutation.isPending}
                   onPress={() => saveTokenMutation.mutate("")}
                 />
@@ -759,8 +775,8 @@ export function GrimselSettingsScreen({ theme, layout }: PluginSurfaceProps) {
               />
               <SettingsInput
                 key={`defaultTokenTtlSecs-${formKey}`}
-                label="ScopedToken 默认有效期（秒）"
-                hint="每个受控会话向 Grimsel 领取的独立短期令牌 TTL（60–604800，默认 86400）"
+                label="Agent Key 默认有效期（秒）"
+                hint="每个受控会话向 Grimsel (/v1/keys) 领取的独立短期 Agent Key TTL（60–604800，默认 86400）"
                 error={validation.errors.defaultTokenTtlSecs}
                 initialValue={ttlText}
                 placeholder="86400"
@@ -771,10 +787,10 @@ export function GrimselSettingsScreen({ theme, layout }: PluginSurfaceProps) {
               />
               <SettingsInput
                 key={`nonAmbientProviders-${formKey}`}
-                label="禁用 Ambient 模式的 Provider 列表"
-                hint="逗号分隔的 provider ID（如 grimsel-codex, grimsel-opencode），命中时以 ambient=false 签发令牌"
+                label="强制委托授权 (require_delegation) 的 Provider 列表"
+                hint="逗号分隔的 provider ID（如 grimsel-codex, grimsel-opencode），命中时以 require_delegation=true 签发 Agent Key"
                 initialValue={nonAmbientText}
-                placeholder="留空表示全部使用默认 ambient 策略"
+                placeholder="留空表示默认不强制委托单 (require_delegation=false)"
                 onChangeText={(text) => {
                   setNonAmbientText(text);
                   setDirty(true);
@@ -843,7 +859,7 @@ export function GrimselSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           {!confirmResetDefaults ? (
             <SettingsAction
               label="恢复默认设置"
-              hint="重置插件设置项为默认值（不影响 Daemon 侧 Admin Token 或自动配对文件）"
+              hint="重置插件设置项为默认值（不影响 Daemon 侧 Admin Key 或自动配对文件）"
               actionLabel="恢复默认"
               disabled={settings.saving}
               onPress={() => setConfirmResetDefaults(true)}

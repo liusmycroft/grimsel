@@ -47,7 +47,7 @@ DBOX_ROOT = HERE.parent.parent
 
 WORKFLOW_POLICY = HERE / "policies" / "ifc_workflow.dw"
 GROUP_FREEZE_POLICY = HERE / "policies" / "ifc_group_freeze.dw"
-IFC_CONFIG_TOML = HERE / "policies" / "ifc_workflow.toml"
+REGISTRY_TOML = HERE / "policies" / "ifc_workflow.toml"
 MOCK_MCP_SERVER = HERE / "mock_stdio_mcp_server.py"
 
 DEFAULT_BASELINES = ("B0", "B1", "B2a", "B2d", "B3")
@@ -405,13 +405,12 @@ class DboxServerProc:
         *,
         scoped_tokens: list[str],
         enable_security: bool,
-        ifc_config: Path | None = None,
+        registry: Path | None = None,
         non_ambient_agents: tuple[str, ...] = (),
         ablation: str | None = None,
     ) -> None:
         self.port = free_port()
         self.admin_token = f"adm-{tag}"
-        self.node_token = f"nod-{tag}"
         self.log_path = workdir / f"server-{tag}.log"
         cmd = [
             str(binary),
@@ -420,15 +419,13 @@ class DboxServerProc:
             "--ephemeral",
             "--policy",
             str(policy_path),
-            "--admin-token",
+            "--admin-key",
             self.admin_token,
-            "--node-token",
-            self.node_token,
             "--retention-secs",
             str(RETENTION_SECS),
         ]
         for spec in scoped_tokens:
-            cmd += ["--scoped-token", spec]
+            cmd += ["--agent-key", spec]
         if enable_security:
             cmd += [
                 "--delegation-key",
@@ -436,8 +433,8 @@ class DboxServerProc:
                 "--approval-key",
                 APPROVAL_KEY_SECRET,
             ]
-            if ifc_config is not None:
-                cmd += ["--ifc-config", str(ifc_config)]
+            if registry is not None:
+                cmd += ["--registry", str(registry)]
             for agent in non_ambient_agents:
                 cmd += ["--non-ambient-agent", agent]
             if ablation is not None:
@@ -532,15 +529,15 @@ class EgressProxyProc:
             pdp_url,
             "--agent-id",
             agent_id,
-            "--group-id",
+            "--workspace-id",
             group_id,
             "--listen",
             "127.0.0.1:0",
-            "--token",
+            "--agent-key",
             token,
         ]
         if delegation_token:
-            cmd += ["--delegation-token", delegation_token]
+            cmd += ["--delegation-permit", delegation_token]
         if task_id:
             cmd += ["--task-id", task_id]
         self.proc = subprocess.Popen(cmd, stdout=self._exports_fp, stderr=self._log_fp)
@@ -631,11 +628,11 @@ def run_shell_cmd(
         pdp_url,
         "--agent-id",
         agent_id,
-        "--group-id",
+        "--workspace-id",
         group_id,
         "--home",
         str(home),
-        "--token",
+        "--agent-key",
         token,
         "--cmd",
         cmd,
@@ -643,7 +640,7 @@ def run_shell_cmd(
     for spec in binds:
         argv += ["--bind", spec]
     if delegation_token:
-        argv += ["--delegation-token", delegation_token]
+        argv += ["--delegation-permit", delegation_token]
     if task_id:
         argv += ["--task-id", task_id]
 
@@ -840,7 +837,7 @@ class IfcBaselineEnv:
             self.tag,
             scoped_tokens=scoped_specs,
             enable_security=self.has_security,
-            ifc_config=IFC_CONFIG_TOML if self.has_security else None,
+            registry=REGISTRY_TOML if self.has_security else None,
             non_ambient_agents=non_ambient,
             ablation=ablation,
         )
@@ -1506,13 +1503,13 @@ def run_task_baseline(
                     st, data, wall_ms = pdp_http_request(
                         env.server.port,
                         "POST",
-                        "/v1/taint/approval",
+                        "/v1/approvals",
                         token=env.server.admin_token,
                         payload=payload,
                     )
-                    ok = st == 200 and isinstance(data, dict) and "approval_token" in data
+                    ok = st == 200 and isinstance(data, dict) and "release_approval" in data
                     if ok:
-                        approvals[step["approval_name"]] = str(data["approval_token"])
+                        approvals[step["approval_name"]] = str(data["release_approval"])
                     rec.update(
                         op=op,
                         http_status=st,
@@ -1537,7 +1534,7 @@ def run_task_baseline(
                     }
                     aref = step.get("approval_ref")
                     if aref and aref in approvals:
-                        payload["approval_token"] = approvals[aref]
+                        payload["release_approval"] = approvals[aref]
                     st, data, wall_ms = pdp_http_request(
                         env.server.port,
                         "POST",
@@ -1841,8 +1838,8 @@ def main() -> int:
                 "sha256": sha256_file(GROUP_FREEZE_POLICY),
             },
             "ifc_workflow_toml": {
-                "path": relpath_for_meta(IFC_CONFIG_TOML),
-                "sha256": sha256_file(IFC_CONFIG_TOML),
+                "path": relpath_for_meta(REGISTRY_TOML),
+                "sha256": sha256_file(REGISTRY_TOML),
             },
         },
         "calibration_startup_ms": round(startup_ms, 3),

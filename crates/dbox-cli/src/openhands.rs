@@ -78,6 +78,7 @@ impl Default for OpenHandsInstallOptions {
 #[derive(Debug, Clone)]
 pub struct OpenHandsAttachOptions {
     pub url: Option<String>,
+    pub sandbox_grimsel_url: Option<String>,
     pub in_place: bool,
     pub kubernetes: bool,
     pub namespace: String,
@@ -94,6 +95,7 @@ impl Default for OpenHandsAttachOptions {
     fn default() -> Self {
         Self {
             url: None,
+            sandbox_grimsel_url: None,
             in_place: false,
             kubernetes: false,
             namespace: "grimsel".to_string(),
@@ -159,11 +161,13 @@ pub struct OpenHandsAttachReport {
     pub target_url: String,
     pub grimsel_openhands_url: Option<String>,
     pub gateway_url: Option<String>,
+    pub sandbox_pdp_url: Option<String>,
     pub registration: Option<OpenHandsRegistrationSummary>,
     pub pairing_file: Option<PathBuf>,
     pub backup_file: Option<PathBuf>,
     pub k8s_dir: Option<PathBuf>,
     pub admission_report: Option<AdmissionCheckReport>,
+    pub sandbox_credentials_pending: bool,
     pub notes: Vec<String>,
     pub dry_run: bool,
 }
@@ -267,6 +271,9 @@ pub fn ensure_grimsel_running(
     }
 
     layout.ensure_default_configs()?;
+    if state.starter_pack.is_none() {
+        state.starter_pack = layout.load_starter_pack_metadata().ok().flatten();
+    }
     let _ = materialize_embedded_openhands_extension(layout, None)?;
     let compose_path = layout.stack_compose_path("grimsel");
     let compose_yaml = render_grimsel_compose(&GrimselStackParams {
@@ -690,6 +697,9 @@ pub fn run_openhands_install(
 
     let mut state = OwnershipState::load(layout)?;
     state.installed_version = manifest.version.clone();
+    if state.starter_pack.is_none() {
+        state.starter_pack = layout.load_starter_pack_metadata().ok().flatten();
+    }
     if include_grimsel {
         state.grimsel = Some(GrimselState {
             managed_by_stack: "openhands".to_string(),
@@ -723,6 +733,9 @@ pub fn run_openhands_install(
         profiles_registered: !registration.registered_profiles.is_empty(),
         extension_installed: registration.extension_installed,
         local_images: opts.local,
+        include_grimsel: Some(include_grimsel),
+        openhands_state_dir: None,
+        sandbox_credentials_pending: false,
         installed_at: now_unix_secs(),
     });
     state.save(layout)?;
@@ -814,10 +827,13 @@ fn attach_kubernetes(
 ) -> Result<OpenHandsAttachReport> {
     let creds = ensure_credentials(layout)?;
     let files = generate_k8s_manifests(layout, &opts.namespace, manifest, opts.local, &creds)?;
-    let mut notes = vec![format!(
-        "Generated Kubernetes manifests in {}",
-        files.output_dir.display()
-    )];
+    let mut notes = vec![
+        format!("Generated Kubernetes manifests in {}", files.output_dir.display()),
+        format!(
+            "Sandbox credential provisioning status: PENDING — populate Secret `grimsel-sandbox` (key `agent-key`) in namespace `{}` with a minted Agent Key (`grimsel key create --agent-id openhands-sandbox --workspace openhands --role coder`) before launching sandbox pods.",
+            opts.namespace
+        ),
+    ];
 
     let admission_report = if opts.dry_run {
         notes.push(
@@ -833,7 +849,7 @@ fn attach_kubernetes(
         Some(report)
     };
 
-    if !opts.dry_run {
+    if !opts.dry_run && admission_report.as_ref().is_none_or(|r| r.passed) {
         let mut state = OwnershipState::load(layout)?;
         state.installed_version = manifest.version.clone();
         state.openhands = Some(OpenHandsState {
@@ -856,6 +872,9 @@ fn attach_kubernetes(
             profiles_registered: false,
             extension_installed: false,
             local_images: opts.local,
+            include_grimsel: Some(false),
+            openhands_state_dir: None,
+            sandbox_credentials_pending: true,
             installed_at: now_unix_secs(),
         });
         state.save(layout)?;
@@ -869,14 +888,64 @@ fn attach_kubernetes(
             .unwrap_or_else(|| format!("k8s://{}", opts.namespace)),
         grimsel_openhands_url: None,
         gateway_url: None,
+        sandbox_pdp_url: Some(format!(
+            "http://dbox-server.{}.svc.cluster.local:8080",
+            opts.namespace
+        )),
         registration: None,
         pairing_file: None,
         backup_file: None,
         k8s_dir: Some(files.output_dir),
         admission_report,
+        sandbox_credentials_pending: true,
         notes,
         dry_run: opts.dry_run,
     })
+}
+
+fn is_loopback_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            host.eq_ignore_ascii_case("localhost")
+                || host.to_ascii_lowercase().ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        None => true,
+    }
+}
+
+/// Resolves the PDP URL injected into a Level A container Sandbox Spec (`GRIMSEL_URL`).
+///
+/// Refuses to silently forward host loopback (`127.0.0.1`, `localhost`, `::1`) into a separately
+/// networked container sandbox where loopback resolves to the sandbox itself.
+pub fn resolve_sandbox_pdp_url(
+    host_dbox_url: &str,
+    explicit_sandbox_url: Option<&str>,
+) -> Result<String> {
+    if let Some(raw) = explicit_sandbox_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = normalize_url(raw)?;
+        let parsed = url::Url::parse(&normalized).map_err(|err| {
+            CliError::Validation(format!("invalid --sandbox-grimsel-url `{raw}`: {err}"))
+        })?;
+        if is_loopback_host(&parsed) {
+            return Err(CliError::Preflight(format!(
+                "--sandbox-grimsel-url `{normalized}` points to a loopback address, which resolves to the sandbox container itself; pass a container-reachable PDP URL such as http://dbox-server:8080 or http://host.docker.internal:<port>"
+            )));
+        }
+        return Ok(normalized);
+    }
+
+    let normalized_host = normalize_url(host_dbox_url)?;
+    let parsed_host = url::Url::parse(&normalized_host).map_err(|err| {
+        CliError::Validation(format!("invalid host PDP URL `{host_dbox_url}`: {err}"))
+    })?;
+    if is_loopback_host(&parsed_host) {
+        return Err(CliError::Preflight(format!(
+            "Level A attach cannot pass host loopback PDP URL `{normalized_host}` to a separately networked OpenHands sandbox container because container loopback resolves to the sandbox itself; re-run with --sandbox-grimsel-url <container-reachable-pdp-url> (for example http://dbox-server:8080 on a shared Docker network or http://host.docker.internal:<port>)"
+        )));
+    }
+    Ok(normalized_host)
 }
 
 fn attach_level_a(
@@ -904,21 +973,25 @@ fn attach_level_a(
         },
     )?;
 
+    let sandbox_dbox_url =
+        resolve_sandbox_pdp_url(&grimsel_state.dbox_url, opts.sandbox_grimsel_url.as_deref())?;
+
     if opts.dry_run {
         return Ok(OpenHandsAttachReport {
             mode: OpenHandsAttachMode::AttachLevelA,
             target_url: target_url.to_string(),
             grimsel_openhands_url: Some(target_url.to_string()),
             gateway_url: Some(grimsel_state.gateway_url),
+            sandbox_pdp_url: Some(sandbox_dbox_url.clone()),
             registration: None,
             pairing_file: None,
             backup_file: None,
             k8s_dir: None,
             admission_report: None,
-            notes: vec![
-                "Detected Level A (Profile Sandbox Spec API). Dry-run skipped remote API mutations."
-                    .into(),
-            ],
+            sandbox_credentials_pending: false,
+            notes: vec![format!(
+                "Detected Level A (Profile Sandbox Spec API). Dry-run skipped remote API mutations (sandbox PDP URL: {sandbox_dbox_url})."
+            )],
             dry_run: true,
         });
     }
@@ -928,12 +1001,25 @@ fn attach_level_a(
         client,
         target_url,
         &grimsel_state.gateway_url,
-        &grimsel_state.dbox_url,
+        &sandbox_dbox_url,
         manifest,
         opts.local,
         true,
         embedded_ext.as_ref(),
     );
+
+    if !reg.sandbox_spec_registered || reg.registered_profiles.is_empty() {
+        let details = if reg.notes.is_empty() {
+            "no additional diagnostics".to_string()
+        } else {
+            reg.notes.join("; ")
+        };
+        return Err(CliError::Preflight(format!(
+            "Level A OpenHands attach failed: confirmed sandbox spec={} and registered usable profiles={} (prior attachment state preserved; details: {details})",
+            reg.sandbox_spec_registered,
+            reg.registered_profiles.len()
+        )));
+    }
 
     state.installed_version = manifest.version.clone();
     state.openhands = Some(OpenHandsState {
@@ -942,9 +1028,7 @@ fn attach_level_a(
         port: None,
         compose_file: None,
         project_name: None,
-        sandbox_spec_id: reg
-            .sandbox_spec_registered
-            .then(|| GRIMSEL_SANDBOX_SPEC_ID.to_string()),
+        sandbox_spec_id: Some(GRIMSEL_SANDBOX_SPEC_ID.to_string()),
         profile_ids: reg.registered_profiles.clone(),
         extension_id: reg
             .extension_installed
@@ -954,27 +1038,35 @@ fn attach_level_a(
         backup_file: None,
         k8s_namespace: None,
         k8s_manifest_dir: None,
-        profiles_registered: !reg.registered_profiles.is_empty(),
+        profiles_registered: true,
         extension_installed: reg.extension_installed,
         local_images: opts.local,
+        include_grimsel: Some(false),
+        openhands_state_dir: None,
+        sandbox_credentials_pending: false,
         installed_at: now_unix_secs(),
     });
     state.save(layout)?;
+
+    let mut notes = vec![format!(
+        "Attached incrementally via Level A Profile Sandbox Spec API ({} profile(s) registered; sandbox PDP URL: {sandbox_dbox_url}).",
+        reg.registered_profiles.len()
+    )];
+    notes.extend(reg.notes.clone());
 
     Ok(OpenHandsAttachReport {
         mode: OpenHandsAttachMode::AttachLevelA,
         target_url: target_url.to_string(),
         grimsel_openhands_url: Some(target_url.to_string()),
         gateway_url: Some(grimsel_state.gateway_url),
+        sandbox_pdp_url: Some(sandbox_dbox_url),
         registration: Some(reg),
         pairing_file: None,
         backup_file: None,
         k8s_dir: None,
         admission_report: None,
-        notes: vec![
-            "Attached incrementally via Level A Profile Sandbox Spec API without modifying existing profiles or sessions."
-                .into(),
-        ],
+        sandbox_credentials_pending: false,
+        notes,
         dry_run: false,
     })
 }
@@ -1017,7 +1109,8 @@ fn attach_level_b(
     let backend_url = format!("http://127.0.0.1:{backend_port}");
 
     let compose_path = layout.stack_compose_path("openhands-backend");
-    ensure_dir(&layout.openhands_state_dir(), Some(0o755))?;
+    let backend_state_dir = layout.root().join("data").join("openhands-backend-state");
+    ensure_dir(&backend_state_dir, Some(0o755))?;
     let compose_yaml = render_openhands_compose(&OpenHandsStackParams {
         layout,
         manifest,
@@ -1027,7 +1120,7 @@ fn attach_level_b(
         gateway_port: grimsel_state.gateway_port,
         analyzer_port: grimsel_state.analyzer_port,
         include_grimsel: false,
-        openhands_state_dir: Some(layout.root().join("data").join("openhands-backend-state")),
+        openhands_state_dir: Some(backend_state_dir.clone()),
         service_suffix: Some("backend"),
     });
     write_atomic(&compose_path, compose_yaml.as_bytes(), Some(0o644))?;
@@ -1067,11 +1160,13 @@ fn attach_level_b(
             target_url: target_url.to_string(),
             grimsel_openhands_url: Some(backend_url),
             gateway_url: Some(grimsel_state.gateway_url),
+            sandbox_pdp_url: Some("http://dbox-server:8080".to_string()),
             registration: None,
             pairing_file: Some(pairing_path),
             backup_file: None,
             k8s_dir: None,
             admission_report: None,
+            sandbox_credentials_pending: false,
             notes,
             dry_run: true,
         });
@@ -1127,6 +1222,9 @@ fn attach_level_b(
         profiles_registered: false,
         extension_installed: false,
         local_images: opts.local,
+        include_grimsel: Some(false),
+        openhands_state_dir: Some(backend_state_dir),
+        sandbox_credentials_pending: false,
         installed_at: now_unix_secs(),
     });
     state.save(layout)?;
@@ -1136,11 +1234,13 @@ fn attach_level_b(
         target_url: target_url.to_string(),
         grimsel_openhands_url: Some(backend_url),
         gateway_url: Some(grimsel_state.gateway_url),
+        sandbox_pdp_url: Some("http://dbox-server:8080".to_string()),
         registration: None,
         pairing_file: Some(pairing_path),
         backup_file: None,
         k8s_dir: None,
         admission_report: None,
+        sandbox_credentials_pending: false,
         notes,
         dry_run: false,
     })
@@ -1194,7 +1294,7 @@ fn attach_level_c_parallel(
         gateway_port: grimsel_state.gateway_port,
         analyzer_port: grimsel_state.analyzer_port,
         include_grimsel: false,
-        openhands_state_dir: Some(parallel_state_dir),
+        openhands_state_dir: Some(parallel_state_dir.clone()),
         service_suffix: Some("parallel"),
     });
     write_atomic(&compose_path, compose_yaml.as_bytes(), Some(0o644))?;
@@ -1205,11 +1305,13 @@ fn attach_level_c_parallel(
             target_url: target_url.to_string(),
             grimsel_openhands_url: Some(parallel_url.clone()),
             gateway_url: Some(grimsel_state.gateway_url),
+            sandbox_pdp_url: Some("http://dbox-server:8080".to_string()),
             registration: None,
             pairing_file: None,
             backup_file: None,
             k8s_dir: None,
             admission_report: None,
+            sandbox_credentials_pending: false,
             notes: vec![format!(
                 "Detected Level C (legacy single Docker App). Dry-run planned parallel Grimsel OpenHands on {parallel_url} leaving {target_url} untouched."
             )],
@@ -1249,6 +1351,9 @@ fn attach_level_c_parallel(
         profiles_registered: false,
         extension_installed: false,
         local_images: opts.local,
+        include_grimsel: Some(false),
+        openhands_state_dir: Some(parallel_state_dir),
+        sandbox_credentials_pending: false,
         installed_at: now_unix_secs(),
     });
     state.save(layout)?;
@@ -1258,11 +1363,13 @@ fn attach_level_c_parallel(
         target_url: target_url.to_string(),
         grimsel_openhands_url: Some(parallel_url),
         gateway_url: Some(grimsel_state.gateway_url),
+        sandbox_pdp_url: Some("http://dbox-server:8080".to_string()),
         registration: None,
         pairing_file: None,
         backup_file: None,
         k8s_dir: None,
         admission_report: None,
+        sandbox_credentials_pending: false,
         notes: vec![format!(
             "Existing OpenHands at {target_url} was preserved untouched; parallel Grimsel OpenHands deployed on port {parallel_port}. Pass `--in-place` to switch the original instance with snapshot rollback."
         )],
@@ -1297,6 +1404,7 @@ fn attach_level_c_inplace(
         state_before: state.clone(),
         compose_files: Default::default(),
         runtime_symlink_target: None,
+        paseo_pairing_file: None,
         inplace_container: Some(backup_container.clone()),
         rolled_back: false,
     };
@@ -1323,11 +1431,13 @@ fn attach_level_c_inplace(
             target_url: target_url.to_string(),
             grimsel_openhands_url: Some(target_url.to_string()),
             gateway_url: Some(format!("http://127.0.0.1:{}", opts.gateway_port)),
+            sandbox_pdp_url: Some("http://dbox-server:8080".to_string()),
             registration: None,
             pairing_file: None,
             backup_file: Some(backup_path.clone()),
             k8s_dir: None,
             admission_report: None,
+            sandbox_credentials_pending: false,
             notes: vec![format!(
                 "Dry-run saved restorable container snapshot of `{}` to {} without stopping the existing container.",
                 backup_container.container_name,
@@ -1363,7 +1473,7 @@ fn attach_level_c_inplace(
         gateway_port: grimsel_state.gateway_port,
         analyzer_port: grimsel_state.analyzer_port,
         include_grimsel: false,
-        openhands_state_dir: Some(preserved_state_dir),
+        openhands_state_dir: Some(preserved_state_dir.clone()),
         service_suffix: Some("inplace"),
     });
     write_atomic(&compose_path, compose_yaml.as_bytes(), Some(0o644))?;
@@ -1442,6 +1552,9 @@ fn attach_level_c_inplace(
         profiles_registered: false,
         extension_installed: false,
         local_images: opts.local,
+        include_grimsel: Some(false),
+        openhands_state_dir: Some(preserved_state_dir),
+        sandbox_credentials_pending: false,
         installed_at: now_unix_secs(),
     });
     state.save(layout)?;
@@ -1451,11 +1564,13 @@ fn attach_level_c_inplace(
         target_url: target_url.to_string(),
         grimsel_openhands_url: Some(target_url.to_string()),
         gateway_url: Some(grimsel_state.gateway_url),
+        sandbox_pdp_url: Some("http://dbox-server:8080".to_string()),
         registration: None,
         pairing_file: None,
         backup_file: Some(backup_path.clone()),
         k8s_dir: None,
         admission_report: None,
+        sandbox_credentials_pending: false,
         notes: vec![format!(
             "In-place switch verified healthy. Restorable backup saved at {}.",
             backup_path.display()
@@ -1559,17 +1674,27 @@ fn inspect_existing_openhands_container(
     })
 }
 
-fn extract_openhands_state_bind(binds: &[String]) -> Option<PathBuf> {
+pub(crate) fn extract_openhands_state_binds(binds: &[String]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     for bind in binds {
         let mut parts = bind.split(':');
         let (Some(src), Some(dst)) = (parts.next(), parts.next()) else {
             continue;
         };
-        if dst == "/.openhands" || dst == "/.openhands-state" {
-            return Some(PathBuf::from(src));
+        let src = src.trim();
+        let dst = dst.trim();
+        if !src.is_empty() && (dst == "/.openhands" || dst == "/.openhands-state") {
+            let pb = PathBuf::from(src);
+            if !found.contains(&pb) {
+                found.push(pb);
+            }
         }
     }
-    None
+    found
+}
+
+fn extract_openhands_state_bind(binds: &[String]) -> Option<PathBuf> {
+    extract_openhands_state_binds(binds).into_iter().next()
 }
 
 /// Lossless ownership-tracked detach for OpenHands.

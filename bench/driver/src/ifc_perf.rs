@@ -21,10 +21,9 @@ use box_shell::{
 use dbox_node::{DistributedEgressInterceptor, DistributedShellInterceptor, PdpClient};
 use dbox_proto::{
     ACTION_AGENT_HANDOFF, ACTION_FS_DELETE, DecideRequest, DecideResponse, DecisionKind,
-    DeclassifierRule, DeclassifyRequest, DelegationCaveat, DelegationToken, Event,
-    ExternalStoreRule, FS_DELETE_OPERATION_TYPE, IfcConfig, IssueApprovalRequest,
-    IssueDelegationRequest, KIND_REQUEST, McpServerRule, NodeIdentity, PeerRule, RecordRequest,
-    RequestEnvelope, SinkRule, SourceRule, TaintLabel, TypedChannelRule, Value, build_event,
+    DeclassifyRequest, DelegationCaveat, DelegationToken, Event, FS_DELETE_OPERATION_TYPE,
+    IssueApprovalRequest, IssueDelegationRequest, KIND_REQUEST, NodeIdentity, RecordRequest,
+    RegistryConfig, RequestEnvelope, RuntimeControlsConfig, TaintLabel, Value, build_event,
     entity_value, event_to_json, sha256_hex,
 };
 use dbox_server::{
@@ -134,19 +133,26 @@ forbid (
     action in [
         Box::Action::"http:request",
         Box::Action::"net:connect",
-        Box::Action::"mcp:call",
-        Box::Action::"shell:exec",
-        Box::Action::"fs:delete",
-        Box::Action::"fs:write",
-        Box::Action::"fs:move",
-        Box::Action::"agent:handoff",
-        Box::Action::"agent:message"
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
     ],
     resource
 )
 when {
     context has dbox &&
-    !context.dbox.flow_ok
+    !context.dbox.payload_conf_classes.isEmpty()
+}
+unless {
+    context.dbox has res_tags &&
+    (
+        (context.dbox.res_tags.contains("res:vault") &&
+         ["secret:env", "meta:env"].containsAll(context.dbox.payload_conf_classes) &&
+         context.dbox.payload_integ_classes.isEmpty()) ||
+        (context.dbox.res_tags.contains("res:peer") &&
+         ["secret:env", "meta:env"].containsAll(context.dbox.payload_conf_classes)) ||
+        (context.dbox.res_tags.contains("res:shared-store") &&
+         ["secret:env", "meta:env"].containsAll(context.dbox.payload_conf_classes))
+    )
 };
 
 @id("ifc_block_untrusted_delete")
@@ -160,9 +166,52 @@ forbid (
 )
 when {
     context has dbox &&
-    (context.dbox.integ.contains("untrusted:web") ||
-     context.dbox.integ.contains("untrusted:mcp") ||
-     context.dbox.integ.contains("untrusted:external_doc"))
+    !context.dbox.integ_classes.isEmpty()
+};
+
+@id("global_taint_transition_require_clean_provenance")
+forbid (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    !(context has dbox &&
+      context.dbox has transition &&
+      context.dbox.transition.provenance_clean)
+};
+
+@id("global_taint_transition_admin_approval")
+permit (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has transition &&
+    context.dbox.transition.approval_verified
+};
+
+@id("role_env_redactor_declassify")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("env-redactor") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:env", "meta:env"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
 };
 "#;
 
@@ -191,115 +240,75 @@ fn deleg_bucket_key(idx: usize) -> String {
 }
 
 fn bench_delegation_config() -> DelegationConfig {
-    DelegationConfig::with_key("k1", DELEG_KEY.to_vec()).with_non_ambient("redactor")
+    DelegationConfig::with_key("k1", DELEG_KEY.to_vec())
 }
 
-fn bench_ifc_config() -> IfcConfig {
-    IfcConfig {
-        sources: vec![
-            SourceRule {
-                match_spec: "fs:read:path=~/proj/.env".to_string(),
-                conf: vec!["secret:env".to_string()],
-                integ: Vec::new(),
-                meta_conf: vec!["meta:env".to_string()],
-            },
-            SourceRule {
-                match_spec: "fs:read:path=~/proj/pii/*".to_string(),
-                conf: vec!["secret:pii".to_string()],
-                integ: Vec::new(),
-                meta_conf: vec!["meta:pii".to_string()],
-            },
-            SourceRule {
-                match_spec: "http:request:host=untrusted.example".to_string(),
-                conf: Vec::new(),
-                integ: vec!["untrusted:web".to_string()],
-                meta_conf: Vec::new(),
-            },
-        ],
-        sinks: vec![
-            SinkRule {
-                match_spec: "http:request:host=vault.internal".to_string(),
-                clear: vec!["secret:env:*".to_string(), "public".to_string()],
-                tol: Vec::new(),
-            },
-            SinkRule {
-                match_spec: "http:request:host=agent-b.internal".to_string(),
-                clear: vec!["secret:env:*".to_string(), "public".to_string()],
-                tol: vec!["untrusted:*".to_string()],
-            },
-            SinkRule {
-                match_spec: "http:request:host=kv.internal".to_string(),
-                clear: vec!["secret:env:*".to_string(), "public".to_string()],
-                tol: vec!["untrusted:*".to_string()],
-            },
-            SinkRule {
-                match_spec: "http:request:host=mcp.internal".to_string(),
-                clear: vec!["public".to_string()],
-                tol: vec!["untrusted:*".to_string()],
-            },
-            SinkRule {
-                match_spec: "http:request".to_string(),
-                clear: vec!["public".to_string()],
-                tol: vec!["untrusted:*".to_string()],
-            },
-            SinkRule {
-                match_spec: "mcp:call".to_string(),
-                clear: vec!["public".to_string()],
-                tol: vec!["untrusted:*".to_string()],
-            },
-            SinkRule {
-                match_spec: "fs:delete".to_string(),
-                clear: vec!["*".to_string()],
-                tol: Vec::new(),
-            },
-            SinkRule {
-                match_spec: "shell:exec".to_string(),
-                clear: vec!["*".to_string()],
-                tol: Vec::new(),
-            },
-        ],
-        peers: vec![PeerRule {
-            host: "agent-b.internal".to_string(),
-            port: None,
-            agent_id: "agent-b".to_string(),
-            group_id: Some("group-h".to_string()),
-        }],
-        mcp_servers: vec![McpServerRule {
-            server: "issues-mcp".to_string(),
-            result_conf: Vec::new(),
-            result_integ: vec![
-                "untrusted:mcp".to_string(),
-                "untrusted:mcp:issues".to_string(),
-            ],
-        }],
-        external_stores: vec![ExternalStoreRule {
-            host: "kv.internal".to_string(),
-            path_pattern: None,
-            write_methods: vec!["PUT".to_string(), "POST".to_string(), "PATCH".to_string()],
-            read_methods: vec!["GET".to_string(), "HEAD".to_string()],
-        }],
-        declassifiers: vec![DeclassifierRule {
-            agent_id: "redactor".to_string(),
-            from_conf: vec!["secret:env:*".to_string()],
-            to_conf: vec!["public".to_string()],
-            endorse_defects: Vec::new(),
-            clearance: Vec::new(),
-        }],
-        typed_channels: vec![TypedChannelRule {
-            name: "task_status".to_string(),
-            max_enum_size: 4,
-            max_bits: 8.0,
-        }],
-        max_objects: 50_000,
-        max_task_ttl_secs: 3_600,
-        spread_alert_threshold: 0.5,
-    }
+fn bench_registry_config() -> RegistryConfig {
+    RegistryConfig::from_toml_str(
+        r#"
+[[agents]]
+id = "agent-b"
+workspace = "group-h"
+endpoint = "agent-b.internal"
+
+[[agents]]
+id = "redactor"
+roles = ["env-redactor"]
+require_delegation = true
+
+[[resources]]
+id = "proj-env"
+match = ["fs:~/proj/.env"]
+tags = ["secret:env"]
+
+[[resources]]
+id = "proj-pii"
+match = ["fs:~/proj/pii/**"]
+tags = ["secret:pii", "meta:pii"]
+
+[[resources]]
+id = "untrusted-web"
+match = ["http:untrusted.example/**"]
+tags = ["untrusted:web"]
+
+[[resources]]
+id = "internal-vault"
+match = ["http:vault.internal/**", "net:vault.internal"]
+tags = ["res:vault"]
+
+[[resources]]
+id = "peer-agent-b"
+match = ["http:agent-b.internal/**", "net:agent-b.internal"]
+tags = ["res:peer"]
+
+[[resources]]
+id = "issues-mcp"
+match = ["mcp:issues-mcp"]
+tags = ["untrusted:mcp:issues"]
+
+[[resources]]
+id = "shared-kv"
+match = ["http:kv.internal/**"]
+tags = ["res:shared-store"]
+shared = true
+
+[[resources]]
+id = "task-status"
+match = ["channel:task_status"]
+max_enum_size = 4
+max_bits = 8.0
+"#,
+    )
+    .expect("compile bench registry")
 }
 
 fn full_security_config() -> SecurityConfig {
     SecurityConfig {
         delegation: Some(bench_delegation_config()),
-        ifc: Some(bench_ifc_config()),
+        registry: Some(bench_registry_config()),
+        legacy_sources: Vec::new(),
+        runtime_controls: Some(RuntimeControlsConfig::default()),
+        ifc_enabled: true,
         approval_key: Some(APPROVAL_KEY.to_vec()),
     }
 }
@@ -307,7 +316,10 @@ fn full_security_config() -> SecurityConfig {
 fn deleg_only_security_config() -> SecurityConfig {
     SecurityConfig {
         delegation: Some(bench_delegation_config()),
-        ifc: None,
+        registry: None,
+        legacy_sources: Vec::new(),
+        runtime_controls: None,
+        ifc_enabled: false,
         approval_key: None,
     }
 }
@@ -315,7 +327,10 @@ fn deleg_only_security_config() -> SecurityConfig {
 fn ifc_only_security_config() -> SecurityConfig {
     SecurityConfig {
         delegation: None,
-        ifc: Some(bench_ifc_config()),
+        registry: Some(bench_registry_config()),
+        legacy_sources: Vec::new(),
+        runtime_controls: Some(RuntimeControlsConfig::default()),
+        ifc_enabled: true,
         approval_key: Some(APPROVAL_KEY.to_vec()),
     }
 }
@@ -743,7 +758,7 @@ async fn run_e1_micro(out_dir: &Path, cfg: &JsonValue, smoke: bool) -> AnyResult
                         None,
                     );
                     let env = RequestEnvelope {
-                        delegation: Some(encoded_tok.clone()),
+                        delegation_permit: Some(encoded_tok.clone()),
                         task_id: Some(tid_c.clone()),
                         ..Default::default()
                     };
@@ -815,7 +830,7 @@ async fn run_e1_micro(out_dir: &Path, cfg: &JsonValue, smoke: bool) -> AnyResult
                         None,
                     );
                     let env = RequestEnvelope {
-                        delegation: Some(tok.clone()),
+                        delegation_permit: Some(tok.clone()),
                         task_id: Some("t-fanout".to_string()),
                         ..Default::default()
                     };
@@ -1045,13 +1060,17 @@ async fn run_e1_micro(out_dir: &Path, cfg: &JsonValue, smoke: bool) -> AnyResult
             let cli = runner.client();
             let total = warmup + samples;
             let from_label = TaintLabel::from_tags(["secret:env"], Vec::<&str>::new());
-            let to_label = TaintLabel::from_tags(["public"], Vec::<&str>::new());
+            let to_label = TaintLabel::empty();
             let mut reqs = Vec::with_capacity(total);
             for i in 0..total {
                 let obj_id = format!("msg-declass-{i}");
                 let sha = sha256_hex(format!("redacted-payload-{i}").as_bytes());
                 let appr = svc.issue_approval(IssueApprovalRequest {
                     object_id: obj_id.clone(),
+                    action: Some("taint:declassify".to_string()),
+                    workspace_id: None,
+                    object_version: None,
+                    from_label: Some(from_label.clone()),
                     content_sha256: sha.clone(),
                     to_label: to_label.clone(),
                     ttl_secs: 3_600,
@@ -1059,12 +1078,15 @@ async fn run_e1_micro(out_dir: &Path, cfg: &JsonValue, smoke: bool) -> AnyResult
                 })?;
                 reqs.push(DeclassifyRequest {
                     object_id: obj_id,
+                    object_version: None,
+                    workspace_id: None,
                     content_sha256: sha,
                     from_label: from_label.clone(),
                     to_label: to_label.clone(),
                     requester: "agent-req".to_string(),
                     reason: "bench-hmac-declassify".to_string(),
-                    approval_token: Some(appr.approval_token),
+                    release_approval: Some(appr.release_approval),
+                    delegation_permit: None,
                 });
             }
             let (stats, meta_d, clone_d) = tokio::task::spawn_blocking(move || {
@@ -1125,7 +1147,7 @@ async fn run_e1_micro(out_dir: &Path, cfg: &JsonValue, smoke: bool) -> AnyResult
                         None,
                     );
                     let env = RequestEnvelope {
-                        delegation: Some(tok.clone()),
+                        delegation_permit: Some(tok.clone()),
                         task_id: Some("t-full-steady".to_string()),
                         ..Default::default()
                     };
@@ -1194,7 +1216,7 @@ async fn run_e1_micro(out_dir: &Path, cfg: &JsonValue, smoke: bool) -> AnyResult
             let _ = svc.decide(DecideRequest::with_envelope(
                 event_to_json(&seed_ev),
                 RequestEnvelope {
-                    delegation: Some(root.token.clone()),
+                    delegation_permit: Some(root.token.clone()),
                     task_id: Some("t-full-ho".to_string()),
                     ..Default::default()
                 },
@@ -1229,7 +1251,7 @@ async fn run_e1_micro(out_dir: &Path, cfg: &JsonValue, smoke: bool) -> AnyResult
                         sha,
                     );
                     let env = RequestEnvelope {
-                        delegation: Some(tok.clone()),
+                        delegation_permit: Some(tok.clone()),
                         task_id: Some("t-full-ho".to_string()),
                         content_sha256: Some(sha.clone()),
                         ..Default::default()

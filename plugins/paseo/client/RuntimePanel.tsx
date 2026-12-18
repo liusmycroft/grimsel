@@ -23,17 +23,33 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { z } from "zod";
 import {
+  applyAuditRecordToApprovalDraft,
+  canSubmitApprovalDraft,
+  validateApprovalFormInput,
+} from "../shared/approvalForm";
+import {
   type AgentAsset,
   type AuditLaggedPayload,
   type DecisionAuditRecord,
   grimselAuditStreamSub,
+  grimselCloseTaskRpc,
   grimselGetAgentOverviewRpc,
   grimselGetPoliciesRpc,
   grimselIssueApprovalRpc,
   grimselQuarantineAgentRpc,
   grimselQueryAuditRpc,
   grimselResetAgentRiskRpc,
+  grimselUnquarantineAgentRpc,
 } from "../shared/contracts";
+import {
+  buildAgentListKey,
+  describeAgentWideActionScope,
+  getHealthErrorMessage,
+  isAgentRowSelected,
+  isHealthStorageError,
+  isHealthUnhealthy,
+  resolveFocusedWorkspaceAgent,
+} from "../shared/pillState";
 import {
   DEFAULT_DBOX_URL,
   DEFAULT_WEB_CONSOLE_URL,
@@ -41,6 +57,7 @@ import {
 } from "../shared/settings";
 import {
   type BrowserNavigationLike,
+  type ConsoleDeepLinkTarget,
   buildConsoleDeepLink,
   computeEgressBudget,
   formatBytes,
@@ -55,7 +72,6 @@ import {
   getTaintCount,
   grimselQueryKeys,
   openWebConsoleUrl,
-  parseStrictPositiveInt,
   resolveFontSizes,
 } from "./themeHelpers";
 import {
@@ -83,34 +99,18 @@ const MAX_LIVE_AUDIT_ITEMS = 200;
 const MAX_RESYNC_PAGES = 10;
 const RESYNC_PAGE_LIMIT = 100;
 
-function parseCommaList(raw: string): string[] {
-  return raw
-    .split(",")
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
-}
-
-function extractObjectIdHint(record: DecisionAuditRecord): string {
-  const input = record.input;
-  for (const key of ["object_id", "path", "file", "uri", "url", "target"]) {
-    const val = input[key];
-    if (typeof val === "string" && val.trim().length > 0) {
-      return val.trim();
-    }
-  }
-  return "";
-}
-
 function AuditStreamTab({
   theme,
   compact,
   grimselAgentId,
+  defaultRequesterAgentId,
   groupId,
   showAgentColumn,
 }: {
   theme: PluginTheme;
   compact: boolean;
   grimselAgentId?: string;
+  defaultRequesterAgentId?: string;
   groupId?: string;
   showAgentColumn: boolean;
 }) {
@@ -135,17 +135,40 @@ function AuditStreamTab({
   const [expandedIds, setExpandedIds] = useState<Record<number, boolean>>({});
 
   const [showApprovalForm, setShowApprovalForm] = useState(false);
+  const [approvalAction, setApprovalAction] = useState<"taint:declassify" | "taint:endorse">(
+    "taint:declassify",
+  );
   const [objectId, setObjectId] = useState("");
   const [contentSha256, setContentSha256] = useState("");
+  const [workspaceIdInput, setWorkspaceIdInput] = useState(groupId ?? "");
+  const [selectedApprovalAuditRecord, setSelectedApprovalAuditRecord] =
+    useState<DecisionAuditRecord | null>(null);
+  const [objectVersionText, setObjectVersionText] = useState("");
   const [confLabelsText, setConfLabelsText] = useState("");
-  const [integLabelsText, setIntegLabelsText] = useState("trusted");
+  const [integLabelsText, setIntegLabelsText] = useState("");
   const [ttlSecsText, setTtlSecsText] = useState("300");
-  const [requester, setRequester] = useState("paseo-operator");
+  const [requester, setRequester] = useState(
+    () => grimselAgentId ?? defaultRequesterAgentId ?? "",
+  );
   const [approvalResult, setApprovalResult] = useState<{
-    approval_token: string;
+    release_approval: string;
+    approval_token?: string;
     nonce: string;
     expires_at_ns: number;
   } | null>(null);
+
+  useEffect(() => {
+    if (!selectedApprovalAuditRecord && groupId && workspaceIdInput.trim().length === 0) {
+      setWorkspaceIdInput(groupId);
+    }
+  }, [groupId, selectedApprovalAuditRecord, workspaceIdInput]);
+
+  useEffect(() => {
+    const candidate = grimselAgentId ?? defaultRequesterAgentId ?? "";
+    if (!selectedApprovalAuditRecord && candidate && requester.trim().length === 0) {
+      setRequester(candidate);
+    }
+  }, [grimselAgentId, defaultRequesterAgentId, requester, selectedApprovalAuditRecord]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -358,30 +381,71 @@ function AuditStreamTab({
     return Array.from(byId.values()).sort((a, b) => b.audit_id - a.audit_id);
   }, [historyItems, liveItems]);
 
+  const approvalSubmitCheck = useMemo(
+    () =>
+      canSubmitApprovalDraft(
+        {
+          objectId,
+          contentSha256,
+          ttlSecsText,
+          objectVersionText,
+          requester,
+          workspaceId: workspaceIdInput,
+          action: approvalAction,
+          confLabelsText,
+          integLabelsText,
+        },
+        selectedApprovalAuditRecord,
+        grimselAgentId ?? defaultRequesterAgentId,
+      ),
+    [
+      approvalAction,
+      confLabelsText,
+      contentSha256,
+      defaultRequesterAgentId,
+      grimselAgentId,
+      integLabelsText,
+      objectId,
+      objectVersionText,
+      requester,
+      selectedApprovalAuditRecord,
+      ttlSecsText,
+      workspaceIdInput,
+    ],
+  );
+
   const approvalMutation = useMutation({
     mutationFn: async () => {
-      const trimmedObj = objectId.trim();
-      const trimmedHash = contentSha256.trim();
-      if (!trimmedObj) {
-        throw new Error("请填写 objectId（目标对象路径或标识）");
-      }
-      if (!trimmedHash) {
-        throw new Error("请填写 contentSha256（内容 SHA-256 摘要）");
-      }
-      const parsedTtl = parseStrictPositiveInt(ttlSecsText);
-      if (parsedTtl === null || parsedTtl < 10 || parsedTtl > 86400) {
-        throw new Error("有效期 TTL 需为 10 到 86400 之间的纯整数秒");
-      }
-      return issueApproval({
-        objectId: trimmedObj,
-        contentSha256: trimmedHash,
-        toLabel: {
-          conf: parseCommaList(confLabelsText),
-          integ: parseCommaList(integLabelsText),
+      const readiness = canSubmitApprovalDraft(
+        {
+          objectId,
+          contentSha256,
+          ttlSecsText,
+          objectVersionText,
+          requester,
+          workspaceId: workspaceIdInput,
+          action: approvalAction,
+          confLabelsText,
+          integLabelsText,
         },
-        ttlSecs: parsedTtl,
-        requester: requester.trim() || undefined,
+        selectedApprovalAuditRecord,
+        grimselAgentId ?? defaultRequesterAgentId,
+      );
+      if (!readiness.canSubmit) {
+        throw new Error(readiness.reason ?? "审批表单字段不完整或与当前选中审计记录不一致");
+      }
+      const payload = validateApprovalFormInput({
+        objectId,
+        contentSha256,
+        ttlSecsText,
+        objectVersionText,
+        requester,
+        workspaceId: workspaceIdInput,
+        action: approvalAction,
+        confLabelsText,
+        integLabelsText,
       });
+      return issueApproval(payload);
     },
     onSuccess: (res) => {
       setApprovalResult(res);
@@ -512,7 +576,7 @@ function AuditStreamTab({
             <TextInput
               value={actionInput}
               onChangeText={setActionInput}
-              placeholder="按 action 筛选（如 fs.read、http.egress、proc.exec）"
+              placeholder="按 action 筛选（如 fs:read、http:request、shell:exec）"
               placeholderTextColor={theme.colors.foregroundMuted}
               autoCapitalize="none"
               autoCorrect={false}
@@ -592,18 +656,47 @@ function AuditStreamTab({
             />
           </View>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.sm }}>
-            为受控污点对象的降级/脱敏操作签发一次性 approval_token（调用 POST /v1/taint/approval）。
+            为受控污点对象的降级/脱敏操作签发一次性 Release Approval（调用 POST /v1/approvals）。
           </Text>
 
           <View style={{ gap: 8 }}>
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.sm }}>
+                释放动作 (action)
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                <FilterChip
+                  theme={theme}
+                  label="taint:declassify (密级脱敏)"
+                  active={approvalAction === "taint:declassify"}
+                  onPress={() => {
+                    setApprovalAction("taint:declassify");
+                    setApprovalResult(null);
+                  }}
+                />
+                <FilterChip
+                  theme={theme}
+                  label="taint:endorse (完整性背书)"
+                  active={approvalAction === "taint:endorse"}
+                  onPress={() => {
+                    setApprovalAction("taint:endorse");
+                    setApprovalResult(null);
+                  }}
+                />
+              </View>
+            </View>
+
             <View style={{ gap: 4 }}>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.sm }}>
                 目标对象 ID (objectId) *
               </Text>
               <TextInput
                 value={objectId}
-                onChangeText={setObjectId}
-                placeholder="例如 file:///workspace/.env 或 artifact:report-1"
+                onChangeText={(val) => {
+                  setObjectId(val);
+                  setApprovalResult(null);
+                }}
+                placeholder="例如 inode:1:42:0 或 path:/workspace/outbox/report.md"
                 placeholderTextColor={theme.colors.foregroundMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -617,7 +710,10 @@ function AuditStreamTab({
               </Text>
               <TextInput
                 value={contentSha256}
-                onChangeText={setContentSha256}
+                onChangeText={(val) => {
+                  setContentSha256(val);
+                  setApprovalResult(null);
+                }}
                 placeholder="输入 64 位 SHA-256 十六进制哈希"
                 placeholderTextColor={theme.colors.foregroundMuted}
                 autoCapitalize="none"
@@ -634,12 +730,15 @@ function AuditStreamTab({
             >
               <View style={{ flex: 1, gap: 4 }}>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.sm }}>
-                  目标保密标签 conf（逗号分隔，留空清空）
+                  工作区 (workspaceId)
                 </Text>
                 <TextInput
-                  value={confLabelsText}
-                  onChangeText={setConfLabelsText}
-                  placeholder="留空或 public"
+                  value={workspaceIdInput}
+                  onChangeText={(val) => {
+                    setWorkspaceIdInput(val);
+                    setApprovalResult(null);
+                  }}
+                  placeholder="例如 default 或 prod-service"
                   placeholderTextColor={theme.colors.foregroundMuted}
                   autoCapitalize="none"
                   autoCorrect={false}
@@ -648,12 +747,56 @@ function AuditStreamTab({
               </View>
               <View style={{ flex: 1, gap: 4 }}>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.sm }}>
-                  目标完整性标签 integ（逗号分隔）
+                  对象版本 (objectVersion)
+                </Text>
+                <TextInput
+                  value={objectVersionText}
+                  onChangeText={(val) => {
+                    setObjectVersionText(val);
+                    setApprovalResult(null);
+                  }}
+                  placeholder="可选，非负整数（如 1）"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  keyboardType="numeric"
+                  style={inputStyle}
+                />
+              </View>
+            </View>
+
+            <View
+              style={{
+                flexDirection: compact ? "column" : "row",
+                gap: 8,
+              }}
+            >
+              <View style={{ flex: 1, gap: 4 }}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.sm }}>
+                  目标保密标签 conf（逗号分隔，留空清空）
+                </Text>
+                <TextInput
+                  value={confLabelsText}
+                  onChangeText={(val) => {
+                    setConfLabelsText(val);
+                    setApprovalResult(null);
+                  }}
+                  placeholder="留空清空，或填写如 secret:env"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={inputStyle}
+                />
+              </View>
+              <View style={{ flex: 1, gap: 4 }}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.sm }}>
+                  目标完整性标签 integ（逗号分隔，留空表示无缺陷）
                 </Text>
                 <TextInput
                   value={integLabelsText}
-                  onChangeText={setIntegLabelsText}
-                  placeholder="例如 trusted"
+                  onChangeText={(val) => {
+                    setIntegLabelsText(val);
+                    setApprovalResult(null);
+                  }}
+                  placeholder="留空表示 clean，或填写如 untrusted:web"
                   placeholderTextColor={theme.colors.foregroundMuted}
                   autoCapitalize="none"
                   autoCorrect={false}
@@ -674,7 +817,10 @@ function AuditStreamTab({
                 </Text>
                 <TextInput
                   value={ttlSecsText}
-                  onChangeText={setTtlSecsText}
+                  onChangeText={(val) => {
+                    setTtlSecsText(val);
+                    setApprovalResult(null);
+                  }}
                   placeholder="300"
                   placeholderTextColor={theme.colors.foregroundMuted}
                   keyboardType="numeric"
@@ -683,12 +829,15 @@ function AuditStreamTab({
               </View>
               <View style={{ flex: 1, gap: 4 }}>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.sm }}>
-                  审批人 (requester)
+                  申请主体 Agent ID (requester) *
                 </Text>
                 <TextInput
                   value={requester}
-                  onChangeText={setRequester}
-                  placeholder="paseo-operator"
+                  onChangeText={(val) => {
+                    setRequester(val);
+                    setApprovalResult(null);
+                  }}
+                  placeholder={grimselAgentId ?? defaultRequesterAgentId ?? "例如 paseo-grimsel-claude-..."}
                   placeholderTextColor={theme.colors.foregroundMuted}
                   autoCapitalize="none"
                   autoCorrect={false}
@@ -697,13 +846,25 @@ function AuditStreamTab({
               </View>
             </View>
 
+            {selectedApprovalAuditRecord ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.sm }}>
+                当前绑定审计记录：#{selectedApprovalAuditRecord.audit_id} ({selectedApprovalAuditRecord.agent_id} · {selectedApprovalAuditRecord.action})
+              </Text>
+            ) : null}
+
+            {!approvalSubmitCheck.canSubmit && approvalSubmitCheck.reason ? (
+              <Text style={{ color: theme.colors.statusWarning, fontSize: fonts.sm }}>
+                {approvalSubmitCheck.reason}
+              </Text>
+            ) : null}
+
             <ActionButton
               theme={theme}
               solid
               tone="accent"
               icon="CheckCircle"
               label={approvalMutation.isPending ? "签发中..." : "签发一次性审批令牌"}
-              disabled={approvalMutation.isPending}
+              disabled={approvalMutation.isPending || !approvalSubmitCheck.canSubmit}
               onPress={() => approvalMutation.mutate()}
             />
           </View>
@@ -742,9 +903,12 @@ function AuditStreamTab({
                   solid
                   tone="success"
                   icon="Copy"
-                  label="复制令牌"
+                  label="复制审批凭证"
                   onPress={() => {
-                    void handleCopy(approvalResult.approval_token, "审批令牌");
+                    void handleCopy(
+                      approvalResult.release_approval || approvalResult.approval_token || "",
+                      "审批凭证",
+                    );
                   }}
                 />
               </View>
@@ -756,7 +920,7 @@ function AuditStreamTab({
                   fontSize: fonts.code,
                 }}
               >
-                {approvalResult.approval_token}
+                {approvalResult.release_approval || approvalResult.approval_token || ""}
               </Text>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.sm }}>
                 Nonce: {approvalResult.nonce} · 过期:{" "}
@@ -1023,19 +1187,82 @@ function AuditStreamTab({
                               fontWeight: "600",
                             }}
                           >
-                            污点快照 (Taints)
+                            白盒污点与风险快照 (Taints)
                           </Text>
                           <StatusBadge
                             theme={theme}
-                            tone={record.taints.flow_ok ? "success" : "danger"}
-                            label={record.taints.flow_ok ? "IFC 放行" : "IFC 违例"}
+                            tone={record.taints.risk > 0 ? "warning" : "muted"}
+                            label={`Risk ${record.taints.risk}`}
                           />
                         </View>
                         <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.sm }}>
-                          Risk: {record.taints.risk} · conf:[
-                          {record.taints.conf.join(", ") || "clean"}] · integ:[
+                          conf:[{record.taints.conf.join(", ") || "clean"}] · integ:[
                           {record.taints.integ.join(", ") || "trusted"}]
                         </Text>
+                        {(record.taints.conf_classes && record.taints.conf_classes.length > 0) ||
+                        (record.taints.integ_classes && record.taints.integ_classes.length > 0) ? (
+                          <Text
+                            style={{
+                              color: theme.colors.foregroundMuted,
+                              fontFamily: MONOSPACE_FONT,
+                              fontSize: fonts.code,
+                            }}
+                          >
+                            conf_classes:[{(record.taints.conf_classes ?? []).join(", ") || "none"}] ·
+                            integ_classes:[{(record.taints.integ_classes ?? []).join(", ") || "none"}]
+                          </Text>
+                        ) : null}
+                        {(record.taints.payload_conf && record.taints.payload_conf.length > 0) ||
+                        (record.taints.payload_conf_classes &&
+                          record.taints.payload_conf_classes.length > 0) ||
+                        (record.taints.payload_integ && record.taints.payload_integ.length > 0) ? (
+                          <Text
+                            style={{
+                              color: theme.colors.foregroundMuted,
+                              fontFamily: MONOSPACE_FONT,
+                              fontSize: fonts.code,
+                            }}
+                          >
+                            payload_conf:[
+                            {(
+                              record.taints.payload_conf_classes ??
+                              record.taints.payload_conf ??
+                              []
+                            ).join(", ") || "clean"}
+                            ]
+                            {record.taints.payload_integ && record.taints.payload_integ.length > 0
+                              ? ` · payload_integ:[${record.taints.payload_integ.join(", ")}]`
+                              : ""}
+                          </Text>
+                        ) : null}
+                      </View>
+                    ) : null}
+
+                    {(record.resource_tags && record.resource_tags.length > 0) ||
+                    (record.roles && record.roles.length > 0) ? (
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          gap: 6,
+                        }}
+                      >
+                        {(record.roles ?? []).map((role) => (
+                          <StatusBadge
+                            key={`role-${record.audit_id}-${role}`}
+                            theme={theme}
+                            tone="accent"
+                            label={`role:${role}`}
+                          />
+                        ))}
+                        {(record.resource_tags ?? []).map((tag) => (
+                          <StatusBadge
+                            key={`tag-${record.audit_id}-${tag}`}
+                            theme={theme}
+                            tone="muted"
+                            label={`res:${tag}`}
+                          />
+                        ))}
                       </View>
                     ) : null}
 
@@ -1065,8 +1292,21 @@ function AuditStreamTab({
                               tone="accent"
                               label="去脱敏审批"
                               onPress={() => {
-                                const hint = extractObjectIdHint(record);
-                                if (hint) setObjectId(hint);
+                                const nextDraft = applyAuditRecordToApprovalDraft(
+                                  record,
+                                  grimselAgentId ?? defaultRequesterAgentId,
+                                  ttlSecsText || "300",
+                                );
+                                setSelectedApprovalAuditRecord(record);
+                                setObjectId(nextDraft.objectId);
+                                setContentSha256(nextDraft.contentSha256);
+                                setWorkspaceIdInput(nextDraft.workspaceId);
+                                setObjectVersionText(nextDraft.objectVersion);
+                                setRequester(nextDraft.requester);
+                                setApprovalAction(nextDraft.action);
+                                setConfLabelsText(nextDraft.confLabelsText);
+                                setIntegLabelsText(nextDraft.integLabelsText);
+                                setApprovalResult(null);
                                 setShowApprovalForm(true);
                               }}
                             />
@@ -1116,8 +1356,11 @@ function AuditStreamTab({
                         fontSize: fonts.code,
                       }}
                     >
-                      req:{record.request_id} · hash:{formatShortHash(record.policy_hash, 10)} ·{" "}
-                      {formatTimestampNs(record.ts_ns, true)}
+                      req:{record.request_id} · hash:{formatShortHash(record.policy_hash, 10)}
+                      {record.model_hash
+                        ? ` · model:${formatShortHash(record.model_hash, 10)}`
+                        : ""}{" "}
+                      · {formatTimestampNs(record.ts_ns, true)}
                     </Text>
                   </View>
                 ) : null}
@@ -1169,9 +1412,9 @@ function PolicyReadOnlyTab({
     retry: 1,
   });
 
-  const handleOpenConsole = async () => {
+  const handleOpenConsole = async (target?: ConsoleDeepLinkTarget) => {
     try {
-      const targetUrl = buildConsoleDeepLink(webConsoleUrl);
+      const targetUrl = buildConsoleDeepLink(webConsoleUrl, target);
       await openWebConsoleUrl(targetUrl, { workspaceId, navigation });
     } catch (err) {
       toast.error(getErrorMessage(err, "打开 Web 控制台失败"));
@@ -1230,7 +1473,7 @@ function PolicyReadOnlyTab({
               icon="ExternalLink"
               label="打开完整控制台（策略编辑 / Diff）"
               onPress={() => {
-                void handleOpenConsole();
+                void handleOpenConsole({ panel: "panel1", tab: "policy" });
               }}
             />
           </View>
@@ -1241,7 +1484,7 @@ function PolicyReadOnlyTab({
               icon="Activity"
               label="打开 Web 控制台（进入 Panel 2）"
               onPress={() => {
-                void handleOpenConsole();
+                void handleOpenConsole({ panel: "panel2", tab: "exposure" });
               }}
             />
           </View>
@@ -1519,16 +1762,24 @@ function RuntimePanelCore({
     }
   }, [mode, agentMeta?.title, workspaceName, setTitle]);
 
-  const [selectedGrimselAgentId, setSelectedGrimselAgentId] = useState<string | null>(null);
+  const [selectedAgentIdentity, setSelectedAgentIdentity] = useState<{
+    readonly key: string;
+    readonly agentId: string;
+  } | null>(null);
+  const selectedAgentKey = selectedAgentIdentity?.key ?? null;
+  const selectedGrimselAgentId = selectedAgentIdentity?.agentId ?? null;
   const [confirmAction, setConfirmAction] = useState<null | {
-    action: "quarantine" | "reset";
+    action: "quarantine" | "unquarantine" | "reset" | "close_task";
     agentId: string;
+    taskId?: string;
   }>(null);
   const [quarantineReason, setQuarantineReason] = useState("Manual quarantine from Paseo");
 
   const getAgentOverview = useRpc(grimselGetAgentOverviewRpc);
   const quarantineAgent = useRpc(grimselQuarantineAgentRpc);
+  const unquarantineAgent = useRpc(grimselUnquarantineAgentRpc);
   const resetAgentRisk = useRpc(grimselResetAgentRiskRpc);
+  const closeTask = useRpc(grimselCloseTaskRpc);
 
   const dboxUrl =
     settings.status === "ready" && settings.values.dboxUrl.trim().length > 0
@@ -1568,15 +1819,17 @@ function RuntimePanelCore({
     if (mode === "agent") {
       return overview?.agent ?? null;
     }
-    if (selectedGrimselAgentId) {
-      return (
-        workspaceAgents.find((a) => a.agent_id === selectedGrimselAgentId) ??
-        overview?.agent ??
-        null
-      );
-    }
-    return overview?.agent ?? workspaceAgents[0] ?? null;
-  }, [mode, overview?.agent, selectedGrimselAgentId, workspaceAgents]);
+    return resolveFocusedWorkspaceAgent({
+      workspaceAgents,
+      selectedAgentKey,
+      fallbackAgent: overview?.agent ?? null,
+    });
+  }, [mode, overview?.agent, selectedAgentKey, workspaceAgents]);
+
+  const agentWideActionScope = useMemo(
+    () => describeAgentWideActionScope(focusedAgent, workspaceAgents),
+    [focusedAgent, workspaceAgents],
+  );
 
   const targetGrimselAgentId =
     focusedAgent?.agent_id ??
@@ -1625,16 +1878,41 @@ function RuntimePanelCore({
     },
   });
 
+  const unquarantineMutation = useMutation({
+    mutationFn: (agentIdToUnquarantine: string) =>
+      unquarantineAgent({ agentId: agentIdToUnquarantine }),
+    onSuccess: async () => {
+      setConfirmAction(null);
+      await invalidateGrimselQueries();
+      toast.show("已解除目标 Agent 的手动隔离", { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(getErrorMessage(err, "解除手动隔离失败"));
+    },
+  });
+
   const resetRiskMutation = useMutation({
     mutationFn: (agentIdToReset: string) =>
       resetAgentRisk({ agentId: agentIdToReset }),
     onSuccess: async () => {
       setConfirmAction(null);
       await invalidateGrimselQueries();
-      toast.show("已解除隔离并重置风险分", { variant: "success" });
+      toast.show("已重置目标 Agent 的委托风险分", { variant: "success" });
     },
     onError: (err) => {
-      toast.error(getErrorMessage(err, "重置风险状态失败"));
+      toast.error(getErrorMessage(err, "重置委托风险分失败"));
+    },
+  });
+
+  const closeTaskMutation = useMutation({
+    mutationFn: (taskIdToClose: string) => closeTask({ taskId: taskIdToClose }),
+    onSuccess: async () => {
+      setConfirmAction(null);
+      await invalidateGrimselQueries();
+      toast.show("已关闭超期任务并刷新受限状态", { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(getErrorMessage(err, "关闭任务失败"));
     },
   });
 
@@ -1666,7 +1944,22 @@ function RuntimePanelCore({
 
   const egress = computeEgressBudget(overview?.group);
   const health = overview?.health ?? null;
-  const isBusy = quarantineMutation.isPending || resetRiskMutation.isPending;
+  const isBusy =
+    quarantineMutation.isPending ||
+    unquarantineMutation.isPending ||
+    resetRiskMutation.isPending ||
+    closeTaskMutation.isPending;
+  const hasRestrictionsField = Array.isArray(focusedAgent?.restrictions);
+  const activeRestrictions = focusedAgent?.restrictions ?? [];
+  const hasAdminRestriction = hasRestrictionsField
+    ? activeRestrictions.some((r) => r.source === "admin")
+    : focusedAgent?.quarantined === true;
+  const hasDelegationRisk = hasRestrictionsField
+    ? activeRestrictions.some((r) => r.source === "delegation_risk")
+    : (focusedAgent?.risk ?? 0) > 0;
+  const taskTtlRestrictions = activeRestrictions.filter(
+    (r) => r.source === "task_ttl" && typeof r.scope === "string" && r.scope.length > 0,
+  );
   const pad = compact ? 12 : 16;
 
   if (overviewQuery.isLoading && !overview) {
@@ -1885,13 +2178,27 @@ function RuntimePanelCore({
           />
         ) : null}
 
-        {health?.storage_error ? (
+        {isHealthStorageError(health) ? (
           <AlertBanner
             theme={theme}
             tone="danger"
             icon="AlertTriangle"
             title="STORAGE ERROR 存储告警"
-            message={health.storage_error}
+            message={
+              getHealthErrorMessage(health) ??
+              "dbox-server 报告 storage_error，审计或状态持久化存储不可用。"
+            }
+          />
+        ) : health && !health.poisoned && isHealthUnhealthy(health) ? (
+          <AlertBanner
+            theme={theme}
+            tone="danger"
+            icon="AlertTriangle"
+            title={`控制面状态异常 (${health.status})`}
+            message={
+              getHealthErrorMessage(health) ??
+              `dbox-server 健康状态为 ${health.status}，请立即检查控制面日志。`
+            }
           />
         ) : null}
 
@@ -1916,13 +2223,13 @@ function RuntimePanelCore({
                   >
                     工作区受控 Agent ({workspaceAgents.length})
                   </Text>
-                  {selectedGrimselAgentId ? (
+                  {selectedAgentIdentity ? (
                     <ActionButton
                       theme={theme}
                       compact
                       tone="muted"
                       label="查看全组审计"
-                      onPress={() => setSelectedGrimselAgentId(null)}
+                      onPress={() => setSelectedAgentIdentity(null)}
                     />
                   ) : null}
                 </View>
@@ -1943,14 +2250,15 @@ function RuntimePanelCore({
                 ) : (
                   <View style={{ gap: 6 }}>
                     {workspaceAgents.map((item) => {
-                      const isSelected = focusedAgent?.agent_id === item.agent_id;
+                      const rowKey = buildAgentListKey(item);
+                      const isSelected = isAgentRowSelected(item, focusedAgent, selectedAgentKey);
                       const tCount = getTaintCount(item.taints);
                       return (
                         <Pressable
-                          key={item.agent_id}
+                          key={rowKey}
                           accessibilityRole="button"
                           onPress={() => {
-                            setSelectedGrimselAgentId(item.agent_id);
+                            setSelectedAgentIdentity({ key: rowKey, agentId: item.agent_id });
                             setConfirmAction(null);
                           }}
                           style={{
@@ -1972,18 +2280,31 @@ function RuntimePanelCore({
                               gap: 8,
                             }}
                           >
-                            <Text
-                              numberOfLines={1}
-                              style={{
-                                color: theme.colors.foreground,
-                                fontFamily: MONOSPACE_FONT,
-                                fontSize: fonts.code,
-                                fontWeight: "700",
-                                flex: 1,
-                              }}
-                            >
-                              {item.agent_id}
-                            </Text>
+                            <View style={{ flex: 1, gap: 2 }}>
+                              <Text
+                                numberOfLines={1}
+                                style={{
+                                  color: theme.colors.foreground,
+                                  fontFamily: MONOSPACE_FONT,
+                                  fontSize: fonts.code,
+                                  fontWeight: "700",
+                                }}
+                              >
+                                {item.agent_id}
+                              </Text>
+                              {item.instance_id ? (
+                                <Text
+                                  numberOfLines={1}
+                                  style={{
+                                    color: theme.colors.foregroundMuted,
+                                    fontFamily: MONOSPACE_FONT,
+                                    fontSize: fonts.code,
+                                  }}
+                                >
+                                  instance: {item.instance_id}
+                                </Text>
+                              ) : null}
+                            </View>
                             <StatusBadge
                               theme={theme}
                               showDot
@@ -2378,12 +2699,43 @@ function RuntimePanelCore({
                   />
                 </View>
 
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.sm }}>
+                  {agentWideActionScope?.scopeNotice ??
+                    `作用域：按 Agent ID (${targetGrimselAgentId}) 全局生效（隔离、解除隔离与风险重置作用于该主体而非单个进程实例）。`}
+                </Text>
+
+                {activeRestrictions.length > 0 ? (
+                  <View style={{ gap: 4 }}>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.sm }}>
+                      生效限制来源 ({activeRestrictions.length})
+                    </Text>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                      {activeRestrictions.map((r, idx) => (
+                        <StatusBadge
+                          key={`restriction-${r.source}-${r.scope ?? idx}`}
+                          theme={theme}
+                          tone={r.source === "delegation_risk" ? "warning" : "danger"}
+                          label={`${r.source}${r.scope ? `:${r.scope}` : ""}${
+                            r.expires_at_ns
+                              ? ` (至 ${formatTimestampNs(r.expires_at_ns)})`
+                              : ""
+                          }`}
+                        />
+                      ))}
+                    </View>
+                  </View>
+                ) : null}
+
                 {confirmAction && confirmAction.agentId === targetGrimselAgentId ? (
                   <View style={{ gap: 8 }}>
                     <Text style={{ color: theme.colors.foreground, fontSize: fonts.sm }}>
                       {confirmAction.action === "quarantine"
-                        ? `确认隔离 ${confirmAction.agentId}？隔离后该 Agent 所有受控操作将被立即拒绝。`
-                        : `确认解除 ${confirmAction.agentId} 的隔离并重置累计风险分？`}
+                        ? `确认手动隔离 ${confirmAction.agentId}？隔离后该 Agent 所有受控操作将被立即拒绝。`
+                        : confirmAction.action === "unquarantine"
+                          ? `确认解除 ${confirmAction.agentId} 的手动隔离？（DELETE /v1/agent/{id}/quarantine，不影响任务超期或委托风险）`
+                          : confirmAction.action === "close_task"
+                            ? `确认关闭超期任务 ${confirmAction.taskId ?? ""}？（POST /v1/task/{task_id}/close）`
+                            : `确认重置 ${confirmAction.agentId} 的委托风险分？（POST /v1/agent/{id}/risk/reset，不会解除手动隔离）`}
                     </Text>
 
                     {confirmAction.action === "quarantine" ? (
@@ -2410,19 +2762,39 @@ function RuntimePanelCore({
                         <ActionButton
                           theme={theme}
                           solid
-                          tone={confirmAction.action === "quarantine" ? "danger" : "success"}
-                          icon={confirmAction.action === "quarantine" ? "Lock" : "Unlock"}
+                          tone={
+                            confirmAction.action === "quarantine"
+                              ? "danger"
+                              : confirmAction.action === "reset"
+                                ? "warning"
+                                : "success"
+                          }
+                          icon={
+                            confirmAction.action === "quarantine"
+                              ? "Lock"
+                              : confirmAction.action === "reset"
+                                ? "RefreshCw"
+                                : "Unlock"
+                          }
                           label={
                             isBusy
                               ? "执行中..."
                               : confirmAction.action === "quarantine"
-                                ? "确认隔离"
-                                : "确认解封并重置"
+                                ? "确认手动隔离"
+                                : confirmAction.action === "unquarantine"
+                                  ? "确认解除手动隔离"
+                                  : confirmAction.action === "close_task"
+                                    ? "确认关闭任务"
+                                    : "确认重置风险分"
                           }
                           disabled={isBusy}
                           onPress={() => {
                             if (confirmAction.action === "quarantine") {
                               quarantineMutation.mutate(confirmAction.agentId);
+                            } else if (confirmAction.action === "unquarantine") {
+                              unquarantineMutation.mutate(confirmAction.agentId);
+                            } else if (confirmAction.action === "close_task" && confirmAction.taskId) {
+                              closeTaskMutation.mutate(confirmAction.taskId);
                             } else {
                               resetRiskMutation.mutate(confirmAction.agentId);
                             }
@@ -2442,16 +2814,17 @@ function RuntimePanelCore({
                   <View
                     style={{
                       flexDirection: compact ? "column" : "row",
+                      flexWrap: "wrap",
                       gap: 8,
                     }}
                   >
-                    {!focusedAgent?.quarantined ? (
+                    {!hasAdminRestriction ? (
                       <View style={{ flex: 1 }}>
                         <ActionButton
                           theme={theme}
                           tone="danger"
                           icon="Lock"
-                          label="隔离该 Agent"
+                          label="手动隔离该 Agent"
                           disabled={!overview?.reachable || isBusy}
                           onPress={() =>
                             setConfirmAction({
@@ -2461,14 +2834,30 @@ function RuntimePanelCore({
                           }
                         />
                       </View>
-                    ) : null}
-                    {(focusedAgent?.quarantined || (focusedAgent?.risk ?? 0) > 0) ? (
+                    ) : (
                       <View style={{ flex: 1 }}>
                         <ActionButton
                           theme={theme}
                           tone="success"
                           icon="Unlock"
-                          label={focusedAgent?.quarantined ? "解封并重置风险" : "重置风险分"}
+                          label="解除手动隔离"
+                          disabled={!overview?.reachable || isBusy}
+                          onPress={() =>
+                            setConfirmAction({
+                              action: "unquarantine",
+                              agentId: targetGrimselAgentId,
+                            })
+                          }
+                        />
+                      </View>
+                    )}
+                    {hasDelegationRisk ? (
+                      <View style={{ flex: 1 }}>
+                        <ActionButton
+                          theme={theme}
+                          tone="warning"
+                          icon="RefreshCw"
+                          label="重置委托风险分"
                           disabled={!overview?.reachable || isBusy}
                           onPress={() =>
                             setConfirmAction({
@@ -2479,6 +2868,24 @@ function RuntimePanelCore({
                         />
                       </View>
                     ) : null}
+                    {taskTtlRestrictions.map((r) => (
+                      <View key={`close-task-${r.scope}`} style={{ flex: 1 }}>
+                        <ActionButton
+                          theme={theme}
+                          tone="accent"
+                          icon="CheckCircle"
+                          label={`关闭超期任务 (${r.scope})`}
+                          disabled={!overview?.reachable || isBusy}
+                          onPress={() =>
+                            setConfirmAction({
+                              action: "close_task",
+                              agentId: targetGrimselAgentId,
+                              taskId: r.scope ?? undefined,
+                            })
+                          }
+                        />
+                      </View>
+                    ))}
                   </View>
                 )}
               </Card>
@@ -2496,6 +2903,7 @@ function RuntimePanelCore({
                 ? targetGrimselAgentId
                 : selectedGrimselAgentId ?? undefined
             }
+            defaultRequesterAgentId={focusedAgent?.agent_id ?? targetGrimselAgentId}
             groupId={targetGroupId}
             showAgentColumn={mode === "workspace" && !selectedGrimselAgentId}
           />

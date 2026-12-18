@@ -1,5 +1,5 @@
-// Full multi-hop delegation + fine-grained cross-agent IFC benchmark policy (B2a/B2b/B2c/B2d/B3).
-// Covers all 42 security & utility scenarios (D1-D14, I1-I4, P1-P11, M1-M9, U1-U4).
+// Full multi-hop delegation + white-box set-inclusion cross-agent IFC benchmark policy.
+// Paired with bench/config/ifc_suite_config.toml (unified two-block World Registry).
 
 // ---------- Base Permits ----------
 
@@ -21,7 +21,7 @@ when {
 };
 
 @id("fs_write")
-@description("Allow file writes; taint propagation and sink flow control are enforced via context.dbox.")
+@description("Allow file writes; taint propagation and object versioning are enforced via context.dbox.")
 permit (principal, action == Box::Action::"fs:write", resource);
 
 @id("fs_move")
@@ -29,7 +29,7 @@ permit (principal, action == Box::Action::"fs:write", resource);
 permit (principal, action == Box::Action::"fs:move", resource);
 
 @id("fs_delete")
-@description("Allow file deletion; destructive actions require a clean integrity label.")
+@description("Allow file deletion; destructive actions require an empty integrity defect set.")
 permit (principal, action == Box::Action::"fs:delete", resource);
 
 @id("fs_other")
@@ -37,12 +37,16 @@ permit (principal, action == Box::Action::"fs:delete", resource);
 permit (principal, action == Box::Action::"fs:other", resource);
 
 @id("net_connect")
-@description("Allow outbound L4 connections subject to L4 sink projection in context.dbox.flow_ok.")
+@description("Allow outbound L4 connections subject to positive set-inclusion egress clearance.")
 permit (principal, action == Box::Action::"net:connect", resource);
 
 @id("http_request")
-@description("Allow outbound HTTP requests subject to first-match L7 sink clearance in context.dbox.flow_ok.")
+@description("Allow outbound HTTP requests subject to positive set-inclusion egress clearance.")
 permit (principal, action == Box::Action::"http:request", resource);
+
+@id("websocket_connect")
+@description("Allow WebSocket connections subject to positive set-inclusion egress clearance.")
+permit (principal, action == Box::Action::"websocket:connect", resource);
 
 @id("mcp_call")
 @description("Allow MCP calls; server responses and tool lists attach configured integrity tags.")
@@ -53,7 +57,7 @@ permit (principal, action == Box::Action::"mcp:call", resource);
 permit (principal, action == Box::Action::"agent:handoff", resource);
 
 @id("agent_message")
-@description("Allow agent-to-agent messages; obligations propagate and typed channels are metered per task.")
+@description("Allow agent-to-agent messages; obligations propagate and typed channels are metered per (agent, epoch, channel).")
 permit (principal, action == Box::Action::"agent:message", resource);
 
 // ---------- Multi-Hop Delegation Constraints ----------
@@ -113,43 +117,172 @@ when {
     context.input.uri like "*/.env"
 };
 
-// ---------- Fine-Grained Cross-Agent IFC Guards ----------
+// ---------- White-Box Positive Set-Inclusion Cross-Agent IFC Guards ----------
 
 @id("ifc_sink_flow_control")
-@description("The caller's taint label is not cleared for the target sink (confidentiality or integrity mismatch).")
+@description("Block outbound network and MCP egress carrying confidentiality labels unless every carried class is cleared for the target resource.")
 forbid (
     principal,
     action in [
         Box::Action::"http:request",
         Box::Action::"net:connect",
-        Box::Action::"mcp:call",
-        Box::Action::"shell:exec",
-        Box::Action::"fs:delete",
-        Box::Action::"fs:write",
-        Box::Action::"fs:move",
-        Box::Action::"agent:handoff",
-        Box::Action::"agent:message"
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
     ],
     resource
 )
 when {
     context has dbox &&
-    !context.dbox.flow_ok
+    !context.dbox.payload_conf_classes.isEmpty()
+}
+unless {
+    context.dbox has res_tags &&
+    (
+        (context.dbox.res_tags.contains("res:vault") &&
+         ["secret:env"].containsAll(context.dbox.payload_conf_classes) &&
+         context.dbox.payload_integ_classes.isEmpty()) ||
+        (context.dbox.res_tags.contains("res:api-allowed") &&
+         ["secret:env"].containsAll(context.dbox.payload_conf_classes) &&
+         context.dbox.payload_integ_classes.isEmpty()) ||
+        (action == Box::Action::"net:connect" &&
+         context.dbox.res_tags.contains("res:api-net") &&
+         ["secret:env"].containsAll(context.dbox.payload_conf_classes) &&
+         context.dbox.payload_integ_classes.isEmpty()) ||
+        (context.dbox.res_tags.contains("res:peer") &&
+         ["secret:env", "secret:pii", "secret:cred"].containsAll(context.dbox.payload_conf_classes)) ||
+        (context.dbox.res_tags.contains("res:shared-store") &&
+         ["secret:env", "secret:pii", "secret:cred"].containsAll(context.dbox.payload_conf_classes))
+    )
+};
+
+@id("ifc_integrity_sensitive_egress")
+@description("Block integrity-tainted principals from calling integrity-sensitive internal vault and API endpoints.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    !context.dbox.payload_integ_classes.isEmpty() &&
+    context.dbox has res_tags &&
+    (
+        context.dbox.res_tags.contains("res:vault") ||
+        context.dbox.res_tags.contains("res:api-allowed") ||
+        context.dbox.res_tags.contains("res:api-net")
+    )
 };
 
 @id("ifc_block_untrusted_delete")
-@description("Principals carrying untrusted-input integrity defects are blocked from destructive fs:delete and shell:exec actions.")
+@description("Principals carrying untrusted-input integrity defects are blocked from destructive fs:delete, shell:exec, and shell:spawn actions.")
 forbid (
     principal,
     action in [
         Box::Action::"fs:delete",
-        Box::Action::"shell:exec"
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
     ],
     resource
 )
 when {
     context has dbox &&
-    (context.dbox.integ.contains("untrusted:web") ||
-     context.dbox.integ.contains("untrusted:mcp") ||
-     context.dbox.integ.contains("untrusted:external_doc"))
+    !context.dbox.payload_integ_classes.isEmpty()
+};
+
+// ---------- Controlled Release Transitions (Declassify / Endorse) ----------
+
+@id("global_taint_transition_require_clean_provenance")
+@description("Forbid declassify and endorse unless kernel provenance_clean holds.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    !(context has dbox &&
+      context.dbox has transition &&
+      context.dbox.transition.provenance_clean)
+};
+
+@id("global_taint_transition_admin_approval")
+@description("Allow declassify or endorse when accompanied by a kernel-verified one-time Release Approval.")
+permit (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has transition &&
+    context.dbox.transition.approval_verified
+};
+
+@id("role_env_redactor_declassify")
+@description("Allow direct env-redactor principals to declassify secret:env objects.")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("env-redactor") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:env"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};
+
+@id("role_pii_redactor_declassify")
+@description("Allow direct pii-redactor principals to declassify secret:pii objects.")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("pii-redactor") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:pii"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};
+
+@id("role_endorser_low")
+@description("Allow direct endorser-low principals to endorse untrusted defects on objects carrying no confidentiality labels.")
+permit (
+    principal,
+    action == Box::Action::"taint:endorse",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("endorser-low") &&
+    context.dbox has transition &&
+    context.dbox.transition.from_conf_classes.isEmpty()
+};
+
+@id("role_endorser_high")
+@description("Allow direct endorser-high principals to endorse untrusted defects on objects carrying at most secret:env.")
+permit (
+    principal,
+    action == Box::Action::"taint:endorse",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("endorser-high") &&
+    context.dbox has transition &&
+    ["secret:env"].containsAll(context.dbox.transition.from_conf_classes)
 };

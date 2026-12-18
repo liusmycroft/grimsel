@@ -29,6 +29,15 @@ fn main() {
         .to_path_buf();
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
 
+    // Watch default deployment assets embedded by src/paths.rs.
+    let deploy_server_dir = repo_root.join("deploy").join("dbox-server");
+    for rel in ["registry.toml", "redactor.example.toml", "policies"] {
+        let p = deploy_server_dir.join(rel);
+        if p.exists() {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
+    }
+
     let require_all = env_flag("GRIMSEL_REQUIRE_EMBEDDED_ALL");
     let require_runtime = require_all || env_flag("GRIMSEL_REQUIRE_EMBEDDED_RUNTIME");
 

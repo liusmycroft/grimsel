@@ -7,6 +7,7 @@ import {
   type ProtectionState,
   type TaintStateResponse,
   grimselAuditStreamSub,
+  grimselCloseTaskRpc,
   grimselGetAgentOverviewRpc,
   grimselGetConfigStatusRpc,
   grimselGetPoliciesRpc,
@@ -17,6 +18,7 @@ import {
   grimselQueryAuditRpc,
   grimselResetAgentRiskRpc,
   grimselSetAdminTokenRpc,
+  grimselUnquarantineAgentRpc,
 } from "../shared/contracts";
 import {
   buildGrimselAgentId,
@@ -25,6 +27,11 @@ import {
   isManagedGrimselProvider,
   normalizeBaseUrl,
 } from "../shared/identity";
+import {
+  getHealthErrorMessage,
+  isHealthStorageError,
+  isHealthUnhealthy,
+} from "../shared/pillState";
 import { inspectWrapperPath } from "./hooks";
 import type { LaunchStateTracker } from "./launchState";
 import { inspectAllManagedProviders } from "./providers";
@@ -117,13 +124,19 @@ export function deriveProtectionState(
     if (input.health?.poisoned) {
       return {
         state: "degraded",
-        reason: input.health.storage_error ?? "Grimsel is in POISONED state",
+        reason: getHealthErrorMessage(input.health) ?? "Grimsel is in POISONED state",
       };
     }
-    if (input.health?.storage_error) {
+    if (isHealthStorageError(input.health)) {
       return {
         state: "degraded",
-        reason: input.health.storage_error,
+        reason: getHealthErrorMessage(input.health) ?? "Grimsel reported storage_error",
+      };
+    }
+    if (isHealthUnhealthy(input.health)) {
+      return {
+        state: "degraded",
+        reason: getHealthErrorMessage(input.health) ?? "Grimsel health status is not ok",
       };
     }
     if (agent.status !== "online") {
@@ -175,14 +188,21 @@ export function deriveProtectionState(
   if (input.health?.poisoned) {
     return {
       state: "degraded",
-      reason: input.health.storage_error ?? "Grimsel is in POISONED state",
+      reason: getHealthErrorMessage(input.health) ?? "Grimsel is in POISONED state",
     };
   }
 
-  if (input.health?.storage_error) {
+  if (isHealthStorageError(input.health)) {
     return {
       state: "degraded",
-      reason: input.health.storage_error,
+      reason: getHealthErrorMessage(input.health) ?? "Grimsel reported storage_error",
+    };
+  }
+
+  if (isHealthUnhealthy(input.health)) {
+    return {
+      state: "degraded",
+      reason: getHealthErrorMessage(input.health) ?? "Grimsel health status is not ok",
     };
   }
 
@@ -303,10 +323,8 @@ export function registerRpcHandlers(
     }
 
     let error: string | null = authError;
-    if (!error && health.poisoned) {
-      error = health.storage_error ?? "dbox-server authorizer is poisoned";
-    } else if (!error && health.storage_error) {
-      error = health.storage_error;
+    if (!error && isHealthUnhealthy(health)) {
+      error = getHealthErrorMessage(health);
     }
 
     return {
@@ -703,10 +721,28 @@ export function registerRpcHandlers(
     }
   });
 
+  server.handle(grimselUnquarantineAgentRpc, async (input) => {
+    const { client, adminToken } = await buildClientFromSettings();
+    try {
+      return await client.unquarantineAgent(input.agentId);
+    } catch (err) {
+      throw new Error(formatSafeError(err, adminToken ? [adminToken] : []));
+    }
+  });
+
   server.handle(grimselResetAgentRiskRpc, async (input) => {
     const { client, adminToken } = await buildClientFromSettings();
     try {
       return await client.resetAgentRisk(input.agentId);
+    } catch (err) {
+      throw new Error(formatSafeError(err, adminToken ? [adminToken] : []));
+    }
+  });
+
+  server.handle(grimselCloseTaskRpc, async (input) => {
+    const { client, adminToken } = await buildClientFromSettings();
+    try {
+      return await client.closeTask(input.taskId);
     } catch (err) {
       throw new Error(formatSafeError(err, adminToken ? [adminToken] : []));
     }
@@ -721,6 +757,9 @@ export function registerRpcHandlers(
         toLabel: input.toLabel,
         ttlSecs: input.ttlSecs,
         requester: input.requester,
+        action: input.action,
+        workspaceId: input.workspaceId,
+        objectVersion: input.objectVersion,
       });
     } catch (err) {
       throw new Error(formatSafeError(err, adminToken ? [adminToken] : []));

@@ -13,16 +13,17 @@ describe('OpenHands Host Adapter security & context binding', () => {
     vi.restoreAllMocks();
   });
 
-  it('parses valid query parameters, ignores URL admin_token, and blocks javascript: URLs', () => {
+  it('parses valid query parameters, ignores URL admin_key and admin_token, and blocks javascript: URLs', () => {
     const state = resolveOpenHandsContext(
-      '?conversation_id=oh-conv-88&grimsel_url=javascript:alert(1)&admin_token=leaked-in-url&panel=panel2&mock=true&embedded=true',
+      '?conversation_id=oh-conv-88&grimsel_url=javascript:alert(1)&admin_key=leaked-key&admin_token=leaked-in-url&panel=panel2&mock=true&embedded=true',
     );
     expect(state.conversationId).toBe('oh-conv-88');
     // Dangerous javascript: URL is rejected and falls back cleanly to embedded default http://127.0.0.1:8000
     expect(state.grimselUrl).toBe('http://127.0.0.1:8000');
     expect(state.dboxBaseUrl).toBe('http://127.0.0.1:8000/api/dbox');
     expect(state.analyzerBaseUrl).toBe('http://127.0.0.1:8000/api/analyzer');
-    // Security: URL ?admin_token= MUST be ignored
+    // Security: URL ?admin_key= and ?admin_token= MUST be ignored
+    expect(state.adminKey).toBeUndefined();
     expect(state.adminToken).toBeUndefined();
     expect(state.initialPanel).toBe('panel2');
     expect(state.defaultMock).toBe(true);
@@ -40,13 +41,15 @@ describe('OpenHands Host Adapter security & context binding', () => {
     expect(state.analyzerBaseUrl).toBe('http://127.0.0.1:8000/api/analyzer');
   });
 
-  it('reads bridge settings including hostOrigin and adminToken from window.__OPENHANDS_CANVAS__', () => {
+  it('reads bridge settings including hostOrigin and adminKey (with legacy adminToken fallback) from window.__OPENHANDS_CANVAS__', () => {
+    const bridgeAdminKey = ['grk', 'adm', 'bridge_secret'].join('_');
     window.__OPENHANDS_CANVAS__ = {
       conversationId: 'oh-conv-91',
       hostOrigin: 'https://app.openhands.internal',
       settings: {
         grimselUrl: 'https://grimsel.internal:8000/',
-        adminToken: 'secret-admin-tok',
+        adminKey: bridgeAdminKey,
+        adminToken: 'legacy-admin-tok',
         analyzerApiToken: 'secret-analyzer-tok',
         useMock: false,
       },
@@ -55,7 +58,8 @@ describe('OpenHands Host Adapter security & context binding', () => {
     expect(state.conversationId).toBe('oh-conv-91');
     expect(state.dboxBaseUrl).toBe('https://grimsel.internal:8000/api/dbox');
     expect(state.analyzerBaseUrl).toBe('https://grimsel.internal:8000/api/analyzer');
-    expect(state.adminToken).toBe('secret-admin-tok');
+    expect(state.adminKey).toBe(bridgeAdminKey);
+    expect(state.adminToken).toBe(bridgeAdminKey);
     expect(state.analyzerApiToken).toBe('secret-analyzer-tok');
     expect(state.trustedHostOrigin).toBe('https://app.openhands.internal');
     expect(state.embedded).toBe(true);
@@ -114,6 +118,7 @@ describe('OpenHands Host Adapter security & context binding', () => {
       grimselUrl: 'https://10.0.0.12:8000',
       dboxBaseUrl: 'https://10.0.0.12:8000/api/dbox',
       analyzerBaseUrl: 'https://10.0.0.12:8000/api/analyzer',
+      adminKey: '',
       adminToken: '',
       analyzerApiToken: '',
       defaultMock: true,

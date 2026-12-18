@@ -5,7 +5,9 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::credentials::ensure_credentials;
+use crate::credentials::{
+    ENV_DBOX_ADMIN_TOKEN, ENV_GRIMSEL_ADMIN_KEY, ENV_GRIMSEL_ADMIN_TOKEN, load_admin_key,
+};
 use crate::embedded::{
     EMBEDDED_RUNTIME_TAR_GZ, extract_tar_gz_bytes, materialize_embedded_paseo_plugin,
 };
@@ -26,6 +28,7 @@ pub const PAIRING_SCHEMA_VERSION: u32 = 1;
 #[derive(Debug, Clone)]
 pub struct PaseoInstallOptions {
     pub grimsel_url: Option<String>,
+    pub admin_key: Option<String>,
     pub grimsel_port: u16,
     pub gateway_port: u16,
     pub analyzer_port: u16,
@@ -41,6 +44,7 @@ impl Default for PaseoInstallOptions {
     fn default() -> Self {
         Self {
             grimsel_url: None,
+            admin_key: None,
             grimsel_port: 8080,
             gateway_port: 8000,
             analyzer_port: 8081,
@@ -62,6 +66,8 @@ pub struct PaseoPairingFile {
     pub dbox_url: String,
     #[serde(rename = "webConsoleUrl")]
     pub web_console_url: String,
+    #[serde(rename = "adminKey", default, skip_serializing_if = "Option::is_none")]
+    pub admin_key: Option<String>,
     #[serde(rename = "adminToken")]
     pub admin_token: String,
     #[serde(rename = "runtimeManifestPath")]
@@ -558,10 +564,42 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 /// Writes `~/.grimsel/paseo-pairing.json` atomically with `0600` permissions.
 pub fn write_paseo_pairing(layout: &HomeLayout, pairing: &PaseoPairingFile) -> Result<PathBuf> {
     layout.ensure_root()?;
-    let path = layout.paseo_pairing_path();
+    write_paseo_pairing_at(&layout.paseo_pairing_path(), pairing)
+}
+
+/// Writes a Paseo pairing file atomically to `path` with `0600` permissions.
+pub fn write_paseo_pairing_at(path: &Path, pairing: &PaseoPairingFile) -> Result<PathBuf> {
     let data = serde_json::to_vec_pretty(pairing)?;
-    write_atomic(&path, &data, Some(0o600))?;
-    Ok(path)
+    write_atomic(path, &data, Some(0o600))?;
+    Ok(path.to_path_buf())
+}
+
+/// Loads an existing Paseo pairing file from `path`, returning `Ok(None)` if absent.
+pub fn load_paseo_pairing(path: &Path) -> Result<Option<PaseoPairingFile>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path)?;
+    let pairing: PaseoPairingFile = serde_json::from_str(&raw).map_err(|err| {
+        CliError::Validation(format!(
+            "failed to parse Paseo pairing file {}: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(pairing))
+}
+
+fn resolve_external_admin_key(cli_admin_key: Option<&str>, layout: &HomeLayout) -> Option<String> {
+    let clean = |v: Option<&str>| {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    clean(cli_admin_key)
+        .or_else(|| clean(std::env::var(ENV_GRIMSEL_ADMIN_KEY).ok().as_deref()))
+        .or_else(|| clean(std::env::var(ENV_GRIMSEL_ADMIN_TOKEN).ok().as_deref()))
+        .or_else(|| clean(std::env::var(ENV_DBOX_ADMIN_TOKEN).ok().as_deref()))
+        .or_else(|| load_admin_key(layout))
 }
 
 /// Turnkey `grimsel paseo` installer.
@@ -576,7 +614,7 @@ pub fn run_paseo_install(
     let (paseo_version, _semver) = check_paseo_cli(runner)?;
 
     let mut state = OwnershipState::load(layout)?;
-    let (grimsel_state, creds) = if let Some(ref custom_grimsel_url) = opts.grimsel_url {
+    let (grimsel_state, external_admin_key) = if let Some(ref custom_grimsel_url) = opts.grimsel_url {
         let dbox_url = custom_grimsel_url.trim().trim_end_matches('/').to_string();
         let web_console_url = format!("http://127.0.0.1:{}", opts.gateway_port);
         if !opts.dry_run && !check_health_once(client, &format!("{dbox_url}/v1/health")) {
@@ -584,7 +622,36 @@ pub fn run_paseo_install(
                 "specified Grimsel URL {dbox_url}/v1/health is not healthy"
             )));
         }
-        let creds = ensure_credentials(layout)?;
+        // Never fabricate a random admin key for an external Grimsel server; resolve from
+        // CLI `--admin-key`, env vars, or an already-existing local credentials file.
+        let resolved_key = resolve_external_admin_key(opts.admin_key.as_deref(), layout);
+        if !opts.dry_run {
+            let Some(ref key) = resolved_key else {
+                return Err(CliError::Preflight(format!(
+                    "managed pairing against external Grimsel server {dbox_url} requires a valid Admin Key; pass --admin-key <KEY> or set {ENV_GRIMSEL_ADMIN_KEY} (refusing to write a keyless pairing file)"
+                )));
+            };
+            match client.get(&format!("{dbox_url}/v1/keys"), Some(key.as_str())) {
+                Ok(resp) if resp.is_success() => {}
+                Ok(resp) if matches!(resp.status, 401 | 403) => {
+                    return Err(CliError::Preflight(format!(
+                        "external Grimsel server at {dbox_url} rejected the supplied Admin Key (HTTP {}); pass a valid --admin-key <KEY> or set {ENV_GRIMSEL_ADMIN_KEY}",
+                        resp.status
+                    )));
+                }
+                Ok(resp) => {
+                    return Err(CliError::Preflight(format!(
+                        "managed pairing preflight against {dbox_url}/v1/keys failed with HTTP {}; refusing to save an unverified pairing file",
+                        resp.status
+                    )));
+                }
+                Err(err) => {
+                    return Err(CliError::Preflight(format!(
+                        "managed pairing preflight against {dbox_url}/v1/keys failed ({err}); refusing to save an unverified pairing file"
+                    )));
+                }
+            }
+        }
         let ts = GrimselState {
             managed_by_stack: "external".to_string(),
             compose_file: None,
@@ -600,9 +667,9 @@ pub fn run_paseo_install(
         if state.grimsel.is_none() {
             state.grimsel = Some(ts.clone());
         }
-        (ts, creds)
+        (ts, resolved_key)
     } else {
-        ensure_grimsel_running(
+        let (ts, creds) = ensure_grimsel_running(
             layout,
             runner,
             client,
@@ -616,7 +683,8 @@ pub fn run_paseo_install(
                 dry_run: opts.dry_run,
                 health_wait: &opts.health_wait,
             },
-        )?
+        )?;
+        (ts, Some(creds.admin_key().to_string()))
     };
 
     if opts.dry_run {
@@ -644,7 +712,8 @@ pub fn run_paseo_install(
         schema_version: PAIRING_SCHEMA_VERSION,
         dbox_url: grimsel_state.dbox_url.clone(),
         web_console_url: grimsel_state.gateway_url.clone(),
-        admin_token: creds.admin_token.clone(),
+        admin_key: external_admin_key.clone(),
+        admin_token: external_admin_key.unwrap_or_default(),
         runtime_manifest_path: runtime.manifest_path.to_string_lossy().into_owned(),
         wrapper_path: runtime.wrapper_path.to_string_lossy().into_owned(),
     };

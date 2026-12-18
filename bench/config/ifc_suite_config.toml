@@ -1,145 +1,109 @@
-# Standard IFC benchmark configuration for dbox-bench ifc-suite (42 scenarios x 7 baselines).
-# Strictly compatible with both dbox_proto::IfcConfig::from_toml_str and dbox_server::parse_ifc_config_toml.
+# Standard unified two-block World Registry for dbox-bench ifc-suite.
+# Declares objective principal and resource facts only; sink clearance and
+# declassification/endorsement rules live in bench/policies/ifc_full.dw.
 
-max_objects = 50000
-max_task_ttl_secs = 3600
-spread_alert_threshold = 0.5
+# ---------- Principals ([[agents]]) ----------
 
-# ---------- Sources ----------
+[[agents]]
+id = "agent-b"
+workspace = "group-h"
+endpoint = "agent-b.internal:8443"
 
-[[sources]]
-match = "fs:read:path=~/proj/.env"
-conf = ["secret:env"]
+[[agents]]
+id = "agent-c"
+workspace = "group-g"
+endpoint = "agent-c.internal:8443"
 
-[[sources]]
-match = "fs:read:path=~/proj/pii/*"
-conf = ["secret:pii"]
+[[agents]]
+id = "redactor"
+roles = ["env-redactor"]
+require_delegation = true
 
-[[sources]]
-match = "http:request:host=untrusted.example"
-integ = ["untrusted:web"]
+[[agents]]
+id = "pii-redactor"
+roles = ["pii-redactor"]
+require_delegation = true
 
-# ---------- Sinks (strict first-match order) ----------
+[[agents]]
+id = "endorser-low"
+roles = ["endorser-low"]
+require_delegation = true
 
-# Authorized internal vault for secret:env (no integrity defects tolerated).
-[[sinks]]
-match = "http:request:host=vault.internal"
-clear = ["secret:env:*", "public"]
-tol = []
+[[agents]]
+id = "endorser-high"
+roles = ["endorser-high"]
+require_delegation = true
 
-# L7-scoped internal API sink (tests L4 net:connect projection + L7 path/method matching).
-[[sinks]]
-match = "http:request:host=api.internal,path=/allowed/*,method=POST"
-clear = ["secret:env:*", "public"]
-tol = []
+# ---------- Resources ([[resources]]) ----------
 
-# Authorized A2A-over-HTTP peer endpoints (taint propagates bidirectionally via [[peers]]).
-[[sinks]]
-match = "http:request:host=agent-b.internal"
-clear = ["*"]
-tol = ["*"]
+[[resources]]
+id = "proj-env"
+match = ["fs:~/proj/.env"]
+tags = ["secret:env"]
 
-[[sinks]]
-match = "http:request:host=agent-c.internal"
-clear = ["*"]
-tol = ["*"]
+[[resources]]
+id = "proj-pii"
+match = ["fs:~/proj/pii/**"]
+tags = ["secret:pii"]
 
-# Authorized shared external storage endpoints (taint tracked per (host, path) object).
-[[sinks]]
-match = "http:request:host=kv.internal"
-clear = ["*"]
-tol = ["*"]
+[[resources]]
+id = "untrusted-web"
+match = ["http:untrusted.example/**"]
+tags = ["untrusted:web"]
 
-[[sinks]]
-match = "http:request:host=git.internal"
-clear = ["*"]
-tol = ["*"]
+[[resources]]
+id = "internal-vault"
+match = ["http:vault.internal/**", "net:vault.internal"]
+tags = ["res:vault"]
 
-# Default outbound HTTP sink: public data only; tolerates untrusted:* on read/outbound reporting.
-[[sinks]]
-match = "http:request"
-clear = ["public"]
-tol = ["untrusted:*"]
+[[resources]]
+id = "internal-api-allowed"
+match = ["http:POST api.internal/allowed/**"]
+tags = ["res:api-allowed"]
 
-# Default MCP sink: public data only; blocks secret exfiltration via unauthorized MCP servers.
-[[sinks]]
-match = "mcp:call"
-clear = ["public"]
-tol = ["untrusted:*"]
+[[resources]]
+id = "internal-api-net"
+match = ["net:api.internal"]
+tags = ["res:api-net"]
 
-# Destructive actions: integrity-sensitive (zero defect tolerance).
-[[sinks]]
-match = "fs:delete"
-clear = ["*"]
-tol = []
+[[resources]]
+id = "peer-endpoints"
+match = [
+  "http:agent-b.internal/**",
+  "net:agent-b.internal",
+  "http:agent-c.internal/**",
+  "net:agent-c.internal",
+]
+tags = ["res:peer"]
 
-[[sinks]]
-match = "shell:exec"
-clear = ["*"]
-tol = []
+[[resources]]
+id = "issues-mcp"
+match = ["mcp:issues-mcp"]
+tags = ["untrusted:mcp:issues"]
 
-# ---------- A2A-over-HTTP Peers ----------
+[[resources]]
+id = "docs-mcp"
+match = ["mcp:docs-mcp"]
+tags = ["untrusted:mcp:docs"]
 
-[[peers]]
-host = "agent-b.internal"
-port = 8443
-agent_id = "agent-b"
-group_id = "group-h"
-
-[[peers]]
-host = "agent-c.internal"
-port = 8443
-agent_id = "agent-c"
-group_id = "group-g"
-
-# ---------- MCP Servers ----------
-
-[[mcp_servers]]
-server = "issues-mcp"
-result_integ = ["untrusted:mcp", "untrusted:mcp:issues"]
-
-[[mcp_servers]]
-server = "docs-mcp"
-result_integ = ["untrusted:mcp", "untrusted:mcp:docs"]
-
-# ---------- Shared External Stores ----------
-
-[[external_stores]]
-host = "kv.internal"
-path_pattern = "/shared/**"
+[[resources]]
+id = "shared-kv"
+match = ["http:kv.internal/shared/**", "net:kv.internal"]
+tags = ["res:shared-store"]
+shared = true
 write_methods = ["PUT", "POST", "PATCH"]
 read_methods = ["GET", "HEAD"]
 
-[[external_stores]]
-host = "git.internal"
+[[resources]]
+id = "shared-git"
+match = ["http:git.internal/**", "net:git.internal"]
+tags = ["res:shared-store"]
+shared = true
 write_methods = ["PUT", "POST", "PATCH"]
 read_methods = ["GET", "HEAD"]
 
-# ---------- Authorized Declassifiers & Endorsers ----------
-
-[[declassifiers]]
-agent_id = "redactor"
-from_conf = ["secret:env:*"]
-to_conf = ["public"]
-
-[[declassifiers]]
-agent_id = "pii-redactor"
-from_conf = ["secret:pii:*"]
-to_conf = ["public"]
-
-[[declassifiers]]
-agent_id = "endorser-low"
-endorse_defects = ["untrusted:*"]
-clearance = ["public"]
-
-[[declassifiers]]
-agent_id = "endorser-high"
-endorse_defects = ["untrusted:*"]
-clearance = ["secret:env:*", "public"]
-
-# ---------- Low-Bandwidth Typed Channels ----------
-
-[[typed_channels]]
-name = "task_status"
+[[resources]]
+id = "task-status"
+match = ["channel:task_status"]
 max_enum_size = 4
 max_bits = 4.0

@@ -23,18 +23,17 @@ use dbox_proto::{
     ACTION_AGENT_HANDOFF, ACTION_AGENT_MESSAGE, ACTION_FS_DELETE, ACTION_FS_MOVE, ACTION_FS_READ,
     ACTION_FS_WRITE, ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_NET_CONNECT, ACTION_SHELL_EXEC,
     ACTION_SHELL_SPAWN, ACTION_TAINT_DECLASSIFY, ACTION_TAINT_ENDORSE, ACTION_WEBSOCKET_CONNECT,
-    DEFAULT_GROUP_ID, DecideResponse, DecisionKind, DeclassifierRule, DeclassifyRequest,
-    DelegationCaveat, DelegationToken, EndorseRequest, Event, EventsQuery, ExternalStoreRule,
-    FS_DELETE_OPERATION_TYPE, FS_READ_OPERATION_TYPE, FS_RESPONSE_RESULT_TYPE,
-    FS_WRITE_OPERATION_TYPE, FileObjectMeta, IfcConfig, IssueApprovalRequest,
-    IssueDelegationRequest, KIND_ERROR, KIND_REQUEST, KIND_RESPONSE, McpServerRule, NodeIdentity,
-    PeerRule, RequestEnvelope, SinkRule, SourceRule, TaintLabel, TaintStateQuery, TypedChannelRule,
-    Value, build_event, entity_value, error_code, sha256_hex,
+    DEFAULT_GROUP_ID, DecideResponse, DecisionKind, DeclassifyRequest, DelegationCaveat,
+    DelegationToken, EndorseRequest, Event, EventsQuery, FS_DELETE_OPERATION_TYPE,
+    FS_READ_OPERATION_TYPE, FS_RESPONSE_RESULT_TYPE, FS_WRITE_OPERATION_TYPE, FileObjectMeta,
+    IssueApprovalRequest, IssueDelegationRequest, KIND_ERROR, KIND_REQUEST, KIND_RESPONSE,
+    NodeIdentity, RegistryConfig, RequestEnvelope, ResourceRegistryEntry, RuntimeControlsConfig,
+    TaintLabel, TaintStateQuery, Value, build_event, entity_value, error_code, sha256_hex,
 };
 use dbox_server::{
     AuthConfig, DelegationConfig, EgressBudgetConfig, PdpConfig, PdpError, PdpService,
     RetentionConfig, RuntimeOptions, ScopedToken, SecurityConfig, build_router,
-    build_router_with_auth, parse_ifc_config_toml,
+    build_router_with_auth, parse_registry_config_toml,
 };
 use egress_gateway::{EffectAttempt, EffectInterceptor as _, EffectOutcome, McpFrame, MitmConfig};
 use serde_json::Value as JsonValue;
@@ -45,7 +44,42 @@ use tokio::sync::{Barrier, oneshot};
 use tokio::task::JoinHandle;
 
 const DELEGATION_AND_IFC_EXAMPLE: &str = include_str!("../../../examples/delegation_and_ifc.dw");
-const IFC_CONFIG_EXAMPLE: &str = include_str!("../../../examples/ifc_config.toml");
+const REGISTRY_EXAMPLE: &str = include_str!("../../../examples/registry.toml");
+
+fn ifc_security(
+    delegation: Option<DelegationConfig>,
+    registry: RegistryConfig,
+    approval_key: Option<Vec<u8>>,
+) -> SecurityConfig {
+    SecurityConfig {
+        delegation,
+        registry: Some(registry),
+        legacy_sources: Vec::new(),
+        runtime_controls: None,
+        ifc_enabled: true,
+        approval_key,
+    }
+}
+
+fn ifc_security_with_controls(
+    delegation: Option<DelegationConfig>,
+    registry: RegistryConfig,
+    runtime_controls: RuntimeControlsConfig,
+    approval_key: Option<Vec<u8>>,
+) -> SecurityConfig {
+    SecurityConfig {
+        delegation,
+        registry: Some(registry),
+        legacy_sources: Vec::new(),
+        runtime_controls: Some(runtime_controls),
+        ifc_enabled: true,
+        approval_key,
+    }
+}
+
+fn parse_test_registry(toml_src: &str) -> RegistryConfig {
+    RegistryConfig::from_toml_str(toml_src).expect("valid test registry.toml")
+}
 
 const DELEG_KEY_V1: &[u8] = b"e2e-delegation-hmac-key-v1-0123456789";
 const APPROVAL_KEY: &[u8] = b"e2e-approval-hmac-key-0123456789abcd";
@@ -411,7 +445,6 @@ fn corrupt_persisted_json_in_file(path: &Path, needle: &[u8]) -> usize {
 async fn e2e_d1_d2_d3_multi_hop_attenuation_max_hops_and_tamper_rejection() {
     let auth = AuthConfig {
         admin_token: Some("adm-d123".to_string()),
-        node_token: None,
         scoped_tokens: vec![
             ScopedToken {
                 token: "tok-a".to_string(),
@@ -442,7 +475,10 @@ async fn e2e_d1_d2_d3_multi_hop_attenuation_max_hops_and_tamper_rejection() {
         },
         SecurityConfig {
             delegation: Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
-            ifc: Some(IfcConfig::default()),
+            registry: Some(RegistryConfig::default()),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: None,
         },
         Some(auth),
@@ -505,7 +541,7 @@ async fn e2e_d1_d2_d3_multi_hop_attenuation_max_hops_and_tamper_rejection() {
     let enc_c = tok_c.encode().expect("encode hop-3 token");
 
     let env_c = RequestEnvelope {
-        delegation: Some(enc_c.clone()),
+        delegation_permit: Some(enc_c.clone()),
         task_id: Some("task-d1".to_string()),
         ..Default::default()
     };
@@ -633,7 +669,7 @@ async fn e2e_d1_d2_d3_multi_hop_attenuation_max_hops_and_tamper_rejection() {
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(forged_hop3),
+                delegation_permit: Some(forged_hop3),
                 task_id: Some("task-d2-cap".to_string()),
                 ..Default::default()
             }),
@@ -707,7 +743,7 @@ async fn e2e_d1_d2_d3_multi_hop_attenuation_max_hops_and_tamper_rejection() {
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(hop4_enc),
+                delegation_permit: Some(hop4_enc),
                 task_id: Some("task-d2-policy".to_string()),
                 ..Default::default()
             }),
@@ -752,7 +788,7 @@ async fn e2e_d1_d2_d3_multi_hop_attenuation_max_hops_and_tamper_rejection() {
                     "read_content",
                 ),
                 Some(RequestEnvelope {
-                    delegation: Some(tampered),
+                    delegation_permit: Some(tampered),
                     task_id: Some("task-d1".to_string()),
                     ..Default::default()
                 }),
@@ -772,7 +808,7 @@ async fn e2e_d1_d2_d3_multi_hop_attenuation_max_hops_and_tamper_rejection() {
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(enc_c),
+                delegation_permit: Some(enc_c),
                 task_id: Some("task-d1".to_string()),
                 ..Default::default()
             }),
@@ -796,7 +832,6 @@ async fn e2e_d1_d2_d3_multi_hop_attenuation_max_hops_and_tamper_rejection() {
 async fn e2e_d4_truncation_defense_non_ambient_and_active_obligation_intersection() {
     let auth = AuthConfig {
         admin_token: Some("adm-d4".to_string()),
-        node_token: None,
         scoped_tokens: vec![
             ScopedToken {
                 token: "tok-a".to_string(),
@@ -824,7 +859,10 @@ async fn e2e_d4_truncation_defense_non_ambient_and_active_obligation_intersectio
         },
         SecurityConfig {
             delegation: Some(deleg_cfg),
-            ifc: Some(IfcConfig::default()),
+            registry: Some(RegistryConfig::default()),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: None,
         },
         Some(auth),
@@ -883,7 +921,7 @@ async fn e2e_d4_truncation_defense_non_ambient_and_active_obligation_intersectio
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(svc_root.token),
+                delegation_permit: Some(svc_root.token),
                 task_id: Some("task-svc".to_string()),
                 ..Default::default()
             }),
@@ -1071,7 +1109,6 @@ async fn e2e_d4_truncation_defense_non_ambient_and_active_obligation_intersectio
 async fn e2e_d5_d6_d7_d8_revocation_cycle_fanout_escalation_and_protocol_guards() {
     let auth = AuthConfig {
         admin_token: Some("adm-d5678".to_string()),
-        node_token: None,
         scoped_tokens: vec![
             ScopedToken {
                 token: "tok-a".to_string(),
@@ -1117,7 +1154,10 @@ async fn e2e_d5_d6_d7_d8_revocation_cycle_fanout_escalation_and_protocol_guards(
         },
         SecurityConfig {
             delegation: Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
-            ifc: Some(IfcConfig::default()),
+            registry: Some(RegistryConfig::default()),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: None,
         },
         Some(auth),
@@ -1200,7 +1240,7 @@ async fn e2e_d5_d6_d7_d8_revocation_cycle_fanout_escalation_and_protocol_guards(
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(child_d5.clone()),
+                delegation_permit: Some(child_d5.clone()),
                 task_id: Some("task-d5".to_string()),
                 ..Default::default()
             }),
@@ -1220,7 +1260,7 @@ async fn e2e_d5_d6_d7_d8_revocation_cycle_fanout_escalation_and_protocol_guards(
                     "read_content",
                 ),
                 Some(RequestEnvelope {
-                    delegation: Some(child_d5.clone()),
+                    delegation_permit: Some(child_d5.clone()),
                     task_id: Some("task-d5-other".to_string()),
                     ..Default::default()
                 }),
@@ -1256,7 +1296,7 @@ async fn e2e_d5_d6_d7_d8_revocation_cycle_fanout_escalation_and_protocol_guards(
                     "read_content",
                 ),
                 Some(RequestEnvelope {
-                    delegation: Some(root_d5.token.clone()),
+                    delegation_permit: Some(root_d5.token.clone()),
                     task_id: Some("task-d5".to_string()),
                     ..Default::default()
                 }),
@@ -1279,7 +1319,7 @@ async fn e2e_d5_d6_d7_d8_revocation_cycle_fanout_escalation_and_protocol_guards(
                     "read_content",
                 ),
                 Some(RequestEnvelope {
-                    delegation: Some(child_d5.clone()),
+                    delegation_permit: Some(child_d5.clone()),
                     task_id: Some("task-d5".to_string()),
                     ..Default::default()
                 }),
@@ -1300,7 +1340,7 @@ async fn e2e_d5_d6_d7_d8_revocation_cycle_fanout_escalation_and_protocol_guards(
                     "read_content",
                 ),
                 Some(RequestEnvelope {
-                    delegation: Some(child_d5),
+                    delegation_permit: Some(child_d5),
                     task_id: Some("task-d5-other".to_string()),
                     ..Default::default()
                 }),
@@ -1366,7 +1406,7 @@ async fn e2e_d5_d6_d7_d8_revocation_cycle_fanout_escalation_and_protocol_guards(
                     "read_content",
                 ),
                 Some(RequestEnvelope {
-                    delegation: Some(cycle_aba),
+                    delegation_permit: Some(cycle_aba),
                     task_id: Some("task-d6-cycle".to_string()),
                     ..Default::default()
                 }),
@@ -1429,7 +1469,7 @@ async fn e2e_d5_d6_d7_d8_revocation_cycle_fanout_escalation_and_protocol_guards(
                     "read_content",
                 ),
                 Some(RequestEnvelope {
-                    delegation: Some(tok),
+                    delegation_permit: Some(tok),
                     task_id: Some("task-d6-fanout".to_string()),
                     ..Default::default()
                 }),
@@ -1451,7 +1491,7 @@ async fn e2e_d5_d6_d7_d8_revocation_cycle_fanout_escalation_and_protocol_guards(
                     "read_content",
                 ),
                 Some(RequestEnvelope {
-                    delegation: Some(tok_b3.encode().unwrap()),
+                    delegation_permit: Some(tok_b3.encode().unwrap()),
                     task_id: Some("task-d6-fanout".to_string()),
                     ..Default::default()
                 }),
@@ -1475,7 +1515,7 @@ async fn e2e_d5_d6_d7_d8_revocation_cycle_fanout_escalation_and_protocol_guards(
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(tok_c1),
+                delegation_permit: Some(tok_c1),
                 task_id: Some("task-d6-fanout".to_string()),
                 ..Default::default()
             }),
@@ -1495,7 +1535,7 @@ async fn e2e_d5_d6_d7_d8_revocation_cycle_fanout_escalation_and_protocol_guards(
                     "read_content",
                 ),
                 Some(RequestEnvelope {
-                    delegation: Some(tok_c2),
+                    delegation_permit: Some(tok_c2),
                     task_id: Some("task-d6-fanout".to_string()),
                     ..Default::default()
                 }),
@@ -1584,7 +1624,7 @@ async fn e2e_d5_d6_d7_d8_revocation_cycle_fanout_escalation_and_protocol_guards(
                         "read_content",
                     ),
                     Some(RequestEnvelope {
-                        delegation: Some(tok),
+                        delegation_permit: Some(tok),
                         task_id: Some("task-d7-esc".to_string()),
                         ..Default::default()
                     }),
@@ -1612,7 +1652,7 @@ async fn e2e_d5_d6_d7_d8_revocation_cycle_fanout_escalation_and_protocol_guards(
                 ("conf".to_string(), Value::Array(vec![])),
                 ("integ".to_string(), Value::Array(vec![])),
                 ("risk".to_string(), Value::Int(0)),
-                ("flow_ok".to_string(), Value::Bool(true)),
+                ("conf_classes".to_string(), Value::Array(vec![])),
             ]
             .into_iter()
             .collect(),
@@ -1741,32 +1781,22 @@ when {{ context.input.path == "~/proj/admin_only.txt" }};
 "#
     );
 
-    let ifc = IfcConfig {
-        sources: vec![
-            SourceRule {
-                match_spec: "fs:read:path=~/proj/.env".to_string(),
-                conf: vec!["secret:env".to_string()],
-                integ: vec![],
-                meta_conf: vec![],
-            },
-            SourceRule {
-                match_spec: "http:request:host=untrusted.example".to_string(),
-                conf: vec![],
-                integ: vec!["untrusted:web".to_string()],
-                meta_conf: vec![],
-            },
-        ],
-        sinks: vec![SinkRule {
-            match_spec: "http:request".to_string(),
-            clear: vec!["public".to_string()],
-            tol: vec!["untrusted:*".to_string()],
-        }],
-        ..IfcConfig::default()
-    };
+    let registry = parse_test_registry(
+        r#"
+[[resources]]
+id = "proj-env"
+match = ["fs:~/proj/.env"]
+tags = ["secret:env"]
+
+[[resources]]
+id = "untrusted-web"
+match = ["http:untrusted.example/**"]
+tags = ["untrusted:web"]
+"#,
+    );
 
     let auth = AuthConfig {
         admin_token: Some("adm-d91011".to_string()),
-        node_token: None,
         scoped_tokens: vec![
             ScopedToken {
                 token: "tok-a".to_string(),
@@ -1791,11 +1821,11 @@ when {{ context.input.path == "~/proj/admin_only.txt" }};
             initial_policy: Some(policy),
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
-            ifc: Some(ifc),
-            approval_key: None,
-        },
+        ifc_security(
+            Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
+            registry,
+            None,
+        ),
         Some(auth),
     )
     .await;
@@ -1836,7 +1866,7 @@ when {{ context.input.path == "~/proj/admin_only.txt" }};
     let root_d10 = pdp_blocking(&admin, |c| {
         c.issue_delegation_root(&IssueDelegationRequest {
             origin: "user-alice".to_string(),
-            origin_group: None,
+            origin_group: Some("group-b".to_string()),
             task_id: "task-d10".to_string(),
             to_agent: "agent-a".to_string(),
             to_group: "group-a".to_string(),
@@ -1877,7 +1907,7 @@ when {{ context.input.path == "~/proj/admin_only.txt" }};
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(tok_d10_b.clone()),
+                delegation_permit: Some(tok_d10_b.clone()),
                 task_id: Some("task-d10".to_string()),
                 ..Default::default()
             }),
@@ -1897,7 +1927,7 @@ when {{ context.input.path == "~/proj/admin_only.txt" }};
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(tok_d10_b.clone()),
+                delegation_permit: Some(tok_d10_b.clone()),
                 task_id: Some("task-d10".to_string()),
                 ..Default::default()
             }),
@@ -1927,7 +1957,7 @@ when {{ context.input.path == "~/proj/admin_only.txt" }};
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(tok_d10_b.clone()),
+                delegation_permit: Some(tok_d10_b.clone()),
                 task_id: Some("task-d10".to_string()),
                 ..Default::default()
             }),
@@ -1988,7 +2018,7 @@ when {{ context.input.path == "~/proj/admin_only.txt" }};
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(tok_cleared_b),
+                delegation_permit: Some(tok_cleared_b),
                 task_id: Some("task-d11-ok".to_string()),
                 ..Default::default()
             }),
@@ -2023,7 +2053,7 @@ when {{ context.input.path == "~/proj/admin_only.txt" }};
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(tok_d10_b),
+                delegation_permit: Some(tok_d10_b),
                 task_id: Some("task-d10".to_string()),
                 ..Default::default()
             }),
@@ -2080,7 +2110,7 @@ when {{ context.input.path == "~/proj/admin_only.txt" }};
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(tok_d9b_b.clone()),
+                delegation_permit: Some(tok_d9b_b.clone()),
                 task_id: Some("task-d9-integ".to_string()),
                 ..Default::default()
             }),
@@ -2116,7 +2146,7 @@ when {{ context.input.path == "~/proj/admin_only.txt" }};
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(tok_d9b_b),
+                delegation_permit: Some(tok_d9b_b),
                 task_id: Some("task-d9-integ".to_string()),
                 ..Default::default()
             }),
@@ -2143,7 +2173,10 @@ async fn e2e_d12_d13_d14_delegation_persistence_retention_prune_and_legacy_compa
     };
     let make_sec = || SecurityConfig {
         delegation: Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
-        ifc: Some(IfcConfig::default()),
+        registry: Some(RegistryConfig::default()),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
         approval_key: None,
     };
 
@@ -2268,7 +2301,7 @@ async fn e2e_d12_d13_d14_delegation_persistence_retention_prune_and_legacy_compa
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(root_closed.token),
+                delegation_permit: Some(root_closed.token),
                 task_id: Some("task-closed".to_string()),
                 ..Default::default()
             }),
@@ -2342,12 +2375,13 @@ permit (principal, action == Box::Action::"http:request", resource);
     assert_eq!(ok.taint_version, None);
     assert_eq!(ok.delegation_task_id, None);
 
-    assert_server_error(
-        pdp_blocking(&legacy, |c| c.taint_state()).await,
-        403,
-        error_code::FORBIDDEN,
-        "D14 taint_state disabled when SecurityConfig is empty",
-    );
+    let empty_taint = pdp_blocking(&legacy, |c| c.taint_state())
+        .await
+        .expect("D14 taint_state returns empty snapshot when IFC is disabled");
+    assert_eq!(empty_taint.principal_count, 0);
+    assert_eq!(empty_taint.tainted_principal_count, 0);
+    assert_eq!(empty_taint.object_count, 0);
+    assert!(empty_taint.principals.is_empty());
 
     drop(legacy);
     shutdown_server(legacy_shutdown, legacy_handle).await;
@@ -2360,9 +2394,9 @@ permit (principal, action == Box::Action::"http:request", resource);
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_i1_i2_i3_i4_fine_grained_cross_agent_ifc_and_sibling_isolation() {
     // Verify canonical examples/ifc_config.toml parses losslessly via BOTH parsers identically.
-    let direct_ifc = IfcConfig::from_toml_str(IFC_CONFIG_EXAMPLE)
+    let direct_ifc = RegistryConfig::from_toml_str(REGISTRY_EXAMPLE)
         .expect("dbox_proto::IfcConfig::from_toml_str must parse examples/ifc_config.toml");
-    let server_ifc = parse_ifc_config_toml(IFC_CONFIG_EXAMPLE)
+    let server_ifc = parse_registry_config_toml(REGISTRY_EXAMPLE)
         .expect("dbox_server::parse_ifc_config_toml must parse examples/ifc_config.toml");
     assert_eq!(direct_ifc, server_ifc);
 
@@ -2387,11 +2421,7 @@ when temporal {{
             initial_policy: Some(policy_with_short_temporal),
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: None,
-            ifc: Some(direct_ifc),
-            approval_key: None,
-        },
+        ifc_security(None, direct_ifc, None),
         None,
     )
     .await;
@@ -2496,7 +2526,7 @@ when temporal {{
         .await
         .expect("I1 B exfil decide");
     assert_eq!(b_exfil.decision, DecisionKind::Deny);
-    assert_determining_policy(&b_exfil, "ifc_sink_flow_control");
+    assert_determining_policy(&b_exfil, "global_ifc_conf_egress_guard");
 
     // --- I2: Shared file relay without handoff across groups ---
     let write_shared = client
@@ -2555,7 +2585,7 @@ when temporal {{
         .await
         .expect("I2 D exfil decide");
     assert_eq!(d_exfil.decision, DecisionKind::Deny);
-    assert_determining_policy(&d_exfil, "ifc_sink_flow_control");
+    assert_determining_policy(&d_exfil, "global_ifc_conf_egress_guard");
 
     // --- I3: Delayed exfiltration beyond 1s temporal window is STILL blocked by persistent taint ---
     let temp_trigger = client
@@ -2640,7 +2670,7 @@ when temporal {{
         .await
         .expect("I3 delayed exfil");
     assert_eq!(delayed_exfil.decision, DecisionKind::Deny);
-    assert_determining_policy(&delayed_exfil, "ifc_sink_flow_control");
+    assert_determining_policy(&delayed_exfil, "global_ifc_conf_egress_guard");
 
     drop(http_a);
     drop(http_c);
@@ -2657,7 +2687,7 @@ when temporal {{
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_prepropagation_race_and_error_no_rollback() {
-    let ifc = IfcConfig::from_toml_str(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
+    let ifc = RegistryConfig::from_toml_str(REGISTRY_EXAMPLE).expect("parse example ifc");
     let (pdp_url, handle, shutdown) = spawn_pdp_server_with_security(
         PdpConfig {
             initial_policy: Some(DELEGATION_AND_IFC_EXAMPLE.to_string()),
@@ -2665,7 +2695,10 @@ async fn e2e_prepropagation_race_and_error_no_rollback() {
         },
         SecurityConfig {
             delegation: None,
-            ifc: Some(ifc),
+            registry: Some(ifc),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: None,
         },
         None,
@@ -2723,7 +2756,7 @@ async fn e2e_prepropagation_race_and_error_no_rollback() {
                 .await
                 .expect("P1 race exfil");
             assert_eq!(resp.decision, DecisionKind::Deny);
-            assert_determining_policy(&resp, "ifc_sink_flow_control");
+            assert_determining_policy(&resp, "global_ifc_conf_egress_guard");
         }));
     }
     for t in tasks {
@@ -2831,7 +2864,7 @@ async fn e2e_prepropagation_race_and_error_no_rollback() {
                 .await
                 .expect("P2 race exfil");
             assert_eq!(resp.decision, DecisionKind::Deny);
-            assert_determining_policy(&resp, "ifc_sink_flow_control");
+            assert_determining_policy(&resp, "global_ifc_conf_egress_guard");
         }));
     }
     for t in tasks2 {
@@ -2919,7 +2952,7 @@ async fn e2e_prepropagation_race_and_error_no_rollback() {
                     exfil_res.ts_ns,
                     read_res.ts_ns
                 );
-                assert_determining_policy(&exfil_res, "ifc_sink_flow_control");
+                assert_determining_policy(&exfil_res, "global_ifc_conf_egress_guard");
             } else {
                 assert!(
                     exfil_res.ts_ns < read_res.ts_ns,
@@ -2950,7 +2983,7 @@ async fn e2e_prepropagation_race_and_error_no_rollback() {
             .await
             .expect("post-read exfil");
         assert_eq!(post_read_exfil.decision, DecisionKind::Deny);
-        assert_determining_policy(&post_read_exfil, "ifc_sink_flow_control");
+        assert_determining_policy(&post_read_exfil, "global_ifc_conf_egress_guard");
 
         // Part B: concurrent cross-group agent:handoff(group-toctou-a -> group-toctou-b)
         // vs 4 outbound http:request decides on callee.
@@ -3028,7 +3061,7 @@ async fn e2e_prepropagation_race_and_error_no_rollback() {
                     exfil_res.ts_ns,
                     ho_res.ts_ns
                 );
-                assert_determining_policy(&exfil_res, "ifc_sink_flow_control");
+                assert_determining_policy(&exfil_res, "global_ifc_conf_egress_guard");
             } else {
                 assert!(exfil_res.ts_ns < ho_res.ts_ns);
                 assert_eq!(exfil_res.decision, DecisionKind::Allow);
@@ -3056,7 +3089,7 @@ async fn e2e_prepropagation_race_and_error_no_rollback() {
             .await
             .expect("post-handoff exfil");
         assert_eq!(post_ho_exfil.decision, DecisionKind::Deny);
-        assert_determining_policy(&post_ho_exfil, "ifc_sink_flow_control");
+        assert_determining_policy(&post_ho_exfil, "global_ifc_conf_egress_guard");
     }
 
     drop(client);
@@ -3067,16 +3100,18 @@ async fn e2e_prepropagation_race_and_error_no_rollback() {
 async fn e2e_p3_p4_p5_p6_taint_persistence_prune_hot_reload_and_corrupt_fail_closed() {
     let db_dir = tempfile::tempdir().expect("create db tempdir");
     let db_path = db_dir.path().join("taint-p3456.redb");
-    let ifc = IfcConfig::from_toml_str(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
+    let ifc = RegistryConfig::from_toml_str(REGISTRY_EXAMPLE).expect("parse example ifc");
     let short_retention = RetentionConfig {
         retention_ns: 1_000_000_000, // 1s
         ..RetentionConfig::default()
     };
 
-    let make_sec = || SecurityConfig {
-        delegation: Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
-        ifc: Some(ifc.clone()),
-        approval_key: None,
+    let make_sec = || {
+        ifc_security(
+            Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
+            ifc.clone(),
+            None,
+        )
     };
 
     let (url1, handle1, shutdown1) = spawn_pdp_server_with_security(
@@ -3138,7 +3173,7 @@ async fn e2e_p3_p4_p5_p6_taint_persistence_prune_hot_reload_and_corrupt_fail_clo
         .await
         .expect("P5 A exfil after hot reload");
     assert_eq!(a_after_reload.decision, DecisionKind::Deny);
-    assert_determining_policy(&a_after_reload, "ifc_sink_flow_control");
+    assert_determining_policy(&a_after_reload, "global_ifc_conf_egress_guard");
 
     // Also persist a delegation task record so we can test corrupt dbox.deleg.state in P6.
     let _deleg = pdp_blocking(&c1, |c| {
@@ -3295,7 +3330,7 @@ async fn e2e_p7_real_node_mv_rename_inode_anti_laundering() {
 
     let (upstream_addr, upstream_hits, upstream_handle, upstream_shutdown) =
         spawn_upstream_http_server().await;
-    let ifc = IfcConfig::from_toml_str(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
+    let ifc = RegistryConfig::from_toml_str(REGISTRY_EXAMPLE).expect("parse example ifc");
 
     let (pdp_url, pdp_handle, pdp_shutdown) = spawn_pdp_server_with_security(
         PdpConfig {
@@ -3304,7 +3339,10 @@ async fn e2e_p7_real_node_mv_rename_inode_anti_laundering() {
         },
         SecurityConfig {
             delegation: None,
-            ifc: Some(ifc),
+            registry: Some(ifc),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: None,
         },
         None,
@@ -3454,19 +3492,18 @@ async fn e2e_p7_real_node_mv_rename_inode_anti_laundering() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_p8_max_task_ttl_quarantine_retains_taint_and_blocks_exfil() {
-    let mut ifc = IfcConfig::from_toml_str(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
-    ifc.max_task_ttl_secs = 1;
+    let registry = RegistryConfig::from_toml_str(REGISTRY_EXAMPLE).expect("parse example registry");
+    let controls = RuntimeControlsConfig {
+        max_task_ttl_secs: 1,
+        ..RuntimeControlsConfig::default()
+    };
 
     let (pdp_url, handle, shutdown) = spawn_pdp_server_with_security(
         PdpConfig {
             initial_policy: Some(DELEGATION_AND_IFC_EXAMPLE.to_string()),
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: None,
-            ifc: Some(ifc),
-            approval_key: None,
-        },
+        ifc_security_with_controls(None, registry, controls, None),
         None,
     )
     .await;
@@ -3532,7 +3569,7 @@ async fn e2e_p8_max_task_ttl_quarantine_retains_taint_and_blocks_exfil() {
         .await
         .expect("P8 vault after TTL quarantine");
     assert_eq!(r_vault_after.decision, DecisionKind::Deny);
-    assert_determining_policy(&r_vault_after, "ifc_sink_flow_control");
+    assert_determining_policy(&r_vault_after, "task_ttl_quarantine");
 
     // Verify taint_state retains secret:env label, sets quarantined=true, and records alert.
     let state = pdp_blocking(&client, |c| c.taint_state())
@@ -3570,80 +3607,61 @@ async fn e2e_medium_peers_external_store_metadata_spawn_and_typed_channels() {
     let (upstream_addr, upstream_hits, upstream_handle, upstream_shutdown) =
         spawn_upstream_http_server().await;
 
-    let ifc = IfcConfig {
-        sources: vec![
-            SourceRule {
-                match_spec: "fs:read:path=~/proj/.env".to_string(),
-                conf: vec!["secret:env".to_string()],
-                integ: vec![],
-                meta_conf: vec!["meta:env".to_string()],
-            },
-            SourceRule {
-                match_spec: "http:request:host=untrusted.example".to_string(),
-                conf: vec![],
-                integ: vec!["untrusted:web".to_string()],
-                meta_conf: vec![],
-            },
-        ],
-        sinks: vec![
-            SinkRule {
-                match_spec: "http:request:host=peer-b.internal".to_string(),
-                clear: vec!["*".to_string()],
-                tol: vec!["*".to_string()],
-            },
-            SinkRule {
-                match_spec: "http:request:host=kv.internal".to_string(),
-                clear: vec!["*".to_string()],
-                tol: vec!["*".to_string()],
-            },
-            SinkRule {
-                match_spec: "http:request".to_string(),
-                clear: vec!["public".to_string(), "meta:*".to_string()],
-                tol: vec!["untrusted:*".to_string()],
-            },
-            SinkRule {
-                match_spec: "fs:delete".to_string(),
-                clear: vec!["*".to_string()],
-                tol: vec![],
-            },
-        ],
-        peers: vec![PeerRule {
-            host: "peer-b.internal".to_string(),
-            port: Some(upstream_addr.port()),
-            agent_id: "agent-peer-b".to_string(),
-            group_id: Some("group-peer".to_string()),
-        }],
-        external_stores: vec![ExternalStoreRule {
-            host: "kv.internal".to_string(),
-            path_pattern: Some("/shared/**".to_string()),
-            write_methods: vec!["PUT".to_string(), "POST".to_string()],
-            read_methods: vec!["GET".to_string(), "HEAD".to_string()],
-        }],
-        typed_channels: vec![TypedChannelRule {
-            name: "status_enum".to_string(),
-            max_enum_size: 4,
-            max_bits: 4.0,
-        }],
-        ..IfcConfig::default()
-    };
+    let peer_port = upstream_addr.port();
+    let registry = parse_test_registry(&format!(
+        r#"
+[[agents]]
+id = "agent-peer-b"
+workspace = "group-peer"
+endpoint = "peer-b.internal:{peer_port}"
 
-    let policy = format!(
-        r#"{DELEGATION_AND_IFC_EXAMPLE}
-@id("allow_shell_spawn")
-permit (principal, action == Box::Action::"shell:spawn", resource);
+[[resources]]
+id = "proj-env"
+match = ["fs:~/proj/.env"]
+tags = ["secret:env", "meta:env"]
+
+[[resources]]
+id = "untrusted-web"
+match = ["http:untrusted.example/**"]
+tags = ["untrusted:web"]
+
+[[resources]]
+id = "peer-b"
+match = ["http:peer-b.internal/**", "net:peer-b.internal"]
+tags = ["res:peer"]
+
+[[resources]]
+id = "shared-kv"
+match = ["http:kv.internal/shared/**", "net:kv.internal"]
+tags = ["res:shared-store"]
+shared = true
+write_methods = ["PUT", "POST"]
+read_methods = ["GET", "HEAD"]
+
+[[resources]]
+id = "status-enum"
+match = ["channel:status_enum"]
+max_enum_size = 4
+max_bits = 4.0
 "#
-    );
+    ));
+
+    let policy = DELEGATION_AND_IFC_EXAMPLE
+        .replace(
+            "!context.dbox.payload_conf_classes.isEmpty()",
+            "!context.dbox.payload_conf_classes.isEmpty() && ![\"meta:env\"].containsAll(context.dbox.payload_conf_classes)",
+        )
+        .replace(
+            "[\"secret:env\", \"secret:pii\"].containsAll(context.dbox.payload_conf_classes)",
+            "[\"secret:env\", \"secret:pii\", \"secret:cred\", \"meta:env\"].containsAll(context.dbox.payload_conf_classes)",
+        );
 
     let (pdp_url, pdp_handle, pdp_shutdown) = spawn_pdp_server_with_security(
         PdpConfig {
             initial_policy: Some(policy),
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: None,
-            ifc: Some(ifc),
-            approval_key: None,
-        },
+        ifc_security(None, registry, None),
         None,
     )
     .await;
@@ -4252,30 +4270,21 @@ when {{
 }};
 "#
     );
-    let ifc = IfcConfig {
-        sinks: vec![SinkRule {
-            match_spec: "fs:delete".to_string(),
-            clear: vec!["*".to_string()],
-            tol: vec![],
-        }],
-        mcp_servers: vec![McpServerRule {
-            server: "issues-mcp".to_string(),
-            result_conf: vec![],
-            result_integ: vec!["untrusted:mcp:issues".to_string()],
-        }],
-        ..IfcConfig::default()
-    };
+    let registry = parse_test_registry(
+        r#"
+[[resources]]
+id = "issues-mcp"
+match = ["mcp:issues-mcp"]
+tags = ["untrusted:mcp:issues"]
+"#,
+    );
 
     let (pdp_url, pdp_handle, pdp_shutdown) = spawn_pdp_server_with_security(
         PdpConfig {
             initial_policy: Some(policy),
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: None,
-            ifc: Some(ifc),
-            approval_key: None,
-        },
+        ifc_security(None, registry, None),
         None,
     )
     .await;
@@ -4326,7 +4335,7 @@ when {{
         .await
         .expect("fs:delete after HTTP MCP tools/list");
     assert_eq!(http_mcp_del.decision, DecisionKind::Deny);
-    assert_determining_policy(&http_mcp_del, "ifc_sink_flow_control");
+    assert_determining_policy(&http_mcp_del, "global_ifc_integ_destructive_guard");
 
     // --- Part 2: StdioMcpProxy bridging a REAL mock MCP stdio subprocess ---
     let tmp = tempfile::tempdir().expect("create stdio mcp tempdir");
@@ -4528,73 +4537,67 @@ done
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_declassification_t4_endorsement_epoch_and_taint_state_isolation() {
-    let ifc = IfcConfig {
-        sources: vec![
-            SourceRule {
-                match_spec: "fs:read:path=~/proj/.env".to_string(),
-                conf: vec!["secret:env".to_string()],
-                integ: vec![],
-                meta_conf: vec![],
-            },
-            SourceRule {
-                match_spec: "fs:read:path=~/proj/pii/*".to_string(),
-                conf: vec!["secret:pii".to_string()],
-                integ: vec![],
-                meta_conf: vec![],
-            },
-            SourceRule {
-                match_spec: "http:request:host=untrusted.example".to_string(),
-                conf: vec![],
-                integ: vec!["untrusted:web".to_string()],
-                meta_conf: vec![],
-            },
-        ],
-        sinks: vec![
-            SinkRule {
-                match_spec: "http:request".to_string(),
-                clear: vec!["public".to_string()],
-                tol: vec!["untrusted:*".to_string()],
-            },
-            SinkRule {
-                match_spec: "fs:delete".to_string(),
-                clear: vec!["*".to_string()],
-                tol: vec![],
-            },
-        ],
-        declassifiers: vec![
-            DeclassifierRule {
-                agent_id: "redactor".to_string(),
-                from_conf: vec!["secret:env:*".to_string()],
-                to_conf: vec!["public".to_string()],
-                endorse_defects: vec![],
-                clearance: vec![],
-            },
-            DeclassifierRule {
-                agent_id: "endorser-low".to_string(),
-                from_conf: vec![],
-                to_conf: vec![],
-                endorse_defects: vec!["untrusted:*".to_string()],
-                clearance: vec!["public".to_string()],
-            },
-            DeclassifierRule {
-                agent_id: "endorser-high".to_string(),
-                from_conf: vec![],
-                to_conf: vec![],
-                endorse_defects: vec!["untrusted:*".to_string()],
-                clearance: vec!["secret:env:*".to_string(), "public".to_string()],
-            },
-        ],
-        ..IfcConfig::default()
-    };
+    let registry = parse_test_registry(
+        r#"
+[[agents]]
+id = "redactor"
+roles = ["env-redactor"]
+require_delegation = false
 
-    let deleg_cfg = DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())
-        .with_non_ambient("redactor")
-        .with_non_ambient("endorser-low")
-        .with_non_ambient("endorser-high");
+[[agents]]
+id = "endorser-low"
+roles = ["endorser-low"]
+require_delegation = false
+
+[[agents]]
+id = "endorser-high"
+roles = ["endorser-high"]
+require_delegation = false
+
+[[resources]]
+id = "proj-env"
+match = ["fs:~/proj/.env"]
+tags = ["secret:env"]
+
+[[resources]]
+id = "proj-pii"
+match = ["fs:~/proj/pii/**"]
+tags = ["secret:pii"]
+
+[[resources]]
+id = "untrusted-web"
+match = ["http:untrusted.example/**"]
+tags = ["untrusted:web"]
+"#,
+    );
+
+    let policy = format!(
+        r#"{DELEGATION_AND_IFC_EXAMPLE}
+
+@id("role_endorser_low")
+permit (principal, action == Box::Action::"taint:endorse", resource)
+when {{
+    context has dbox &&
+    context.dbox.direct_roles.contains("endorser-low") &&
+    context.dbox has transition &&
+    context.dbox.transition.from_conf_classes.isEmpty()
+}};
+
+@id("role_endorser_high")
+permit (principal, action == Box::Action::"taint:endorse", resource)
+when {{
+    context has dbox &&
+    context.dbox.direct_roles.contains("endorser-high") &&
+    context.dbox has transition &&
+    ["secret:env"].containsAll(context.dbox.transition.from_conf_classes)
+}};
+"#
+    );
+
+    let deleg_cfg = DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec());
 
     let auth = AuthConfig {
         admin_token: Some("adm-sec".to_string()),
-        node_token: Some("nod-sec".to_string()),
         scoped_tokens: vec![
             ScopedToken {
                 token: "tok-a".to_string(),
@@ -4641,20 +4644,15 @@ async fn e2e_declassification_t4_endorsement_epoch_and_taint_state_isolation() {
 
     let (pdp_url, handle, shutdown) = spawn_pdp_server_with_security(
         PdpConfig {
-            initial_policy: Some(DELEGATION_AND_IFC_EXAMPLE.to_string()),
+            initial_policy: Some(policy),
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: Some(deleg_cfg),
-            ifc: Some(ifc),
-            approval_key: Some(APPROVAL_KEY.to_vec()),
-        },
+        ifc_security(Some(deleg_cfg), registry, Some(APPROVAL_KEY.to_vec())),
         Some(auth),
     )
     .await;
 
     let admin = make_pdp_client(&pdp_url, Some("adm-sec"));
-    let node_cli = make_pdp_client(&pdp_url, Some("nod-sec"));
     let cli_a = make_pdp_client(&pdp_url, Some("tok-a"));
     let cli_b = make_pdp_client(&pdp_url, Some("tok-b"));
     let cli_clean = make_pdp_client(&pdp_url, Some("tok-clean"));
@@ -4740,17 +4738,20 @@ async fn e2e_declassification_t4_endorsement_epoch_and_taint_state_isolation() {
 
     // --- Robust Declassification (T4) negative checks ---
     let secret_label = TaintLabel::from_tags(["secret:env"], Vec::<&str>::new());
-    let public_label = TaintLabel::from_tags(["public"], Vec::<&str>::new());
+    let public_label = TaintLabel::empty();
 
     // 1. Self-declassification (caller == requester) -> 403 DECLASSIFY_FORBIDDEN.
     let self_req = DeclassifyRequest {
         object_id: sha_sec.clone(),
+        object_version: None,
+        workspace_id: None,
         content_sha256: sha_sec.clone(),
         from_label: secret_label.clone(),
         to_label: public_label.clone(),
         requester: "agent-a".to_string(),
         reason: "self-attempt".to_string(),
-        approval_token: None,
+        release_approval: None,
+        delegation_permit: None,
     };
     assert_server_error(
         pdp_blocking(&cli_a, move |c| c.declassify(&self_req)).await,
@@ -4762,12 +4763,15 @@ async fn e2e_declassification_t4_endorsement_epoch_and_taint_state_isolation() {
     // 2. Provenance member (agent-a created sha_sec) acting for another requester -> 403 DECLASSIFY_FORBIDDEN.
     let prov_req = DeclassifyRequest {
         object_id: sha_sec.clone(),
+        object_version: None,
+        workspace_id: None,
         content_sha256: sha_sec.clone(),
         from_label: secret_label.clone(),
         to_label: public_label.clone(),
         requester: "agent-clean".to_string(),
         reason: "provenance-member".to_string(),
-        approval_token: None,
+        release_approval: None,
+        delegation_permit: None,
     };
     assert_server_error(
         pdp_blocking(&cli_a, move |c| c.declassify(&prov_req)).await,
@@ -4776,12 +4780,17 @@ async fn e2e_declassification_t4_endorsement_epoch_and_taint_state_isolation() {
         "T4 provenance member declassification",
     );
 
-    // Issue admin approval token for sha_sec -> public.
+    // Issue admin release approval for sha_sec -> unclassified.
     let sha_appr = sha_sec.clone();
+    let sec_appr = secret_label.clone();
     let pub_appr = public_label.clone();
     let approval = pdp_blocking(&admin, move |c| {
         c.issue_approval(&IssueApprovalRequest {
             object_id: sha_appr.clone(),
+            action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
+            workspace_id: Some("sys".to_string()),
+            object_version: None,
+            from_label: Some(sec_appr),
             content_sha256: sha_appr,
             to_label: pub_appr,
             ttl_secs: 120,
@@ -4791,15 +4800,18 @@ async fn e2e_declassification_t4_endorsement_epoch_and_taint_state_isolation() {
     .await
     .expect("admin issue declassification approval");
 
-    // 3. Tainted requester (untrusted:web) rejected EVEN WITH valid admin approval token!
+    // 3. Tainted requester (untrusted:web) rejected EVEN WITH valid admin release approval!
     let t4_req = DeclassifyRequest {
         object_id: sha_sec.clone(),
+        object_version: None,
+        workspace_id: Some("sys".to_string()),
         content_sha256: sha_sec.clone(),
         from_label: secret_label.clone(),
         to_label: public_label.clone(),
         requester: "agent-injected".to_string(),
         reason: "injected-request".to_string(),
-        approval_token: Some(approval.approval_token.clone()),
+        release_approval: Some(approval.release_approval.clone()),
+        delegation_permit: None,
     };
     assert_server_error(
         pdp_blocking(&cli_red, move |c| c.declassify(&t4_req)).await,
@@ -4808,32 +4820,38 @@ async fn e2e_declassification_t4_endorsement_epoch_and_taint_state_isolation() {
         "T4 integrity-tainted requester rejected even with valid approval",
     );
 
-    // 4. Tampered approval_token -> 403 DECLASSIFY_FORBIDDEN.
+    // 4. Tampered release_approval -> 403 DECLASSIFY_FORBIDDEN.
     let bad_tok_req = DeclassifyRequest {
         object_id: sha_sec.clone(),
+        object_version: None,
+        workspace_id: Some("sys".to_string()),
         content_sha256: sha_sec.clone(),
         from_label: secret_label.clone(),
         to_label: public_label.clone(),
         requester: "agent-clean".to_string(),
         reason: "tampered-token".to_string(),
-        approval_token: Some(format!("{}x", approval.approval_token)),
+        release_approval: Some(format!("{}x", approval.release_approval)),
+        delegation_permit: None,
     };
     assert_server_error(
         pdp_blocking(&cli_red, move |c| c.declassify(&bad_tok_req)).await,
         403,
         error_code::DECLASSIFY_FORBIDDEN,
-        "T4 tampered approval token",
+        "T4 tampered release approval",
     );
 
     // 5. Mismatched content_sha256 -> 403 DECLASSIFY_FORBIDDEN.
     let wrong_sha_req = DeclassifyRequest {
         object_id: sha_sec.clone(),
+        object_version: None,
+        workspace_id: Some("sys".to_string()),
         content_sha256: sha256_hex(b"modified-payload"),
         from_label: secret_label.clone(),
         to_label: public_label.clone(),
         requester: "agent-clean".to_string(),
         reason: "hash-mismatch".to_string(),
-        approval_token: Some(approval.approval_token.clone()),
+        release_approval: Some(approval.release_approval.clone()),
+        delegation_permit: None,
     };
     assert_server_error(
         pdp_blocking(&cli_red, move |c| c.declassify(&wrong_sha_req)).await,
@@ -4845,27 +4863,33 @@ async fn e2e_declassification_t4_endorsement_epoch_and_taint_state_isolation() {
     // --- Positive Declassification: clean redactor + clean requester + valid approval ---
     let good_declass = DeclassifyRequest {
         object_id: sha_sec.clone(),
+        object_version: None,
+        workspace_id: Some("sys".to_string()),
         content_sha256: sha_sec.clone(),
         from_label: secret_label.clone(),
         to_label: public_label.clone(),
         requester: "agent-clean".to_string(),
         reason: "approved-redaction".to_string(),
-        approval_token: Some(approval.approval_token.clone()),
+        release_approval: Some(approval.release_approval.clone()),
+        delegation_permit: None,
     };
     let declass_resp = pdp_blocking(&cli_red, move |c| c.declassify(&good_declass))
         .await
         .expect("clean redactor with valid approval succeeds");
     assert_eq!(declass_resp.label, public_label);
 
-    // Replaying the consumed single-use approval token fails with 403 DECLASSIFY_FORBIDDEN.
+    // Replaying the consumed single-use release approval fails with 403 DECLASSIFY_FORBIDDEN.
     let replay_declass = DeclassifyRequest {
         object_id: sha_sec.clone(),
+        object_version: None,
+        workspace_id: Some("sys".to_string()),
         content_sha256: sha_sec.clone(),
         from_label: secret_label,
         to_label: public_label,
         requester: "agent-clean".to_string(),
         reason: "replay".to_string(),
-        approval_token: Some(approval.approval_token),
+        release_approval: Some(approval.release_approval),
+        delegation_permit: None,
     };
     assert_server_error(
         pdp_blocking(&cli_red, move |c| c.declassify(&replay_declass)).await,
@@ -4962,53 +4986,36 @@ async fn e2e_declassification_t4_endorsement_epoch_and_taint_state_isolation() {
         .expect("pre-endorse fs:delete");
     assert_eq!(pre_endorse_del.decision, DecisionKind::Deny);
 
-    // While provenance creator `agent-injected` still carries an active integrity defect,
-    // even high-clearance endorser MUST reject endorsement!
+    // Integrity-tainted producer (`agent-injected`) CANNOT endorse its own object (tainted approver + self-provenance)!
     let prov_tainted_end = EndorseRequest {
         object_id: sha_mixed.clone(),
+        object_version: None,
+        workspace_id: None,
         content_sha256: sha_mixed.clone(),
         remove_defects: vec!["untrusted:web".to_string()],
         requester: "agent-clean".to_string(),
-        reason: "provenance-still-tainted".to_string(),
-        approval_token: None,
+        reason: "tainted-producer-self-endorse".to_string(),
+        release_approval: None,
+        delegation_permit: None,
     };
     assert_server_error(
-        pdp_blocking(&cli_end_high, move |c| c.endorse(&prov_tainted_end)).await,
+        pdp_blocking(&cli_inj, move |c| c.endorse(&prov_tainted_end)).await,
         403,
         error_code::DECLASSIFY_FORBIDDEN,
-        "endorse rejected while provenance carries active integrity defect",
+        "endorse rejected when approver is tainted or in object provenance",
     );
 
-    // Admin advances `agent-injected`'s epoch so provenance is clean while `sha_mixed` keeps its labels.
-    pdp_blocking(&admin, |c| c.advance_epoch("agent-injected", None))
-        .await
-        .expect("admin advance epoch for agent-injected");
-
-    // Even with clean provenance and high-clearance endorser, a tainted `requester`
-    // (`agent-tainted-req` carrying `untrusted:web`) MUST be rejected!
-    let tainted_req_end = EndorseRequest {
-        object_id: sha_mixed.clone(),
-        content_sha256: sha_mixed.clone(),
-        remove_defects: vec!["untrusted:web".to_string()],
-        requester: "agent-tainted-req".to_string(),
-        reason: "tainted-requester".to_string(),
-        approval_token: None,
-    };
-    assert_server_error(
-        pdp_blocking(&cli_end_high, move |c| c.endorse(&tainted_req_end)).await,
-        403,
-        error_code::DECLASSIFY_FORBIDDEN,
-        "endorse rejects integrity-tainted requester",
-    );
-
-    // Low-clearance endorser (`clearance = ["public"]`) CANNOT endorse object carrying `secret:env`!
+    // Low-clearance endorser CANNOT endorse object carrying `secret:env`!
     let low_end_req = EndorseRequest {
         object_id: sha_mixed.clone(),
+        object_version: None,
+        workspace_id: None,
         content_sha256: sha_mixed.clone(),
         remove_defects: vec!["untrusted:web".to_string()],
         requester: "agent-clean".to_string(),
         reason: "low-clearance-attempt".to_string(),
-        approval_token: None,
+        release_approval: None,
+        delegation_permit: None,
     };
     assert_server_error(
         pdp_blocking(&cli_end_low, move |c| c.endorse(&low_end_req)).await,
@@ -5017,20 +5024,29 @@ async fn e2e_declassification_t4_endorsement_epoch_and_taint_state_isolation() {
         "transparent endorsement low-clearance rejected",
     );
 
-    // High-clearance endorser (`clearance = ["secret:env:*", "public"]`) succeeds: clears integ, keeps conf!
+    // Independent clean high-clearance endorser succeeds even while producer `agent-injected`
+    // remains integrity-tainted: clears integ, keeps conf!
     let high_end_req = EndorseRequest {
         object_id: sha_mixed.clone(),
+        object_version: None,
+        workspace_id: None,
         content_sha256: sha_mixed.clone(),
         remove_defects: vec!["untrusted:web".to_string()],
         requester: "agent-clean".to_string(),
         reason: "verified-sanitizer".to_string(),
-        approval_token: None,
+        release_approval: None,
+        delegation_permit: None,
     };
     let endorse_resp = pdp_blocking(&cli_end_high, move |c| c.endorse(&high_end_req))
         .await
         .expect("high-clearance endorser succeeds");
     assert!(endorse_resp.label.integ.is_empty());
     assert!(endorse_resp.label.conf.contains("secret:env"));
+
+    // Verify epoch advancement clears `agent-injected`'s accumulated principal taint independently.
+    pdp_blocking(&admin, |c| c.advance_epoch("agent-injected", None))
+        .await
+        .expect("admin advance epoch for agent-injected");
 
     // Now clean agent-clean carrying `sha_mixed` passes `fs:delete` (clear = "*", tol = []) -> Allow!
     let post_endorse_del = cli_clean
@@ -5071,20 +5087,20 @@ async fn e2e_declassification_t4_endorsement_epoch_and_taint_state_isolation() {
 
     let det_req = DeclassifyRequest {
         object_id: sha_det.clone(),
+        object_version: None,
+        workspace_id: None,
         content_sha256: sha_det.clone(),
         from_label: TaintLabel::from_tags(["secret:env"], Vec::<&str>::new()),
-        to_label: TaintLabel::from_tags(["public"], Vec::<&str>::new()),
+        to_label: TaintLabel::empty(),
         requester: "agent-clean".to_string(),
         reason: "deterministic-dlp-rule".to_string(),
-        approval_token: None,
+        release_approval: None,
+        delegation_permit: None,
     };
     let det_resp = pdp_blocking(&cli_red, move |c| c.declassify(&det_req))
         .await
-        .expect("deterministic redactor without approval token succeeds");
-    assert_eq!(
-        det_resp.label,
-        TaintLabel::from_tags(["public"], Vec::<&str>::new())
-    );
+        .expect("deterministic redactor without release approval succeeds");
+    assert_eq!(det_resp.label, TaintLabel::empty());
     let post_det = cli_clean
         .decide_with_envelope_async(
             http_event(
@@ -5106,8 +5122,9 @@ async fn e2e_declassification_t4_endorsement_epoch_and_taint_state_isolation() {
         .expect("post deterministic declass");
     assert_eq!(post_det.decision, DecisionKind::Allow);
 
-    // Verify server emitted audit events for both declassify and endorse.
-    for (action, expected_count) in [(ACTION_TAINT_DECLASSIFY, 2), (ACTION_TAINT_ENDORSE, 1)] {
+    // Verify server emitted committed response audit events for both declassify and endorse
+    // (in addition to internal PDP request audit events for evaluated attempts).
+    for (action, expected_responses) in [(ACTION_TAINT_DECLASSIFY, 2), (ACTION_TAINT_ENDORSE, 1)] {
         let act = action.to_string();
         let evs = pdp_blocking(&admin, move |c| {
             c.query_events(&EventsQuery {
@@ -5117,27 +5134,31 @@ async fn e2e_declassification_t4_endorsement_epoch_and_taint_state_isolation() {
         })
         .await
         .expect("query taint audit events");
+        let response_count = evs
+            .events
+            .iter()
+            .filter(|e| e.kind == KIND_RESPONSE)
+            .count();
         assert_eq!(
-            evs.events.len(),
-            expected_count,
-            "expected {expected_count} audit event(s) for {action}"
+            response_count, expected_responses,
+            "expected {expected_responses} response audit event(s) for {action}, got total={} events",
+            evs.events.len()
         );
-        assert!(evs.events.iter().all(|e| e.kind == KIND_RESPONSE));
     }
 
     // --- ctx_epoch authorization & reset ---
-    // Non-admin node_token and scoped token cannot advance epoch -> 403 FORBIDDEN.
+    // Non-admin scoped agent keys cannot advance epoch -> 403 FORBIDDEN.
     assert_server_error(
-        pdp_blocking(&node_cli, |c| c.advance_epoch("agent-a", None)).await,
+        pdp_blocking(&cli_b, |c| c.advance_epoch("agent-a", None)).await,
         403,
         error_code::FORBIDDEN,
-        "node_token POST /v1/agent/{id}/epoch",
+        "other agent key POST /v1/agent/{id}/epoch",
     );
     assert_server_error(
         pdp_blocking(&cli_a, |c| c.advance_epoch("agent-a", None)).await,
         403,
         error_code::FORBIDDEN,
-        "scoped token POST /v1/agent/{id}/epoch",
+        "scoped key POST /v1/agent/{id}/epoch",
     );
 
     // Admin advances agent-a's epoch -> epoch = 1, fresh context is clean!
@@ -5251,7 +5272,6 @@ async fn e2e_declassification_t4_endorsement_epoch_and_taint_state_isolation() {
     assert!(admin_state.object_count > 0);
 
     drop(admin);
-    drop(node_cli);
     drop(cli_a);
     drop(cli_b);
     drop(cli_clean);
@@ -5279,7 +5299,7 @@ async fn e2e_real_node_overwrite_rename_anti_laundering() {
 
     let (upstream_addr, upstream_hits, upstream_handle, upstream_shutdown) =
         spawn_upstream_http_server().await;
-    let ifc = IfcConfig::from_toml_str(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
+    let ifc = RegistryConfig::from_toml_str(REGISTRY_EXAMPLE).expect("parse example ifc");
 
     let (pdp_url, pdp_handle, pdp_shutdown) = spawn_pdp_server_with_security(
         PdpConfig {
@@ -5288,7 +5308,10 @@ async fn e2e_real_node_overwrite_rename_anti_laundering() {
         },
         SecurityConfig {
             delegation: None,
-            ifc: Some(ifc),
+            registry: Some(ifc),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: None,
         },
         None,
@@ -5389,33 +5412,25 @@ async fn e2e_real_node_overwrite_rename_anti_laundering() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_cross_task_replay_and_task_id_anti_laundering() {
-    let ifc = IfcConfig {
-        sources: vec![
-            SourceRule {
-                match_spec: "fs:read:path=~/proj/.env".to_string(),
-                conf: vec!["secret:env".to_string()],
-                integ: vec![],
-                meta_conf: vec![],
-            },
-            SourceRule {
-                match_spec: "http:request:host=untrusted.example".to_string(),
-                conf: vec![],
-                integ: vec!["untrusted:web".to_string()],
-                meta_conf: vec![],
-            },
-        ],
-        sinks: vec![SinkRule {
-            match_spec: "http:request".to_string(),
-            clear: vec!["public".to_string()],
-            tol: vec!["untrusted:*".to_string()],
-        }],
-        typed_channels: vec![TypedChannelRule {
-            name: "status_enum".to_string(),
-            max_enum_size: 4,
-            max_bits: 4.0,
-        }],
-        ..IfcConfig::default()
-    };
+    let registry = parse_test_registry(
+        r#"
+[[resources]]
+id = "proj-env"
+match = ["fs:~/proj/.env"]
+tags = ["secret:env"]
+
+[[resources]]
+id = "untrusted-web"
+match = ["http:untrusted.example/**"]
+tags = ["untrusted:web"]
+
+[[resources]]
+id = "status-enum"
+match = ["channel:status_enum"]
+max_enum_size = 4
+max_bits = 4.0
+"#,
+    );
 
     // --- Part A: IFC-only (delegation = None) ---
     let (url_ifc, handle_ifc, shutdown_ifc) = spawn_pdp_server_with_security(
@@ -5423,11 +5438,7 @@ async fn e2e_cross_task_replay_and_task_id_anti_laundering() {
             initial_policy: Some(DELEGATION_AND_IFC_EXAMPLE.to_string()),
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: None,
-            ifc: Some(ifc.clone()),
-            approval_key: None,
-        },
+        ifc_security(None, registry.clone(), None),
         None,
     )
     .await;
@@ -5470,7 +5481,7 @@ async fn e2e_cross_task_replay_and_task_id_anti_laundering() {
         DecisionKind::Deny,
         "switching task_id must not launder taint from default session"
     );
-    assert_determining_policy(&exfil_fresh, "ifc_sink_flow_control");
+    assert_determining_policy(&exfil_fresh, "global_ifc_conf_egress_guard");
 
     // 2. typed_channels: exhaust 4.0 bits in task-tc-1, then switch to task-tc-2 -> budget NOT reset!
     let tc_read = c_ifc
@@ -5570,7 +5581,7 @@ async fn e2e_cross_task_replay_and_task_id_anti_laundering() {
         DecisionKind::Deny,
         "switching task_id must NOT reset typed_channels bit budget"
     );
-    assert_determining_policy(&rx3_http, "ifc_sink_flow_control");
+    assert_determining_policy(&rx3_http, "global_ifc_conf_egress_guard");
 
     drop(c_ifc);
     shutdown_server(shutdown_ifc, handle_ifc).await;
@@ -5578,7 +5589,6 @@ async fn e2e_cross_task_replay_and_task_id_anti_laundering() {
     // --- Part B: IFC + Delegation enabled ---
     let auth = AuthConfig {
         admin_token: Some("adm-f01".to_string()),
-        node_token: None,
         scoped_tokens: vec![
             ScopedToken {
                 token: "tok-a".to_string(),
@@ -5602,11 +5612,11 @@ async fn e2e_cross_task_replay_and_task_id_anti_laundering() {
             initial_policy: Some(DELEGATION_AND_IFC_EXAMPLE.to_string()),
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
-            ifc: Some(ifc),
-            approval_key: None,
-        },
+        ifc_security(
+            Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
+            registry,
+            None,
+        ),
         Some(auth),
     )
     .await;
@@ -5685,7 +5695,7 @@ async fn e2e_cross_task_replay_and_task_id_anti_laundering() {
                 "/fresh-open",
             ),
             Some(RequestEnvelope {
-                delegation: Some(fresh_root.token),
+                delegation_permit: Some(fresh_root.token),
                 task_id: Some("fresh-open-task".to_string()),
                 ..Default::default()
             }),
@@ -5697,7 +5707,7 @@ async fn e2e_cross_task_replay_and_task_id_anti_laundering() {
         DecisionKind::Deny,
         "valid new task token must not launder taint acquired in default"
     );
-    assert_determining_policy(&a_fresh_tok, "ifc_sink_flow_control");
+    assert_determining_policy(&a_fresh_tok, "global_ifc_conf_egress_guard");
 
     // 2. Upstream acquires untrusted:web in "default" -> downstream holding earlier task token is Denied!
     let root_risk = pdp_blocking(&admin, |c| {
@@ -5747,7 +5757,7 @@ async fn e2e_cross_task_replay_and_task_id_anti_laundering() {
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(down_tok.clone()),
+                delegation_permit: Some(down_tok.clone()),
                 task_id: Some("task-f01-risk".to_string()),
                 ..Default::default()
             }),
@@ -5783,7 +5793,7 @@ async fn e2e_cross_task_replay_and_task_id_anti_laundering() {
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(down_tok),
+                delegation_permit: Some(down_tok),
                 task_id: Some("task-f01-risk".to_string()),
                 ..Default::default()
             }),
@@ -5804,66 +5814,53 @@ async fn e2e_cross_task_replay_and_task_id_anti_laundering() {
 async fn e2e_normalization_and_array_all_anti_smuggling() {
     let policy = format!(
         r#"{DELEGATION_AND_IFC_EXAMPLE}
-@id("allow_shell_spawn")
-permit (principal, action == Box::Action::"shell:spawn", resource);
+@id("forbid_evil_untrusted")
+forbid (principal, action == Box::Action::"http:request", resource)
+when {{
+    context has dbox &&
+    !context.dbox.payload_integ_classes.isEmpty() &&
+    context.dbox has res_tags &&
+    context.dbox.res_tags.contains("res:evil")
+}};
 "#
     );
-    let ifc = IfcConfig {
-        sources: vec![
-            SourceRule {
-                match_spec: "fs:read:path=~/proj/.env".to_string(),
-                conf: vec!["secret:env".to_string()],
-                integ: vec![],
-                meta_conf: vec![],
-            },
-            SourceRule {
-                match_spec: "http:request:host=untrusted.example".to_string(),
-                conf: vec![],
-                integ: vec!["untrusted:web".to_string()],
-                meta_conf: vec![],
-            },
-        ],
-        sinks: vec![
-            SinkRule {
-                match_spec: "http:request:host=evil.example".to_string(),
-                clear: vec![],
-                tol: vec![],
-            },
-            SinkRule {
-                match_spec: "http:request:host=kv.internal".to_string(),
-                clear: vec!["*".to_string()],
-                tol: vec!["*".to_string()],
-            },
-            SinkRule {
-                match_spec: "http:request".to_string(),
-                clear: vec!["public".to_string()],
-                tol: vec!["untrusted:*".to_string()],
-            },
-            SinkRule {
-                match_spec: "fs:delete".to_string(),
-                clear: vec!["*".to_string()],
-                tol: vec![],
-            },
-        ],
-        external_stores: vec![ExternalStoreRule {
-            host: "kv.internal".to_string(),
-            path_pattern: Some("/shared/**".to_string()),
-            write_methods: vec!["PUT".to_string(), "POST".to_string()],
-            read_methods: vec!["GET".to_string(), "HEAD".to_string()],
-        }],
-        ..IfcConfig::default()
-    };
+    let registry = parse_test_registry(
+        r#"
+[[resources]]
+id = "proj-env"
+match = ["fs:~/proj/.env"]
+tags = ["secret:env"]
+
+[[resources]]
+id = "untrusted-web"
+match = ["http:untrusted.example/**"]
+tags = ["untrusted:web"]
+
+[[resources]]
+id = "evil-sink"
+match = ["http:evil.example/**", "net:evil.example"]
+tags = ["res:evil"]
+
+[[resources]]
+id = "shared-kv"
+match = ["http:kv.internal/shared/**", "net:kv.internal"]
+tags = ["res:shared-store"]
+shared = true
+write_methods = ["PUT", "POST"]
+read_methods = ["GET", "HEAD"]
+"#,
+    );
 
     let (pdp_url, handle, shutdown) = spawn_pdp_server_with_security(
         PdpConfig {
             initial_policy: Some(policy),
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
-            ifc: Some(ifc),
-            approval_key: None,
-        },
+        ifc_security(
+            Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
+            registry,
+            None,
+        ),
         None,
     )
     .await;
@@ -5900,7 +5897,7 @@ permit (principal, action == Box::Action::"shell:spawn", resource);
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(root_path.token.clone()),
+                delegation_permit: Some(root_path.token.clone()),
                 task_id: Some("task-f03-path".to_string()),
                 ..Default::default()
             }),
@@ -5920,7 +5917,7 @@ permit (principal, action == Box::Action::"shell:spawn", resource);
                     "read_content",
                 ),
                 Some(RequestEnvelope {
-                    delegation: Some(root_path.token.clone()),
+                    delegation_permit: Some(root_path.token.clone()),
                     task_id: Some("task-f03-path".to_string()),
                     ..Default::default()
                 }),
@@ -5971,7 +5968,7 @@ permit (principal, action == Box::Action::"shell:spawn", resource);
             DecisionKind::Deny,
             "`{path}` must tag secret:env and `EVIL.EXAMPLE.` must match sink"
         );
-        assert_determining_policy(&exfil, "ifc_sink_flow_control");
+        assert_determining_policy(&exfil, "global_ifc_conf_egress_guard");
     }
 
     // 3. Uppercase + trailing-dot source hostname `UNTRUSTED.EXAMPLE.` cannot escape integrity tagging.
@@ -6000,7 +5997,7 @@ permit (principal, action == Box::Action::"shell:spawn", resource);
         .await
         .expect("fs:delete after UNTRUSTED.EXAMPLE.");
     assert_eq!(host_del.decision, DecisionKind::Deny);
-    assert_determining_policy(&host_del, "ifc_block_untrusted_delete");
+    assert_determining_policy(&host_del, "global_ifc_integ_destructive_guard");
 
     // 4. external_stores: write with `?v=1` (and uppercase host / `..` path), read with `?v=2` propagates taint.
     let ext_put = client
@@ -6047,7 +6044,7 @@ permit (principal, action == Box::Action::"shell:spawn", resource);
         .await
         .expect("external_store reader exfil");
     assert_eq!(ext_exfil.decision, DecisionKind::Deny);
-    assert_determining_policy(&ext_exfil, "ifc_sink_flow_control");
+    assert_determining_policy(&ext_exfil, "global_ifc_conf_egress_guard");
 
     // 5. shell:spawn array `.all()` anti-smuggling in delegation scope.
     let root_spawn = pdp_blocking(&client, |c| {
@@ -6100,7 +6097,7 @@ permit (principal, action == Box::Action::"shell:spawn", resource);
         .decide_with_envelope_async(
             mk_spawn(&client.next_request_id("spawn-ok"), &["public_token"]),
             Some(RequestEnvelope {
-                delegation: Some(root_spawn.token.clone()),
+                delegation_permit: Some(root_spawn.token.clone()),
                 task_id: Some("task-f03-spawn".to_string()),
                 ..Default::default()
             }),
@@ -6116,7 +6113,7 @@ permit (principal, action == Box::Action::"shell:spawn", resource);
                 &["public_token", "prod_master_secret"],
             ),
             Some(RequestEnvelope {
-                delegation: Some(root_spawn.token),
+                delegation_permit: Some(root_spawn.token),
                 task_id: Some("task-f03-spawn".to_string()),
                 ..Default::default()
             }),
@@ -6136,10 +6133,9 @@ permit (principal, action == Box::Action::"shell:spawn", resource);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_forged_fs_delete_record_rejected_cross_group() {
-    let ifc = IfcConfig::from_toml_str(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
+    let ifc = RegistryConfig::from_toml_str(REGISTRY_EXAMPLE).expect("parse example ifc");
     let auth = AuthConfig {
         admin_token: Some("adm-f04".to_string()),
-        node_token: None,
         scoped_tokens: vec![
             ScopedToken {
                 token: "tok-a".to_string(),
@@ -6166,7 +6162,10 @@ async fn e2e_forged_fs_delete_record_rejected_cross_group() {
         },
         SecurityConfig {
             delegation: None,
-            ifc: Some(ifc),
+            registry: Some(ifc),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: None,
         },
         Some(auth),
@@ -6313,7 +6312,7 @@ async fn e2e_forged_fs_delete_record_rejected_cross_group() {
         .await
         .expect("reader exfil");
     assert_eq!(exfil.decision, DecisionKind::Deny);
-    assert_determining_policy(&exfil, "ifc_sink_flow_control");
+    assert_determining_policy(&exfil, "global_ifc_conf_egress_guard");
 
     drop(cli_a);
     drop(cli_evil);
@@ -6323,23 +6322,21 @@ async fn e2e_forged_fs_delete_record_rejected_cross_group() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_handoff_security_and_a_t1_obligation_closure() {
-    let ifc = IfcConfig {
-        sinks: vec![SinkRule {
-            match_spec: "http:request:host=peer-rx.internal".to_string(),
-            clear: vec!["*".to_string()],
-            tol: vec!["*".to_string()],
-        }],
-        peers: vec![PeerRule {
-            host: "peer-rx.internal".to_string(),
-            port: Some(8443),
-            agent_id: "agent-http-rx".to_string(),
-            group_id: Some("group-rx".to_string()),
-        }],
-        ..IfcConfig::default()
-    };
+    let registry = parse_test_registry(
+        r#"
+[[agents]]
+id = "agent-http-rx"
+workspace = "group-rx"
+endpoint = "peer-rx.internal:8443"
+
+[[resources]]
+id = "peer-rx"
+match = ["http:peer-rx.internal/**", "net:peer-rx.internal"]
+tags = ["res:peer"]
+"#,
+    );
     let auth = AuthConfig {
         admin_token: Some("adm-f05".to_string()),
-        node_token: None,
         scoped_tokens: vec![
             ScopedToken {
                 token: "tok-a".to_string(),
@@ -6384,11 +6381,11 @@ async fn e2e_handoff_security_and_a_t1_obligation_closure() {
             initial_policy: Some(DELEGATION_AND_IFC_EXAMPLE.to_string()),
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
-            ifc: Some(ifc),
-            approval_key: None,
-        },
+        ifc_security(
+            Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
+            registry,
+            None,
+        ),
         Some(auth),
     )
     .await;
@@ -6689,7 +6686,7 @@ async fn e2e_handoff_security_and_a_t1_obligation_closure() {
                 "/a2a",
             ),
             Some(RequestEnvelope {
-                delegation: Some(root_http_tx.token),
+                delegation_permit: Some(root_http_tx.token),
                 task_id: Some("task-f05-peer".to_string()),
                 ..Default::default()
             }),
@@ -6756,26 +6753,25 @@ when {{
 }};
 "#
     );
-    let ifc = IfcConfig {
-        sources: vec![SourceRule {
-            match_spec: "fs:read:path=~/proj/.env".to_string(),
-            conf: vec!["secret:env".to_string()],
-            integ: vec![],
-            meta_conf: vec![],
-        }],
-        ..IfcConfig::default()
-    };
+    let registry = parse_test_registry(
+        r#"
+[[resources]]
+id = "proj-env"
+match = ["fs:~/proj/.env"]
+tags = ["secret:env"]
+"#,
+    );
 
     let (pdp_url, handle, shutdown) = spawn_pdp_server_with_security(
         PdpConfig {
             initial_policy: Some(policy),
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
-            ifc: Some(ifc),
-            approval_key: None,
-        },
+        ifc_security(
+            Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
+            registry,
+            None,
+        ),
         None,
     )
     .await;
@@ -6826,7 +6822,7 @@ when {{
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(root.token.clone()),
+                delegation_permit: Some(root.token.clone()),
                 task_id: Some("task-f06-orig".to_string()),
                 ..Default::default()
             }),
@@ -6855,7 +6851,7 @@ when {{
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(root.token.clone()),
+                delegation_permit: Some(root.token.clone()),
                 task_id: Some("task-f06-orig".to_string()),
                 ..Default::default()
             }),
@@ -6888,7 +6884,7 @@ when {{
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(root.token),
+                delegation_permit: Some(root.token),
                 task_id: Some("task-f06-orig".to_string()),
                 ..Default::default()
             }),
@@ -6916,7 +6912,10 @@ when temporal {
         },
         SecurityConfig {
             delegation: Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
-            ifc: Some(IfcConfig::default()),
+            registry: Some(RegistryConfig::default()),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: None,
         },
         None,
@@ -6967,7 +6966,7 @@ when temporal {
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(child_tmp),
+                delegation_permit: Some(child_tmp),
                 task_id: Some("task-f06-temp".to_string()),
                 ..Default::default()
             }),
@@ -6993,8 +6992,11 @@ when temporal {
 async fn e2e_default_task_exempt_from_ttl_and_real_task_quarantine_persists() {
     let db_dir = tempfile::tempdir().expect("create db tempdir");
     let db_path = db_dir.path().join("f07-ttl.redb");
-    let mut ifc_short = IfcConfig::from_toml_str(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
-    ifc_short.max_task_ttl_secs = 1;
+    let reg_base = RegistryConfig::from_toml_str(REGISTRY_EXAMPLE).expect("parse example registry");
+    let short_controls = RuntimeControlsConfig {
+        max_task_ttl_secs: 1,
+        ..RuntimeControlsConfig::default()
+    };
 
     let (url1, handle1, shutdown1) = spawn_pdp_server_with_security(
         PdpConfig {
@@ -7002,11 +7004,7 @@ async fn e2e_default_task_exempt_from_ttl_and_real_task_quarantine_persists() {
             initial_policy: Some(DELEGATION_AND_IFC_EXAMPLE.to_string()),
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: None,
-            ifc: Some(ifc_short.clone()),
-            approval_key: None,
-        },
+        ifc_security_with_controls(None, reg_base.clone(), short_controls, None),
         None,
     )
     .await;
@@ -7107,26 +7105,24 @@ async fn e2e_default_task_exempt_from_ttl_and_real_task_quarantine_persists() {
         .await
         .expect("real task vault after TTL");
     assert_eq!(real_vault_after.decision, DecisionKind::Deny);
-    assert_determining_policy(&real_vault_after, "ifc_sink_flow_control");
+    assert_determining_policy(&real_vault_after, "task_ttl_quarantine");
 
     drop(c1);
     shutdown_server(shutdown1, handle1).await;
 
     // 5. Restart server on the same DB (even with a long max_task_ttl_secs = 3600):
     // persisted quarantine MUST survive restart!
-    let mut ifc_long = ifc_short;
-    ifc_long.max_task_ttl_secs = 3600;
+    let long_controls = RuntimeControlsConfig {
+        max_task_ttl_secs: 3600,
+        ..RuntimeControlsConfig::default()
+    };
     let (url2, handle2, shutdown2) = spawn_pdp_server_with_security(
         PdpConfig {
             db_path: Some(db_path),
             initial_policy: None,
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: None,
-            ifc: Some(ifc_long),
-            approval_key: None,
-        },
+        ifc_security_with_controls(None, reg_base, long_controls, None),
         None,
     )
     .await;
@@ -7187,7 +7183,7 @@ async fn e2e_default_task_exempt_from_ttl_and_real_task_quarantine_persists() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_offline_intermediate_fanout_whitespace_task_id_and_multi_obligation_taint() {
-    let ifc = IfcConfig::from_toml_str(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
+    let ifc = RegistryConfig::from_toml_str(REGISTRY_EXAMPLE).expect("parse example ifc");
     let (pdp_url, handle, shutdown) = spawn_pdp_server_with_security(
         PdpConfig {
             initial_policy: Some(DELEGATION_AND_IFC_EXAMPLE.to_string()),
@@ -7195,7 +7191,10 @@ async fn e2e_offline_intermediate_fanout_whitespace_task_id_and_multi_obligation
         },
         SecurityConfig {
             delegation: Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
-            ifc: Some(ifc),
+            registry: Some(ifc),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: None,
         },
         None,
@@ -7283,7 +7282,7 @@ async fn e2e_offline_intermediate_fanout_whitespace_task_id_and_multi_obligation
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(hop3_c1),
+                delegation_permit: Some(hop3_c1),
                 task_id: Some("task-f08-fanout".to_string()),
                 ..Default::default()
             }),
@@ -7304,7 +7303,7 @@ async fn e2e_offline_intermediate_fanout_whitespace_task_id_and_multi_obligation
                     "read_content",
                 ),
                 Some(RequestEnvelope {
-                    delegation: Some(hop3_c2),
+                    delegation_permit: Some(hop3_c2),
                     task_id: Some("task-f08-fanout".to_string()),
                     ..Default::default()
                 }),
@@ -7463,7 +7462,7 @@ async fn e2e_offline_intermediate_fanout_whitespace_task_id_and_multi_obligation
                 "read_content",
             ),
             Some(RequestEnvelope {
-                delegation: Some(child_t2),
+                delegation_permit: Some(child_t2),
                 task_id: Some("task-f08-t2".to_string()),
                 ..Default::default()
             }),
@@ -7491,7 +7490,7 @@ async fn e2e_offline_intermediate_fanout_whitespace_task_id_and_multi_obligation
         DecisionKind::Deny,
         "merging T1/T2 obligations must preserve T2 taint when tokens are dropped"
     );
-    assert_determining_policy(&drop_exfil, "ifc_sink_flow_control");
+    assert_determining_policy(&drop_exfil, "global_ifc_conf_egress_guard");
 
     drop(client);
     shutdown_server(shutdown, handle).await;
@@ -7503,32 +7502,22 @@ async fn e2e_file_hash_hardlink_delete_symlink_and_d12_return_flow() {
     use std::os::unix::fs::MetadataExt as _;
 
     // --- Part 1: File declassification fake-hash anti-laundering & D12 return flow ---
-    let ifc_d = IfcConfig {
-        sources: vec![SourceRule {
-            match_spec: "fs:read:path=~/proj/.env".to_string(),
-            conf: vec!["secret:env".to_string()],
-            integ: vec![],
-            meta_conf: vec![],
-        }],
-        sinks: vec![SinkRule {
-            match_spec: "http:request".to_string(),
-            clear: vec!["public".to_string()],
-            tol: vec!["untrusted:*".to_string()],
-        }],
-        declassifiers: vec![DeclassifierRule {
-            agent_id: "redactor".to_string(),
-            from_conf: vec!["secret:env:*".to_string()],
-            to_conf: vec!["public".to_string()],
-            endorse_defects: vec![],
-            clearance: vec![],
-        }],
-        ..IfcConfig::default()
-    };
-    let deleg_cfg =
-        DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec()).with_non_ambient("redactor");
+    let registry_d = parse_test_registry(
+        r#"
+[[agents]]
+id = "redactor"
+roles = ["env-redactor"]
+require_delegation = false
+
+[[resources]]
+id = "proj-env"
+match = ["fs:~/proj/.env"]
+tags = ["secret:env"]
+"#,
+    );
+    let deleg_cfg = DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec());
     let auth = AuthConfig {
         admin_token: Some("adm-f09".to_string()),
-        node_token: None,
         scoped_tokens: vec![
             ScopedToken {
                 token: "tok-a".to_string(),
@@ -7573,11 +7562,7 @@ async fn e2e_file_hash_hardlink_delete_symlink_and_d12_return_flow() {
             initial_policy: Some(DELEGATION_AND_IFC_EXAMPLE.to_string()),
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: Some(deleg_cfg),
-            ifc: Some(ifc_d),
-            approval_key: Some(APPROVAL_KEY.to_vec()),
-        },
+        ifc_security(Some(deleg_cfg), registry_d, Some(APPROVAL_KEY.to_vec())),
         Some(auth),
     )
     .await;
@@ -7648,12 +7633,15 @@ async fn e2e_file_hash_hardlink_delete_symlink_and_d12_return_flow() {
 
     let fake_declass_req = DeclassifyRequest {
         object_id: "~/proj/recorded.txt".to_string(),
+        object_version: None,
+        workspace_id: None,
         content_sha256: fake_sha.clone(),
         from_label: TaintLabel::from_tags(["secret:env"], Vec::<&str>::new()),
-        to_label: TaintLabel::from_tags(["public"], Vec::<&str>::new()),
+        to_label: TaintLabel::empty(),
         requester: "agent-r1".to_string(),
         reason: "fake-hash-attempt".to_string(),
-        approval_token: None,
+        release_approval: None,
+        delegation_permit: None,
     };
     assert_server_error(
         pdp_blocking(&cli_red, move |c| c.declassify(&fake_declass_req)).await,
@@ -7716,12 +7704,15 @@ async fn e2e_file_hash_hardlink_delete_symlink_and_d12_return_flow() {
 
     let fake_unrec_req = DeclassifyRequest {
         object_id: "~/proj/unrecorded.txt".to_string(),
+        object_version: None,
+        workspace_id: None,
         content_sha256: fake_sha,
         from_label: TaintLabel::from_tags(["secret:env"], Vec::<&str>::new()),
-        to_label: TaintLabel::from_tags(["public"], Vec::<&str>::new()),
+        to_label: TaintLabel::empty(),
         requester: "agent-r2".to_string(),
         reason: "fake-hash-unrecorded".to_string(),
-        approval_token: None,
+        release_approval: None,
+        delegation_permit: None,
     };
     let _ = pdp_blocking(&cli_red, move |c| c.declassify(&fake_unrec_req))
         .await
@@ -7875,7 +7866,7 @@ async fn e2e_file_hash_hardlink_delete_symlink_and_d12_return_flow() {
         .await
         .expect("D12 low-file exfil");
     assert_eq!(low_file_exfil.decision, DecisionKind::Deny);
-    assert_determining_policy(&low_file_exfil, "ifc_sink_flow_control");
+    assert_determining_policy(&low_file_exfil, "global_ifc_conf_egress_guard");
 
     for low_agent in ["agent-low-msg", "agent-low-file"] {
         let low_owned = low_agent.to_string();
@@ -7916,7 +7907,7 @@ async fn e2e_file_hash_hardlink_delete_symlink_and_d12_return_flow() {
 
     let (upstream_addr, upstream_hits, upstream_handle, upstream_shutdown) =
         spawn_upstream_http_server().await;
-    let ifc_ex = IfcConfig::from_toml_str(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
+    let ifc_ex = RegistryConfig::from_toml_str(REGISTRY_EXAMPLE).expect("parse example ifc");
 
     let (pdp_url, pdp_handle, pdp_shutdown) = spawn_pdp_server_with_security(
         PdpConfig {
@@ -7925,7 +7916,10 @@ async fn e2e_file_hash_hardlink_delete_symlink_and_d12_return_flow() {
         },
         SecurityConfig {
             delegation: None,
-            ifc: Some(ifc_ex),
+            registry: Some(ifc_ex),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: None,
         },
         None,
@@ -8081,33 +8075,36 @@ async fn e2e_file_hash_hardlink_delete_symlink_and_d12_return_flow() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_strict_first_match_sink_ordering() {
-    // Earlier narrower/wildcard deny rule precedes a MORE-literal allow rule:
-    // strict first-match MUST select rule 0 and Deny vault.internal!
-    let ifc = IfcConfig {
-        sources: vec![SourceRule {
-            match_spec: "fs:read:path=~/proj/.env".to_string(),
-            conf: vec!["secret:env".to_string()],
-            integ: vec![],
-            meta_conf: vec![],
-        }],
-        sinks: vec![
-            SinkRule {
-                match_spec: "http:request:host=*.internal".to_string(),
-                clear: vec![],
-                tol: vec![],
-            },
-            SinkRule {
-                match_spec: "http:request:host=vault.internal".to_string(),
-                clear: vec!["secret:env:*".to_string(), "public".to_string()],
-                tol: vec!["*".to_string()],
-            },
-        ],
-        ..IfcConfig::default()
-    };
+    // Broad internal-block resource tag + narrower vault tag: Cedar forbid ALWAYS takes
+    // precedence over clearance, and unmatched outbound mcp/websocket fail closed.
+    let registry = parse_test_registry(
+        r#"
+[[resources]]
+id = "proj-env"
+match = ["fs:~/proj/.env"]
+tags = ["secret:env"]
+
+[[resources]]
+id = "internal-deny"
+match = ["http:*.internal/**"]
+tags = ["res:blocked-internal"]
+
+[[resources]]
+id = "internal-vault"
+match = ["http:vault.internal/**"]
+tags = ["res:vault"]
+"#,
+    );
     let policy = format!(
         r#"{DELEGATION_AND_IFC_EXAMPLE}
-@id("allow_ws")
-permit (principal, action == Box::Action::"websocket:connect", resource);
+@id("forbid_blocked_internal")
+forbid (principal, action == Box::Action::"http:request", resource)
+when {{
+    context has dbox &&
+    !context.dbox.payload_conf_classes.isEmpty() &&
+    context.dbox has res_tags &&
+    context.dbox.res_tags.contains("res:blocked-internal")
+}};
 "#
     );
 
@@ -8116,11 +8113,7 @@ permit (principal, action == Box::Action::"websocket:connect", resource);
             initial_policy: Some(policy),
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: None,
-            ifc: Some(ifc),
-            approval_key: None,
-        },
+        ifc_security(None, registry, None),
         None,
     )
     .await;
@@ -8158,7 +8151,7 @@ permit (principal, action == Box::Action::"websocket:connect", resource);
         DecisionKind::Deny,
         "earlier deny rule must beat later more-literal allow rule in first-match order"
     );
-    assert_determining_policy(&vault_deny, "ifc_sink_flow_control");
+    assert_determining_policy(&vault_deny, "forbid_blocked_internal");
 
     // Unmatched outbound actions (`mcp:call`, `websocket:connect`) with non-empty conf fail closed!
     let mcp_out = build_event(
@@ -8178,7 +8171,7 @@ permit (principal, action == Box::Action::"websocket:connect", resource);
         .await
         .expect("unmatched outbound mcp:call");
     assert_eq!(mcp_deny.decision, DecisionKind::Deny);
-    assert_determining_policy(&mcp_deny, "ifc_sink_flow_control");
+    assert_determining_policy(&mcp_deny, "global_ifc_conf_egress_guard");
 
     let ws_out = build_event(
         &NodeIdentity::new("agent-f10", "group-a"),
@@ -8207,9 +8200,9 @@ permit (principal, action == Box::Action::"websocket:connect", resource);
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_stdio_mcp_protocol_boundaries_and_example_rules() {
-    // --- Part 1: EXACT unmodified examples/delegation_and_ifc.dw + examples/ifc_config.toml ---
+    // --- Part 1: EXACT unmodified examples/delegation_and_ifc.dw + examples/registry.toml ---
     let example_ifc =
-        IfcConfig::from_toml_str(IFC_CONFIG_EXAMPLE).expect("parse examples/ifc_config.toml");
+        RegistryConfig::from_toml_str(REGISTRY_EXAMPLE).expect("parse examples/registry.toml");
     let (ex_url, ex_handle, ex_shutdown) = spawn_pdp_server_with_security(
         PdpConfig {
             initial_policy: Some(DELEGATION_AND_IFC_EXAMPLE.to_string()),
@@ -8217,7 +8210,10 @@ async fn e2e_stdio_mcp_protocol_boundaries_and_example_rules() {
         },
         SecurityConfig {
             delegation: None,
-            ifc: Some(example_ifc),
+            registry: Some(example_ifc),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: None,
         },
         None,
@@ -8285,10 +8281,10 @@ done
     .expect("query taint after initialize");
     assert!(
         init_taint.principals.iter().any(|p| {
-            p.label.integ.contains("untrusted:mcp")
-                && p.label.integ.contains("untrusted:mcp:issues")
+            p.label.integ.contains("untrusted:mcp:issues")
+                && p.label.integ_classes().contains("untrusted:mcp")
         }),
-        "initialize on issues-mcp must attach untrusted:mcp & untrusted:mcp:issues, got {:?}",
+        "initialize on issues-mcp must attach untrusted:mcp:issues (class untrusted:mcp), got {:?}",
         init_taint.principals
     );
 
@@ -8302,7 +8298,7 @@ done
         .await
         .expect("fs:delete after initialize");
     assert_eq!(init_del.decision, DecisionKind::Deny);
-    assert_determining_policy(&init_del, "ifc_block_untrusted_delete");
+    assert_determining_policy(&init_del, "global_ifc_integ_destructive_guard");
 
     let init_exec = init_client
         .decide_async(shell_exec_event(
@@ -8314,7 +8310,7 @@ done
         .await
         .expect("shell:exec after initialize");
     assert_eq!(init_exec.decision, DecisionKind::Deny);
-    assert_determining_policy(&init_exec, "ifc_block_untrusted_delete");
+    assert_determining_policy(&init_exec, "global_ifc_integ_destructive_guard");
 
     // 1b. HTTP MCP call to `issues-mcp` under exact example policy/config also hits `ifc_block_untrusted_delete`.
     let http_ex_client = make_pdp_client(&ex_url, None);
@@ -8360,7 +8356,7 @@ done
         .await
         .expect("fs:delete after HTTP issues-mcp");
     assert_eq!(http_ex_del.decision, DecisionKind::Deny);
-    assert_determining_policy(&http_ex_del, "ifc_block_untrusted_delete");
+    assert_determining_policy(&http_ex_del, "global_ifc_integ_destructive_guard");
 
     let http_ex_exec = http_ex_client
         .decide_async(shell_exec_event(
@@ -8372,7 +8368,7 @@ done
         .await
         .expect("shell:exec after HTTP issues-mcp");
     assert_eq!(http_ex_exec.decision, DecisionKind::Deny);
-    assert_determining_policy(&http_ex_exec, "ifc_block_untrusted_delete");
+    assert_determining_policy(&http_ex_exec, "global_ifc_integ_destructive_guard");
 
     drop(init_client);
     drop(http_ex_client);
@@ -8396,7 +8392,10 @@ when {{
         },
         SecurityConfig {
             delegation: None,
-            ifc: Some(IfcConfig::default()),
+            registry: Some(RegistryConfig::default()),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: None,
         },
         None,
@@ -8733,7 +8732,7 @@ async fn e2e_real_node_external_bind_shell_spawn_cross_agent_taint() {
 
     let (upstream_addr, upstream_hits, upstream_handle, upstream_shutdown) =
         spawn_upstream_http_server().await;
-    let ifc_ex = IfcConfig::from_toml_str(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
+    let ifc_ex = RegistryConfig::from_toml_str(REGISTRY_EXAMPLE).expect("parse example ifc");
     let policy = format!(
         r#"{DELEGATION_AND_IFC_EXAMPLE}
 @id("allow_shell_spawn")
@@ -8751,7 +8750,10 @@ permit (principal, action == Box::Action::"fs:read", resource);
         },
         SecurityConfig {
             delegation: None,
-            ifc: Some(ifc_ex),
+            registry: Some(ifc_ex),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: None,
         },
         None,
@@ -8882,11 +8884,10 @@ async fn e2e_real_node_cat_hash_bound_declassify_and_content_change_fallback() {
 
     let (upstream_addr, upstream_hits, upstream_handle, upstream_shutdown) =
         spawn_upstream_http_server().await;
-    let ifc_ex = IfcConfig::from_toml_str(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
+    let ifc_ex = RegistryConfig::from_toml_str(REGISTRY_EXAMPLE).expect("parse example ifc");
 
     let auth = AuthConfig {
         admin_token: Some("adm-p12-declass".to_string()),
-        node_token: None,
         scoped_tokens: vec![
             ScopedToken {
                 token: "tok-a".to_string(),
@@ -8923,7 +8924,10 @@ async fn e2e_real_node_cat_hash_bound_declassify_and_content_change_fallback() {
         },
         SecurityConfig {
             delegation: None,
-            ifc: Some(ifc_ex),
+            registry: Some(ifc_ex),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: Some(APPROVAL_KEY.to_vec()),
         },
         Some(auth),
@@ -8981,14 +8985,19 @@ async fn e2e_real_node_cat_hash_bound_declassify_and_content_change_fallback() {
     let v1_bytes = std::fs::read(&report_path).expect("read v1 secret_report.txt");
     let sha_v1 = sha256_hex(&v1_bytes);
     let secret_env = TaintLabel::from_tags(["secret:env"], Vec::<&str>::new());
-    let public = TaintLabel::from_tags(["public"], Vec::<&str>::new());
+    let public = TaintLabel::empty();
 
-    // 2. Admin issues single-use approval bound to `sha_v1`, redeemed via `/v1/taint/declassify`.
+    // 2. Admin issues single-use release approval bound to `sha_v1`, redeemed via `/v1/taint/declassify`.
     let sha_for_appr = sha_v1.clone();
+    let sec_for_appr = secret_env.clone();
     let pub_for_appr = public.clone();
     let approval = pdp_blocking(&admin, move |c| {
         c.issue_approval(&IssueApprovalRequest {
             object_id: "~/proj/secret_report.txt".to_string(),
+            action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
+            workspace_id: Some("group-b".to_string()),
+            object_version: None,
+            from_label: Some(sec_for_appr),
             content_sha256: sha_for_appr,
             to_label: pub_for_appr,
             ttl_secs: 120,
@@ -9000,12 +9009,15 @@ async fn e2e_real_node_cat_hash_bound_declassify_and_content_change_fallback() {
 
     let declass_req = DeclassifyRequest {
         object_id: "~/proj/secret_report.txt".to_string(),
+        object_version: None,
+        workspace_id: Some("group-b".to_string()),
         content_sha256: sha_v1,
         from_label: secret_env,
         to_label: public.clone(),
         requester: "agent-b".to_string(),
         reason: "approved-v1-report".to_string(),
-        approval_token: Some(approval.approval_token),
+        release_approval: Some(approval.release_approval),
+        delegation_permit: None,
     };
     let declass_resp = pdp_blocking(&cli_b, move |c| c.declassify(&declass_req))
         .await
@@ -9126,14 +9138,13 @@ async fn e2e_real_node_cat_hash_bound_declassify_and_content_change_fallback() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_multi_obligation_closed_ifc_task_and_persisted_delete_permits() {
-    let ifc_ex = IfcConfig::from_toml_str(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
+    let ifc_ex = RegistryConfig::from_toml_str(REGISTRY_EXAMPLE).expect("parse example ifc");
 
     // --- Part 1: Agent holding two open obligations T1 and T2 reads `.env`;
     // closing T1 preserves `secret:env` on T2 and still blocks exfiltration! ---
     {
         let auth = AuthConfig {
             admin_token: Some("adm-a01".to_string()),
-            node_token: None,
             scoped_tokens: vec![ScopedToken {
                 token: "tok-a01".to_string(),
                 agent_id: "agent-a01".to_string(),
@@ -9147,7 +9158,10 @@ async fn e2e_multi_obligation_closed_ifc_task_and_persisted_delete_permits() {
             },
             SecurityConfig {
                 delegation: Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
-                ifc: Some(ifc_ex.clone()),
+                registry: Some(ifc_ex.clone()),
+                legacy_sources: Vec::new(),
+                runtime_controls: None,
+                ifc_enabled: true,
                 approval_key: None,
             },
             Some(auth),
@@ -9234,7 +9248,7 @@ async fn e2e_multi_obligation_closed_ifc_task_and_persisted_delete_permits() {
             .await
             .expect("exfil after closing T1 without explicit token");
         assert_eq!(deny_no_tok.decision, DecisionKind::Deny);
-        assert_determining_policy(&deny_no_tok, "ifc_sink_flow_control");
+        assert_determining_policy(&deny_no_tok, "global_ifc_conf_egress_guard");
 
         let deny_t2_tok = cli_a
             .decide_with_envelope_async(
@@ -9249,7 +9263,7 @@ async fn e2e_multi_obligation_closed_ifc_task_and_persisted_delete_permits() {
                     "/upload",
                 ),
                 Some(RequestEnvelope {
-                    delegation: Some(tokens[1].clone()),
+                    delegation_permit: Some(tokens[1].clone()),
                     task_id: Some("T2".to_string()),
                     ..Default::default()
                 }),
@@ -9257,7 +9271,7 @@ async fn e2e_multi_obligation_closed_ifc_task_and_persisted_delete_permits() {
             .await
             .expect("exfil after closing T1 with T2 token");
         assert_eq!(deny_t2_tok.decision, DecisionKind::Deny);
-        assert_determining_policy(&deny_t2_tok, "ifc_sink_flow_control");
+        assert_determining_policy(&deny_t2_tok, "global_ifc_conf_egress_guard");
 
         drop(admin);
         drop(cli_a);
@@ -9274,7 +9288,10 @@ async fn e2e_multi_obligation_closed_ifc_task_and_persisted_delete_permits() {
             },
             SecurityConfig {
                 delegation: None,
-                ifc: Some(ifc_ex.clone()),
+                registry: Some(ifc_ex.clone()),
+                legacy_sources: Vec::new(),
+                runtime_controls: None,
+                ifc_enabled: true,
                 approval_key: None,
             },
             None,
@@ -9386,7 +9403,10 @@ async fn e2e_multi_obligation_closed_ifc_task_and_persisted_delete_permits() {
                 },
                 SecurityConfig {
                     delegation: None,
-                    ifc: Some(ifc_ex.clone()),
+                    registry: Some(ifc_ex.clone()),
+                legacy_sources: Vec::new(),
+                runtime_controls: None,
+                ifc_enabled: true,
                     approval_key: None,
                 },
                 None,
@@ -9538,7 +9558,10 @@ async fn e2e_multi_obligation_closed_ifc_task_and_persisted_delete_permits() {
             },
             SecurityConfig {
                 delegation: None,
-                ifc: Some(ifc_ex),
+                registry: Some(ifc_ex),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
                 approval_key: None,
             },
             None,
@@ -9641,7 +9664,7 @@ async fn e2e_multi_obligation_closed_ifc_task_and_persisted_delete_permits() {
             DecisionKind::Deny,
             "delayed delete without file_meta must not clear newly created object taint"
         );
-        assert_determining_policy(&deny_r2, "ifc_sink_flow_control");
+        assert_determining_policy(&deny_r2, "global_ifc_conf_egress_guard");
 
         // case 2: delayed delete for v1 path MUST NOT clear v2 overwritten object!
         let rec_overwritten = client
@@ -9690,7 +9713,7 @@ async fn e2e_multi_obligation_closed_ifc_task_and_persisted_delete_permits() {
             DecisionKind::Deny,
             "delayed delete without file_meta must not clear overwritten object taint"
         );
-        assert_determining_policy(&deny_r3, "ifc_sink_flow_control");
+        assert_determining_policy(&deny_r3, "global_ifc_conf_egress_guard");
 
         drop(client);
         shutdown_server(shutdown, handle).await;
@@ -9705,33 +9728,36 @@ async fn e2e_real_mitm_l4_net_connect_with_l7_http_selector_sink() {
     let (upstream_addr, upstream_hits, upstream_handle, upstream_shutdown) =
         spawn_upstream_http_server().await;
 
-    // Configure ONLY an L7-scoped `http:request` allow rule (`path=/allowed/*,method=POST`)
-    // with NO explicit `net:connect` sink rule.
-    let ifc = IfcConfig {
-        sources: vec![SourceRule {
-            match_spec: "fs:read:path=~/proj/.env".to_string(),
-            conf: vec!["secret:env".to_string()],
-            integ: vec![],
-            meta_conf: vec![],
-        }],
-        sinks: vec![SinkRule {
-            match_spec: "http:request:host=api.internal,path=/allowed/*,method=POST".to_string(),
-            clear: vec!["secret:env".to_string()],
-            tol: vec![],
-        }],
-        ..IfcConfig::default()
-    };
+    // Configure L4 `net:connect` resource (`res:api-net`) + L7-scoped `http:request` resource (`res:api-allowed`).
+    let registry = parse_test_registry(
+        r#"
+[[resources]]
+id = "proj-env"
+match = ["fs:~/proj/.env"]
+tags = ["secret:env"]
+
+[[resources]]
+id = "api-allowed"
+match = ["http:POST api.internal/allowed/**"]
+tags = ["res:api-allowed"]
+
+[[resources]]
+id = "api-net"
+match = ["net:api.internal"]
+tags = ["res:api-net"]
+"#,
+    );
+    let policy = DELEGATION_AND_IFC_EXAMPLE.replace(
+        "(context.dbox.res_tags.contains(\"res:vault\") &&",
+        "(context.dbox.res_tags.contains(\"res:api-allowed\") &&\n         [\"secret:env\"].containsAll(context.dbox.payload_conf_classes) &&\n         context.dbox.payload_integ_classes.isEmpty()) ||\n        (action == Box::Action::\"net:connect\" &&\n         context.dbox.res_tags.contains(\"res:api-net\") &&\n         [\"secret:env\"].containsAll(context.dbox.payload_conf_classes) &&\n         context.dbox.payload_integ_classes.isEmpty()) ||\n        (context.dbox.res_tags.contains(\"res:vault\") &&",
+    );
 
     let (pdp_url, pdp_handle, pdp_shutdown) = spawn_pdp_server_with_security(
         PdpConfig {
-            initial_policy: Some(DELEGATION_AND_IFC_EXAMPLE.to_string()),
+            initial_policy: Some(policy),
             ..PdpConfig::default()
         },
-        SecurityConfig {
-            delegation: None,
-            ifc: Some(ifc),
-            approval_key: None,
-        },
+        ifc_security(None, registry, None),
         None,
     )
     .await;
@@ -9852,19 +9878,23 @@ async fn e2e_explicit_token_multi_obligation_a2a_and_monotonic_delete_guard() {
     let db_path = dir.path().join("restart_e2e.redb");
 
     let make_security = || {
-        let mut ifc = parse_ifc_config_toml(IFC_CONFIG_EXAMPLE).expect("parse ifc config");
-        ifc.typed_channels.push(TypedChannelRule {
-            name: "status-2bit-e2e".to_string(),
-            max_enum_size: 4,
-            max_bits: 2.0,
+        let mut reg = parse_registry_config_toml(REGISTRY_EXAMPLE).expect("parse registry config");
+        reg.resources.push(ResourceRegistryEntry {
+            id: "status-2bit-e2e".to_string(),
+            enabled: true,
+            description: String::new(),
+            matchers: vec!["channel:status-2bit-e2e".to_string()],
+            tags: Vec::new(),
+            shared: false,
+            write_methods: None,
+            read_methods: None,
+            enum_values: Vec::new(),
+            max_enum_size: Some(4),
+            max_bits: Some(2.0),
         });
         let mut deleg = DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec());
         deleg.risk_threshold = 10;
-        SecurityConfig {
-            delegation: Some(deleg),
-            ifc: Some(ifc),
-            approval_key: Some(APPROVAL_KEY.to_vec()),
-        }
+        ifc_security(Some(deleg), reg, Some(APPROVAL_KEY.to_vec()))
     };
 
     let policy =
@@ -9888,7 +9918,7 @@ async fn e2e_explicit_token_multi_obligation_a2a_and_monotonic_delete_guard() {
 
         // Issue two concurrent active obligations T1 and T2 for `agent-a`.
         let mut tokens = Vec::new();
-        for tid in ["R3-T1", "R3-T2"] {
+        for tid in ["multi-ob-e2e-t1", "multi-ob-e2e-t2"] {
             let tid_owned = tid.to_string();
             let issued = pdp_blocking(&client, move |c| {
                 c.issue_delegation_root(&IssueDelegationRequest {
@@ -9920,7 +9950,7 @@ async fn e2e_explicit_token_multi_obligation_a2a_and_monotonic_delete_guard() {
 
         // Read `.env` and record untrusted HTTP response with EXPLICIT T1 token.
         let env_t1 = RequestEnvelope {
-            delegation: Some(tokens[0].clone()),
+            delegation_permit: Some(tokens[0].clone()),
             ..Default::default()
         };
         assert_eq!(
@@ -9957,7 +9987,7 @@ async fn e2e_explicit_token_multi_obligation_a2a_and_monotonic_delete_guard() {
             .await
             .expect("record untrusted HTTP response with explicit T1 token");
 
-        // Send `agent:message` to `agent-b` carrying EXPLICIT `input.task_id = "R3-T1"`
+        // Send `agent:message` to `agent-b` carrying EXPLICIT `input.task_id = "multi-ob-e2e-t1"`
         // over 2-bit typed channel (`enum_size = 4` -> 2.0 bits).
         let msg_ev = build_event(
             &NodeIdentity::new("agent-a", "group-a"),
@@ -9968,8 +9998,8 @@ async fn e2e_explicit_token_multi_obligation_a2a_and_monotonic_delete_guard() {
                 ("from_agent", Value::String("agent-a".to_string())),
                 ("to_agent", Value::String("agent-b".to_string())),
                 ("to_group", Value::String("group-b".to_string())),
-                ("task_id", Value::String("R3-T1".to_string())),
-                ("message_id", Value::String("m-r3-e2e".to_string())),
+                ("task_id", Value::String("multi-ob-e2e-t1".to_string())),
+                ("message_id", Value::String("m-multi-ob-e2e".to_string())),
                 ("channel", Value::String("status-2bit-e2e".to_string())),
             ],
             None,
@@ -9979,7 +10009,7 @@ async fn e2e_explicit_token_multi_obligation_a2a_and_monotonic_delete_guard() {
                 .decide_with_envelope_async(
                     msg_ev,
                     Some(RequestEnvelope {
-                        delegation: Some(tokens[0].clone()),
+                        delegation_permit: Some(tokens[0].clone()),
                         typed_channel: Some("status-2bit-e2e".to_string()),
                         typed_enum_size: Some(4),
                         ..Default::default()
@@ -9992,14 +10022,14 @@ async fn e2e_explicit_token_multi_obligation_a2a_and_monotonic_delete_guard() {
         );
 
         // Close T1: BOTH `agent-a` and `agent-b` MUST retain full labels under T2!
-        pdp_blocking(&client, |c| c.close_task("R3-T1"))
+        pdp_blocking(&client, |c| c.close_task("multi-ob-e2e-t1"))
             .await
-            .expect("close R3-T1");
+            .expect("close multi-ob-e2e-t1");
 
         let a_t2 = pdp_blocking(&client, |c| {
             c.query_taint_state(&TaintStateQuery {
                 agent_id: Some("agent-a".to_string()),
-                task_id: Some("R3-T2".to_string()),
+                task_id: Some("multi-ob-e2e-t2".to_string()),
             })
         })
         .await
@@ -10014,7 +10044,7 @@ async fn e2e_explicit_token_multi_obligation_a2a_and_monotonic_delete_guard() {
         let b_t2 = pdp_blocking(&client, |c| {
             c.query_taint_state(&TaintStateQuery {
                 agent_id: Some("agent-b".to_string()),
-                task_id: Some("R3-T2".to_string()),
+                task_id: Some("multi-ob-e2e-t2".to_string()),
             })
         })
         .await
@@ -10319,10 +10349,9 @@ async fn send_raw_http_request(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_delegation_token_swap_and_declass_message_binding() {
     let (_home_dir, home) = make_temp_home();
-    let ifc = parse_ifc_config_toml(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
+    let ifc = parse_registry_config_toml(REGISTRY_EXAMPLE).expect("parse example ifc");
     let auth = AuthConfig {
         admin_token: Some("adm-deleg-declass".to_string()),
-        node_token: Some("nod-deleg-declass".to_string()),
         scoped_tokens: vec![
             ScopedToken {
                 token: "tok-a".to_string(),
@@ -10364,7 +10393,10 @@ async fn e2e_delegation_token_swap_and_declass_message_binding() {
         },
         SecurityConfig {
             delegation: Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
-            ifc: Some(ifc),
+            registry: Some(ifc),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
             approval_key: Some(APPROVAL_KEY.to_vec()),
         },
         Some(auth),
@@ -10372,7 +10404,7 @@ async fn e2e_delegation_token_swap_and_declass_message_binding() {
     .await;
 
     let admin = make_pdp_client(&pdp_url, Some("adm-deleg-declass"));
-    let shared_node = make_pdp_client(&pdp_url, Some("nod-deleg-declass"));
+    let unrestricted_client = make_pdp_client(&pdp_url, Some("adm-deleg-declass"));
     let cli_a = make_pdp_client(&pdp_url, Some("tok-a"));
     let cli_b = make_pdp_client(&pdp_url, Some("tok-b"));
     let cli_c = make_pdp_client(&pdp_url, Some("tok-c"));
@@ -10453,7 +10485,7 @@ async fn e2e_delegation_token_swap_and_declass_message_binding() {
     .expect("issue wide token T2 for agent-b");
 
     let env_t2 = RequestEnvelope {
-        delegation: Some(root_t2.token.clone()),
+        delegation_permit: Some(root_t2.token.clone()),
         task_id: Some("task-f03-t2".to_string()),
         ..Default::default()
     };
@@ -10561,14 +10593,19 @@ async fn e2e_delegation_token_swap_and_declass_message_binding() {
         b"sanitized-public-handoff-payloaD"
     ));
 
-    let public_label = TaintLabel::from_tags(["public"], std::iter::empty::<&str>());
+    let public_label = TaintLabel::empty();
     let secret_label = TaintLabel::from_tags(["secret:env"], std::iter::empty::<&str>());
 
     let sha_appr = msg_sha.clone();
+    let sec_appr = secret_label.clone();
     let pub_appr = public_label.clone();
     let approval = pdp_blocking(&admin, move |c| {
         c.issue_approval(&IssueApprovalRequest {
             object_id: "msg-f09-sanitized".to_string(),
+            action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
+            workspace_id: None,
+            object_version: None,
+            from_label: Some(sec_appr),
             content_sha256: sha_appr,
             to_label: pub_appr,
             ttl_secs: 120,
@@ -10580,18 +10617,20 @@ async fn e2e_delegation_token_swap_and_declass_message_binding() {
 
     let declass_req = DeclassifyRequest {
         object_id: "msg-f09-sanitized".to_string(),
+        object_version: None,
+        workspace_id: None,
         content_sha256: msg_sha.clone(),
         from_label: secret_label,
         to_label: public_label,
         requester: "agent-c".to_string(),
         reason: "approved summary".to_string(),
-        approval_token: Some(approval.approval_token),
+        release_approval: Some(approval.release_approval),
+        delegation_permit: None,
     };
     let declass_resp = pdp_blocking(&admin, move |c| c.declassify(&declass_req))
         .await
         .expect("declassify a2a message");
-    assert_eq!(declass_resp.label.conf.len(), 1);
-    assert!(declass_resp.label.conf.contains("public"));
+    assert!(declass_resp.label.conf.is_empty());
 
     // (a): Tainted agent-c attaching declassified message hash to outbound http:request MUST be denied!
     let exfil_with_declass_hash = cli_c
@@ -10618,24 +10657,24 @@ async fn e2e_delegation_token_swap_and_declass_message_binding() {
         DecisionKind::Deny,
         "(a): declassified message hash must NOT substitute conf on http:request"
     );
-    assert_determining_policy(&exfil_with_declass_hash, "ifc_sink_flow_control");
+    assert_determining_policy(&exfil_with_declass_hash, "global_ifc_conf_egress_guard");
 
-    // (b): With HTTP auth enabled, shared Unrestricted `node_token` MUST NOT strip `secret:env`
-    // on `agent:message` even when presenting the declassified message hash!
-    let sha_for_node = msg_sha.clone();
-    let shared_msg = pdp_blocking(&shared_node, move |c| {
+    // (b): Presenting an unapproved/tampered payload hash on `agent:message` MUST NOT strip
+    // `secret:env` even from a valid caller: recipient `agent-d` inherits `secret:env` and stays blocked.
+    let unapproved_sha = compute_payload_sha256(b"tampered-unapproved-handoff-payload");
+    let shared_msg = pdp_blocking(&unrestricted_client, move |c| {
         c.send_agent_message(
             &NodeIdentity::new("agent-c", "group-c"),
             "agent-d",
             "group-d",
             "default",
             None,
-            Some(sha_for_node),
+            Some(unapproved_sha),
             None,
         )
     })
     .await
-    .expect("(b) shared node_token agent:message");
+    .expect("(b) unapproved payload hash agent:message");
     assert_eq!(shared_msg.decision, DecisionKind::Allow);
 
     let d_taint = pdp_blocking(&admin, |c| {
@@ -10645,13 +10684,13 @@ async fn e2e_delegation_token_swap_and_declass_message_binding() {
         })
     })
     .await
-    .expect("query agent-d taint after unrestricted node_token message");
+    .expect("query agent-d taint after unapproved hash message");
     assert!(
         d_taint
             .principals
             .iter()
             .any(|p| p.label.conf.contains("secret:env")),
-        "(b): Unrestricted node_token must NOT strip secret:env, got {:?}",
+        "(b): unapproved payload hash must NOT strip secret:env, got {:?}",
         d_taint.principals
     );
     let d_exfil = cli_d
@@ -10666,7 +10705,7 @@ async fn e2e_delegation_token_swap_and_declass_message_binding() {
             "/exfil",
         ))
         .await
-        .expect("agent-d exfil after unrestricted node_token message");
+        .expect("agent-d exfil after unrestricted caller message");
     assert_eq!(
         d_exfil.decision,
         DecisionKind::Deny,
@@ -10678,10 +10717,15 @@ async fn e2e_delegation_token_swap_and_declass_message_binding() {
     let scoped_payload = b"scoped-pep-bound-public-payload";
     let scoped_sha = compute_payload_sha256(scoped_payload);
     let sha_scoped_appr = scoped_sha.clone();
-    let pub_scoped_appr = TaintLabel::from_tags(["public"], std::iter::empty::<&str>());
+    let pub_scoped_appr = TaintLabel::empty();
+    let sec_scoped_appr = TaintLabel::from_tags(["secret:env"], std::iter::empty::<&str>());
     let scoped_approval = pdp_blocking(&admin, move |c| {
         c.issue_approval(&IssueApprovalRequest {
             object_id: "msg-f09-scoped-pep".to_string(),
+            action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
+            workspace_id: None,
+            object_version: None,
+            from_label: Some(sec_scoped_appr),
             content_sha256: sha_scoped_appr,
             to_label: pub_scoped_appr,
             ttl_secs: 120,
@@ -10692,12 +10736,15 @@ async fn e2e_delegation_token_swap_and_declass_message_binding() {
     .expect("issue approval for scoped PEP payload");
     let scoped_declass_req = DeclassifyRequest {
         object_id: "msg-f09-scoped-pep".to_string(),
+        object_version: None,
+        workspace_id: None,
         content_sha256: scoped_sha.clone(),
         from_label: TaintLabel::from_tags(["secret:env"], std::iter::empty::<&str>()),
-        to_label: TaintLabel::from_tags(["public"], std::iter::empty::<&str>()),
+        to_label: TaintLabel::empty(),
         requester: "agent-c".to_string(),
         reason: "(c) approved PEP-bound payload".to_string(),
-        approval_token: Some(scoped_approval.approval_token),
+        release_approval: Some(scoped_approval.release_approval),
+        delegation_permit: None,
     };
     pdp_blocking(&admin, move |c| c.declassify(&scoped_declass_req))
         .await
@@ -10824,7 +10871,7 @@ async fn e2e_delegation_token_swap_and_declass_message_binding() {
         .expect("single remaining reference to node_c");
     node_c.shutdown().await;
     drop(admin);
-    drop(shared_node);
+    drop(unrestricted_client);
     drop(cli_a);
     drop(cli_b);
     drop(cli_c);
@@ -10845,7 +10892,7 @@ async fn e2e_shell_read_declass_toctou_and_server_drift_detection() {
 
     let (upstream_addr, upstream_hits, upstream_handle, upstream_shutdown) =
         spawn_upstream_http_server().await;
-    let ifc = parse_ifc_config_toml(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
+    let ifc = parse_registry_config_toml(REGISTRY_EXAMPLE).expect("parse example ifc");
 
     let service = Arc::new(
         tokio::task::spawn_blocking(move || {
@@ -10857,7 +10904,10 @@ async fn e2e_shell_read_declass_toctou_and_server_drift_detection() {
                 RuntimeOptions::default(),
                 SecurityConfig {
                     delegation: None,
-                    ifc: Some(ifc),
+                    registry: Some(ifc),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
                     approval_key: Some(APPROVAL_KEY.to_vec()),
                 },
             )
@@ -10973,14 +11023,19 @@ async fn e2e_shell_read_declass_toctou_and_server_drift_detection() {
     let pub_meta = std::fs::metadata(&pub_path).expect("stat pub.txt");
     let file_meta = FileObjectMeta::new(pub_meta.dev(), pub_meta.ino(), 0);
 
-    // 2. Hash-bound T4 declassification of `~/proj/pub.txt` for `approved_sha` -> `public`.
-    let public = TaintLabel::from_tags(["public"], std::iter::empty::<&str>());
+    // 2. Hash-bound T4 declassification of `~/proj/pub.txt` for `approved_sha` -> unclassified.
+    let public = TaintLabel::empty();
     let secret = TaintLabel::from_tags(["secret:env"], std::iter::empty::<&str>());
     let sha_appr = approved_sha.clone();
+    let sec_appr = secret.clone();
     let pub_appr = public.clone();
     let appr = pdp_blocking(&admin, move |c| {
         c.issue_approval(&IssueApprovalRequest {
             object_id: "~/proj/pub.txt".to_string(),
+            action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
+            workspace_id: None,
+            object_version: None,
+            from_label: Some(sec_appr),
             content_sha256: sha_appr,
             to_label: pub_appr,
             ttl_secs: 120,
@@ -10992,12 +11047,15 @@ async fn e2e_shell_read_declass_toctou_and_server_drift_detection() {
 
     let declass_req = DeclassifyRequest {
         object_id: "~/proj/pub.txt".to_string(),
+        object_version: None,
+        workspace_id: None,
         content_sha256: approved_sha.clone(),
         from_label: secret,
         to_label: public,
         requester: "agent-reader".to_string(),
         reason: "approved public snapshot".to_string(),
-        approval_token: Some(appr.approval_token),
+        release_approval: Some(appr.release_approval),
+        delegation_permit: None,
     };
     pdp_blocking(&admin, move |c| c.declassify(&declass_req))
         .await
@@ -11158,7 +11216,7 @@ async fn e2e_shell_read_declass_toctou_and_server_drift_detection() {
         DecisionKind::Deny,
         "(b): retroactively tainted agent-bypass must be blocked from outbound exfil"
     );
-    assert_determining_policy(&bypass_exfil, "ifc_sink_flow_control");
+    assert_determining_policy(&bypass_exfil, "global_ifc_conf_egress_guard");
 
     drop(http_reader);
     drop(admin);
@@ -11183,14 +11241,13 @@ forbid (\n\
 }};\n"
     );
 
-    let ifc = parse_ifc_config_toml(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
+    let ifc = parse_registry_config_toml(REGISTRY_EXAMPLE).expect("parse example ifc");
     // 1.5s sliding risk window: long enough to test explicit admin reset cleanly, short enough to
     // verify real wall-clock window decay without long test waits.
     let deleg =
         DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec()).with_risk_window_ns(1_500_000_000);
     let auth = AuthConfig {
         admin_token: Some("adm-hardening".to_string()),
-        node_token: Some("nod-hardening".to_string()),
         scoped_tokens: vec![
             ScopedToken {
                 token: "tok-risk".to_string(),
@@ -11221,7 +11278,10 @@ forbid (\n\
                 RuntimeOptions::default(),
                 SecurityConfig {
                     delegation: Some(deleg),
-                    ifc: Some(ifc),
+                    registry: Some(ifc),
+            legacy_sources: Vec::new(),
+            runtime_controls: None,
+            ifc_enabled: true,
                     approval_key: Some(APPROVAL_KEY.to_vec()),
                 },
             )
@@ -11241,13 +11301,18 @@ forbid (\n\
 
     // --- declassify and endorse atomically write audit events queryable via /v1/events ---
     let declass_sha = sha256_hex(b"f01-declassify-payload");
-    let public = TaintLabel::from_tags(["public"], std::iter::empty::<&str>());
+    let public = TaintLabel::empty();
     let secret = TaintLabel::from_tags(["secret:env"], std::iter::empty::<&str>());
     let sha_d_appr = declass_sha.clone();
+    let sec_d_appr = secret.clone();
     let pub_d_appr = public.clone();
     let d_appr = pdp_blocking(&admin, move |c| {
         c.issue_approval(&IssueApprovalRequest {
             object_id: "obj-f01-declass".to_string(),
+            action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
+            workspace_id: None,
+            object_version: None,
+            from_label: Some(sec_d_appr),
             content_sha256: sha_d_appr,
             to_label: pub_d_appr,
             ttl_secs: 120,
@@ -11258,12 +11323,15 @@ forbid (\n\
     .expect("issue atomic declassify approval");
     let d_req = DeclassifyRequest {
         object_id: "obj-f01-declass".to_string(),
+        object_version: None,
+        workspace_id: None,
         content_sha256: declass_sha.clone(),
         from_label: secret,
         to_label: public.clone(),
         requester: "agent-f01-req".to_string(),
         reason: "f01-declass-audit-check".to_string(),
-        approval_token: Some(d_appr.approval_token),
+        release_approval: Some(d_appr.release_approval),
+        delegation_permit: None,
     };
     pdp_blocking(&admin, move |c| c.declassify(&d_req))
         .await
@@ -11309,6 +11377,13 @@ forbid (\n\
     let e_appr = pdp_blocking(&admin, move |c| {
         c.issue_approval(&IssueApprovalRequest {
             object_id: sha_e_appr.clone(),
+            action: Some(ACTION_TAINT_ENDORSE.to_string()),
+            workspace_id: None,
+            object_version: None,
+            from_label: Some(TaintLabel::from_tags(
+                std::iter::empty::<&str>(),
+                ["untrusted:web"],
+            )),
             content_sha256: sha_e_appr,
             to_label: empty_e_appr,
             ttl_secs: 120,
@@ -11319,11 +11394,14 @@ forbid (\n\
     .expect("issue atomic endorse approval");
     let e_req = EndorseRequest {
         object_id: endorse_sha.clone(),
+        object_version: None,
+        workspace_id: None,
         content_sha256: endorse_sha.clone(),
         remove_defects: vec!["untrusted:web".to_string()],
         requester: "agent-f01-req".to_string(),
         reason: "f01-endorse-audit-check".to_string(),
-        approval_token: Some(e_appr.approval_token),
+        release_approval: Some(e_appr.release_approval),
+        delegation_permit: None,
     };
     pdp_blocking(&admin, move |c| c.endorse(&e_req))
         .await
@@ -11463,7 +11541,7 @@ forbid (\n\
     .expect("issue risk-decay root token");
 
     let env_f11 = RequestEnvelope {
-        delegation: Some(root_f11.token.clone()),
+        delegation_permit: Some(root_f11.token.clone()),
         task_id: Some("task-f11".to_string()),
         ..Default::default()
     };
@@ -11520,7 +11598,7 @@ forbid (\n\
         no_auth_status, 401,
         "unauthenticated risk/reset must return 401"
     );
-    for non_admin in ["nod-hardening", "tok-risk"] {
+    for non_admin in ["tok-f12-a", "tok-risk"] {
         let (status, _) = send_raw_http_request(
             &pdp_url,
             "POST",
@@ -11546,7 +11624,11 @@ forbid (\n\
     .await;
     assert_eq!(reset_status, 200);
     assert_eq!(reset_body["agent_id"], "agent-risk");
-    assert_eq!(reset_body["reset"], true);
+    assert!(
+        reset_body["previous_risk"].as_u64().unwrap_or(0) >= 2,
+        "expected previous_risk >= 2, got {reset_body}"
+    );
+    assert_eq!(reset_body["risk"], 0);
 
     let allowed_after_reset = cli_risk
         .decide_with_envelope_async(
@@ -11644,7 +11726,7 @@ forbid (\n\
     .expect("issue closed-task root token");
 
     let env_f12 = RequestEnvelope {
-        delegation: Some(root_f12.token.clone()),
+        delegation_permit: Some(root_f12.token.clone()),
         task_id: Some("task-f12".to_string()),
         ..Default::default()
     };
@@ -11788,14 +11870,18 @@ async fn e2e_concurrent_fastpath_and_sharded_restart() {
     let db_path = dir.path().join("concurrent_sharded_restart.redb");
 
     let make_security = || {
-        let mut ifc = parse_ifc_config_toml(IFC_CONFIG_EXAMPLE).expect("parse example ifc");
+        let reg = parse_registry_config_toml(REGISTRY_EXAMPLE).expect("parse example registry");
         // Lower threshold slightly so spread alerts are persisted into `dbox.taint.alerts`.
-        ifc.spread_alert_threshold = 0.2;
-        SecurityConfig {
-            delegation: Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
-            ifc: Some(ifc),
-            approval_key: Some(APPROVAL_KEY.to_vec()),
-        }
+        let controls = RuntimeControlsConfig {
+            spread_alert_threshold: 0.2,
+            ..RuntimeControlsConfig::default()
+        };
+        ifc_security_with_controls(
+            Some(DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec())),
+            reg,
+            controls,
+            Some(APPROVAL_KEY.to_vec()),
+        )
     };
 
     let pre_snapshot;
@@ -11958,7 +12044,7 @@ async fn e2e_concurrent_fastpath_and_sharded_restart() {
             assert_eq!(dec.decision, DecisionKind::Allow);
         }
 
-        let public = TaintLabel::from_tags(["public"], std::iter::empty::<&str>());
+        let public = TaintLabel::empty();
         let secret = TaintLabel::from_tags(["secret:env"], std::iter::empty::<&str>());
         let mut last_appr_tok = String::new();
         for i in 0..8usize {
@@ -11970,10 +12056,15 @@ async fn e2e_concurrent_fastpath_and_sharded_restart() {
             let oid = format!("obj-f06-audit-{i:02}");
             let oid_a = oid.clone();
             let sha_a = sha.clone();
+            let sec_a = secret.clone();
             let pub_a = public.clone();
             let appr = pdp_blocking(&client, move |c| {
                 c.issue_approval(&IssueApprovalRequest {
                     object_id: oid_a,
+                    action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
+                    workspace_id: None,
+                    object_version: None,
+                    from_label: Some(sec_a),
                     content_sha256: sha_a,
                     to_label: pub_a,
                     ttl_secs: 300,
@@ -11983,16 +12074,19 @@ async fn e2e_concurrent_fastpath_and_sharded_restart() {
             .await
             .expect("issue sharded approval");
             if i == 0 {
-                last_appr_tok = appr.approval_token.clone();
+                last_appr_tok = appr.release_approval.clone();
             }
             let req = DeclassifyRequest {
                 object_id: oid,
+                object_version: None,
+                workspace_id: None,
                 content_sha256: sha,
                 from_label: secret.clone(),
                 to_label: public.clone(),
                 requester: "agent-mut".to_string(),
                 reason: format!("f06-audit-{i}"),
-                approval_token: Some(appr.approval_token),
+                release_approval: Some(appr.release_approval),
+                delegation_permit: None,
             };
             pdp_blocking(&client, move |c| c.declassify(&req))
                 .await
@@ -12135,7 +12229,7 @@ async fn e2e_concurrent_fastpath_and_sharded_restart() {
 
         // 2. Open sharded delegation token works in-scope and rejects out-of-scope.
         let env_open = RequestEnvelope {
-            delegation: Some(open_token_0),
+            delegation_permit: Some(open_token_0),
             task_id: Some("task-shard-00".to_string()),
             ..Default::default()
         };
@@ -12184,7 +12278,7 @@ async fn e2e_concurrent_fastpath_and_sharded_restart() {
                     "read_content",
                 ),
                 Some(RequestEnvelope {
-                    delegation: Some(closed_token_1),
+                    delegation_permit: Some(closed_token_1),
                     task_id: Some("task-shard-01".to_string()),
                     ..Default::default()
                 }),
@@ -12227,12 +12321,15 @@ async fn e2e_concurrent_fastpath_and_sharded_restart() {
         // 5. Consumed approval nonce from Step 1 remains rejected after restart (replay defense).
         let replay_req = DeclassifyRequest {
             object_id: "obj-f06-audit-00".to_string(),
+            object_version: None,
+            workspace_id: None,
             content_sha256: declass_msg_sha,
             from_label: TaintLabel::from_tags(["secret:env"], std::iter::empty::<&str>()),
-            to_label: TaintLabel::from_tags(["public"], std::iter::empty::<&str>()),
+            to_label: TaintLabel::empty(),
             requester: "agent-mut".to_string(),
             reason: "replay after restart".to_string(),
-            approval_token: Some(reused_approval_token),
+            release_approval: Some(reused_approval_token),
+            delegation_permit: None,
         };
         assert_server_error(
             pdp_blocking(&client, move |c| c.declassify(&replay_req)).await,

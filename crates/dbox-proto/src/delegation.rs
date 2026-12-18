@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::event::{
     ACTION_AGENT_HANDOFF, ACTION_AGENT_MESSAGE, ACTION_FS_DELETE, ACTION_FS_MOVE, ACTION_FS_OTHER,
     ACTION_FS_READ, ACTION_FS_WRITE, ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_NET_CONNECT,
-    ACTION_SHELL_EXEC, ACTION_SHELL_SPAWN, ACTION_WEBSOCKET_CONNECT,
+    ACTION_OPERATION_REVIEW_STATUS, ACTION_SHELL_EXEC, ACTION_SHELL_SPAWN,
+    ACTION_TAINT_DECLASSIFY, ACTION_TAINT_ENDORSE, ACTION_WEBSOCKET_CONNECT,
 };
 
 /// Maximum allowed encoded delegation token length in bytes (16 KiB).
@@ -340,6 +341,14 @@ fn allowed_fields_for_action(action: &str) -> Option<&'static [&'static str]> {
             "channel",
             "content_sha256",
         ]),
+        ACTION_TAINT_DECLASSIFY | ACTION_TAINT_ENDORSE => Some(&[
+            "object_id",
+            "content_sha256",
+            "requester",
+            "approver",
+            "reason",
+        ]),
+        ACTION_OPERATION_REVIEW_STATUS => Some(&["completion_id", "status", "object_ref", "path"]),
         _ => None,
     }
 }
@@ -1365,10 +1374,15 @@ mod tests {
         assert_eq!(DelegationScope::parse("*").unwrap().action, "*");
         assert!(DelegationScope::parse("agent:handoff:to_agent=agent-b").is_ok());
         assert!(DelegationScope::parse("agent:message:channel=status").is_ok());
+        assert!(DelegationScope::parse("taint:declassify").is_ok());
+        assert!(DelegationScope::parse("taint:declassify:requester=agent-a").is_ok());
+        assert!(DelegationScope::parse("taint:endorse").is_ok());
+        assert!(DelegationScope::parse("operation:review_status").is_ok());
+        assert!(DelegationScope::parse("operation:review_status:path=/workspace/outbox/**").is_ok());
 
-        // Unknown actions and fields must be rejected (A-T6).
+        // Unknown actions and fields must be rejected.
         assert!(DelegationScope::parse("db:query").is_err());
-        assert!(DelegationScope::parse("taint:declassify").is_err());
+        assert!(DelegationScope::parse("taint:unknown").is_err());
         assert!(DelegationScope::parse("fs:read:host=example.com").is_err());
         assert!(DelegationScope::parse("shell:exec:path=/tmp").is_err());
         assert!(DelegationScope::parse("*:path=/workspace/**").is_err());

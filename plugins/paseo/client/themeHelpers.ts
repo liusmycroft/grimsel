@@ -5,7 +5,11 @@ import type {
   ProtectionState,
   TaintLabel,
 } from "../shared/contracts";
-import { isValidHttpUrl, normalizeBaseUrl } from "../shared/identity";
+import {
+  type ConsoleDeepLinkTarget,
+  buildConsoleDeepLink as buildConsoleDeepLinkBase,
+  isValidHttpUrl,
+} from "../shared/identity";
 import { DEFAULT_WEB_CONSOLE_URL } from "../shared/settings";
 import { openExternal } from "./web";
 
@@ -203,14 +207,13 @@ export function computeEgressBudget(
   return { used, reserved, max, percent, tone };
 }
 
+export type { ConsoleDeepLinkTarget };
+
 export function buildConsoleDeepLink(
   rawBaseUrl: string | null | undefined,
+  target?: ConsoleDeepLinkTarget,
 ): string {
-  const candidate =
-    rawBaseUrl && isValidHttpUrl(rawBaseUrl)
-      ? normalizeBaseUrl(rawBaseUrl)
-      : DEFAULT_WEB_CONSOLE_URL;
-  return normalizeBaseUrl(candidate);
+  return buildConsoleDeepLinkBase(rawBaseUrl, target, DEFAULT_WEB_CONSOLE_URL);
 }
 
 export function parseStrictPositiveInt(raw: string): number | null {
