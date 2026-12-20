@@ -1,6 +1,9 @@
 # Grimsel
 
-English | [简体中文](README_zh.md)
+[![Website](https://img.shields.io/badge/Website-grimselstack.com-2563eb.svg)](https://grimselstack.com)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
+English | [简体中文](README_zh.md) | [Website (grimselstack.com)](https://grimselstack.com)
 
 **Grimsel** is a centralized authorization control plane and runtime governance platform for AI agents. It coordinates policies, delegation boundaries, cross-agent information flow, egress budgets, controlled release workflows, and live audit trails across multiple agent processes and hosts.
 
@@ -10,7 +13,7 @@ Grimsel is the central component of a three-part agent security stack:
 - **[Grimsel Analyzer](https://github.com/liusmycroft/grimsel-analyzer)**: Pre-deployment static verification engine for temporal Cedar policies and Security Model Bundles, catching privilege escalation and information-flow defects before rollout.
 - **[Grimsel Box](https://github.com/liusmycroft/grimsel-box)**: OS-level sandbox runtime that isolates agent execution and enforces Grimsel decisions fail-closed.
 
-Documentation and overview: [https://grimsel.dev](https://grimsel.dev)
+Explore the architecture, guides, and live overview at [grimselstack.com](https://grimselstack.com).
 
 ## Architecture
 
@@ -318,6 +321,6 @@ For reproducible benchmark suites and formal model verification, see [bench/READ
 
 ## Ecosystem, Attribution & License
 
-- **Grimsel Ecosystem**: [Grimsel](https://github.com/liusmycroft/grimsel) · [Grimsel Analyzer](https://github.com/liusmycroft/grimsel-analyzer) · [Grimsel Box](https://github.com/liusmycroft/grimsel-box) · [grimsel.dev](https://grimsel.dev)
+- **Grimsel Ecosystem**: [Grimsel](https://github.com/liusmycroft/grimsel) · [Grimsel Analyzer](https://github.com/liusmycroft/grimsel-analyzer) · [Grimsel Box](https://github.com/liusmycroft/grimsel-box) · [grimselstack.com](https://grimselstack.com)
 - **Upstream Projects**: Grimsel builds on the official **[Dogwood](https://github.com/dogwood-policy/dogwood)** (`=1.2.0`) temporal Cedar policy language and evaluation crates, and reuses sandbox shell/egress mechanism crates originating from **[Strands Box](https://github.com/strands-agents/box)**.
 - **License**: Licensed under the [Apache License 2.0](LICENSE). Upstream copyright and attribution notices are preserved in [NOTICE](NOTICE).

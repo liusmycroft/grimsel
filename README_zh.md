@@ -1,6 +1,9 @@
 # Grimsel
 
-[English](README.md) | 简体中文
+[![Website](https://img.shields.io/badge/Website-grimselstack.com-2563eb.svg)](https://grimselstack.com)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
+[English](README.md) | 简体中文 | [项目官网 (grimselstack.com)](https://grimselstack.com)
 
 **Grimsel** 是面向 AI Agent 的集中式授权控制面与运行时治理平台，负责在多 Agent、多进程与跨主机环境中统一执行访问策略、多跳委托边界、跨 Agent 信息流控制、受控脱敏放行、共享出口预算与实时审计。
 
@@ -10,7 +13,7 @@ Grimsel 安全体系由三个协同项目组成：
 - **[Grimsel Analyzer](https://github.com/liusmycroft/grimsel-analyzer)**：面向时序 Cedar 策略与统一安全模型包的部署前静态验证引擎，在策略上线前发现扩权路径与信息流边界缺陷。
 - **[Grimsel Box](https://github.com/liusmycroft/grimsel-box)**：操作系统级沙箱运行时，隔离 Agent 执行环境并按 fail-closed 方式执行 Grimsel 裁决。
 
-项目主页与文档：[https://grimsel.dev](https://grimsel.dev)
+项目概览与架构介绍见 [Grimsel 官网（grimselstack.com）](https://grimselstack.com)。
 
 ## 系统架构
 
@@ -320,6 +323,6 @@ cargo +1.98.1 test --workspace
 
 ## 生态项目、上游致谢与协议
 
-- **Grimsel 生态**：[Grimsel](https://github.com/liusmycroft/grimsel) · [Grimsel Analyzer](https://github.com/liusmycroft/grimsel-analyzer) · [Grimsel Box](https://github.com/liusmycroft/grimsel-box) · [grimsel.dev](https://grimsel.dev)
+- **Grimsel 生态**：[Grimsel](https://github.com/liusmycroft/grimsel) · [Grimsel Analyzer](https://github.com/liusmycroft/grimsel-analyzer) · [Grimsel Box](https://github.com/liusmycroft/grimsel-box) · [grimselstack.com](https://grimselstack.com)
 - **上游致谢**：Grimsel 基于官方上游 **[Dogwood](https://github.com/dogwood-policy/dogwood)**（`=1.2.0`）时序 Cedar 策略语言与求值库构建，并复用了源自 **[Strands Box](https://github.com/strands-agents/box)** 的沙箱 Shell 与出网网关底层组件。
 - **开源协议**：基于 [Apache License 2.0](LICENSE) 发布，上游版权与归属声明保留在 [NOTICE](NOTICE)。
