@@ -12,9 +12,9 @@
 
 规范通过白盒集合包含策略谓词将系统显式划分为三个正交层次：
 
-1. **第一层：World Registry 事实注册表** — 仅声明客观事实：按快照代数索引的主体直接角色（`DirectRolesAt(gen)`）、角色继承有向无环图（`RoleParents`：`coder -> reviewer`、`deliverer -> env-redactor` / `EffectiveRolesAt(gen, a)`）、工作区与跨组委托关系、资源分类与业务标签（`ResourceConfTags`、`ResourceDefectTags`、`ResourceBizTags`）、对等节点映射（`PeerMap`）、共享外部存储（`SharedStores`）及类型化低带宽通道（`TypedChannels`）。
-2. **第二层：Security Kernel 安全内核状态迁移** — 维护客观安全状态：活跃任务并集 `(C, D)`（`ActiveUnionPc` / `EffectivePc`）、标签类别规范化投影、`(agent, epoch, channel)` 通道比特预算（仅当机密载荷非空时扣减）、单调对象版本号（`objVer`）、T4 溯源干净不变量（`KernelProvenanceClean`：降密与背书均要求干净独立的非溯源审批者，同时仅对 `taint:declassify` 要求请求者及溯源链无活跃完整性缺陷，从而允许干净审计者背书受污染生产者的产物）、一次性 `Release Approval` 的 `nonce` 消费（`usedNonces`）、受信 `DboxCtx`（始终填充 `res_tags`）/ `DboxTransition`（含 `from_integ_classes` 与 `removed_integ_classes`）投影，以及保留全部运行时污点/版本号/已消费 `nonce`/预算/撤销记录的 `Snapshot_v` 发布与回滚（`PublishBundle` / `RollbackBundle`）。
-3. **第三层：White-Box Policy 白盒声明式策略** — 直接消费内核投影的 `DboxCtx` 执行正向集合包含判定：在 `Verdict` 中基于传递角色 `EffectiveRolesAt(s.bundle.gen, a)` 执行常规 RBAC 授权、按快照代数切换出站汇点正向清关（`payload_conf_classes \subseteq ClearAt(s.bundle.gen, sink)` 且 `payload_integ_classes = {}`）、破坏性动作完整性守卫（`integ_classes = {}`）、基于 `res_conf` 的委托读保护，以及降密/背书内部 PDP 裁决（`transition.provenance_clean` 配合独立 `transition.approval_verified` 或非传递 `ctx.direct_roles` 及正向 `from_conf_classes` / `from_integ_classes` / `removed_integ_classes` 上界）。
+1. **第一层：全局注册层（Global Registry）** — 仅声明客观事实：按快照代数索引的主体直接角色（`DirectRolesAt(gen)`）、角色继承有向无环图（`RoleParents`：`coder -> reviewer`、`deliverer -> env-redactor` / `EffectiveRolesAt(gen, a)`）、工作区与跨组委托关系、资源分类与业务标签（`ResourceConfTags`、`ResourceDefectTags`、`ResourceBizTags`）、对等节点映射（`PeerMap`）、共享外部存储（`SharedStores`）及类型化低带宽通道（`TypedChannels`）。
+2. **第二层：运行时安全内核（Security Kernel）** — 维护客观安全状态：活跃任务并集 `(C, D)`（`ActiveUnionPc` / `EffectivePc`）、标签类别规范化投影、`(agent, epoch, channel)` 通道比特预算（仅当机密载荷非空时扣减）、单调对象版本号（`objVer`）、T4 溯源干净不变量（`KernelProvenanceClean`：降密与背书均要求干净独立的非溯源审批者，同时仅对 `taint:declassify` 要求请求者及溯源链无活跃完整性缺陷，从而允许干净审计者背书受污染生产者的产物）、一次性 `Release Approval` 的 `nonce` 消费（`usedNonces`）、受信 `DboxCtx`（始终填充 `res_tags`）/ `DboxTransition`（含 `from_integ_classes` 与 `removed_integ_classes`）投影，以及保留全部运行时污点/版本号/已消费 `nonce`/预算/撤销记录的 `Snapshot_v` 发布与回滚（`PublishBundle` / `RollbackBundle`）。
+3. **第三层：白盒策略层（White-Box Policy）** — 直接消费内核投影的 `DboxCtx` 执行正向集合包含判定：在 `Verdict` 中基于传递角色 `EffectiveRolesAt(s.bundle.gen, a)` 执行常规 RBAC 授权、按快照代数切换外发边界正向白名单校验（`payload_conf_classes \subseteq ClearAt(s.bundle.gen, sink)` 且 `payload_integ_classes = {}`）、破坏性动作完整性守卫（`integ_classes = {}`）、基于 `res_conf` 的委托读保护，以及降密/背书内部 PDP 裁决（`transition.provenance_clean` 配合独立 `transition.approval_verified` 或非传递 `ctx.direct_roles` 及正向 `from_conf_classes` / `from_integ_classes` / `removed_integ_classes` 上界）。
 
 ## 验证的核心安全性质
 
@@ -67,7 +67,7 @@ TLA+ 模型在标准密码学不可伪造假设与已建模传播边前提下验
 | T2 防截断绕过（非 ambient 与义务） | 已建模（`InvT2_NoTruncation`） | `require_delegation` 密钥/注册表强制校验与义务追踪（`deleg.rs`、`pdp.rs`） | 策略与注册表一致性静态检查 |
 | T3 污点单调性与持久恢复 | 已建模（`InvT3_TaintMonotonicity`、`CrashRestart`、`PruneLog`） | `(C, D)` 双格、活跃任务并集、共享存储、类型化通道与分片持久化恢复（`taint.rs`） | 边界与符号 IFC 检查 |
 | T4 强健脱敏与背书 | 已建模（`InvT4_RobustDeclassification`，背书全量清除） | 溯源隔离、发送前消息绑定与溯源持久化、一次性 HMAC `Release Approval`、局部背书单调性（`taint.rs`、`pdp.rs`） | `DboxTransition` Schema 与预设守卫检查 |
-| T5 汇点非干扰与锁紧清关 | 已建模（`InvT5_SinkNoninterference`、`ClearAt`） | 基于 `payload_*_classes` 与 `res_tags` 的正向集合包含规则（`pdp.rs`、`schema.rs`） | 符号非干扰、`perimeter` 与 `analyze`（`cvc5`） |
+| T5 汇点非干扰与严格外发边界 | 已建模（`InvT5_SinkNoninterference`、`ClearAt`） | 基于 `payload_*_classes` 与 `res_tags` 的正向集合包含规则（`pdp.rs`、`schema.rs`） | 符号非干扰、`perimeter` 与 `analyze`（`cvc5`） |
 | T6 快照回滚状态守恒 | 已建模（`InvT6_SnapshotRollbackPreservesState`） | 原子模型切换/回滚与 CAS 代数前置条件，保留版本号/nonce/预算/撤销状态（`engine.rs`、`pdp.rs`） | 规范模型包哈希与版本校验 |
 | 委托读的有界 `DelegationToken.clearance` | 抽象为 `ctx.res_conf = {}`（`PolicyDelegatedReadAllowed`） | 内核 `clearance_ok` 检查与 `context.dbox.delegation.clearance` 投影（`deleg.rs`、对照测试 `delegated_read_bounded_clearance_parity_with_formal_spec`） | Cedar Schema v2.1.0（`DboxDelegation.clearance?`） |
 | 文件完成审核生命周期（`operation:review_status`） | 有界 TLA+ 状态机范围之外 | 持久化 `FileCompletionStore`（`Pending`/`Ready`/`Clean`/`Scanning`/`Approved`/`Rejected`/`Superseded`/`Error`）、全量 `ready_count` 与 `.dw` `operation:review_status` 守卫（`completions.rs`、`pdp.rs`） | Cedar Schema v2.1.0（`action "operation:review_status"`） |

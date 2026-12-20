@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 588" width="1280" height="588" role="img">
+<rect x="0.0" y="0.0" width="1280.0" height="588.0" rx="8.0" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="1.0"/>
+<rect x="24.0" y="24.0" width="98.0" height="162.0" rx="6.0" fill="#FAD6E2" stroke="#F1A7C0" stroke-width="1.0"/>
+<text x="73.0" y="99.1" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="14.5" font-weight="700" fill="#7A1F42">Apps &amp;</text>
+<text x="73.0" y="119.6" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="14.5" font-weight="700" fill="#7A1F42">Scenarios</text>
+<rect x="136.0" y="24.0" width="365.3" height="42.0" rx="5.0" fill="#FFFFFF" stroke="#F1A7C0" stroke-width="1.0"/>
+<text x="318.7" y="49.2" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="14.0" font-weight="700" fill="#7A1F42">Zero Secret Leakage</text>
+<rect x="513.3" y="24.0" width="365.3" height="42.0" rx="5.0" fill="#FFFFFF" stroke="#F1A7C0" stroke-width="1.0"/>
+<text x="696.0" y="49.2" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="14.0" font-weight="700" fill="#7A1F42">Least-Privilege Control</text>
+<rect x="890.7" y="24.0" width="365.3" height="42.0" rx="5.0" fill="#FFFFFF" stroke="#F1A7C0" stroke-width="1.0"/>
+<text x="1073.3" y="49.2" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="14.0" font-weight="700" fill="#7A1F42">End-to-End Auditability</text>
+<rect x="136.0" y="76.0" width="1120.0" height="38.0" rx="5.0" fill="#FAD6E2" stroke="#F1A7C0" stroke-width="1.0"/>
+<text x="696.0" y="99.1" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="13.8" font-weight="700" fill="#7A1F42">User Applications &amp; Security Scenarios (Web Console · grimsel CLI · OpenHands · Paseo)</text>
+<rect x="136.0" y="124.0" width="178.3" height="62.0" rx="5.0" fill="#FFFFFF" stroke="#F1A7C0" stroke-width="1.0"/>
+<text x="225.2" y="158.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">Web Console</text>
+<rect x="324.3" y="124.0" width="178.3" height="62.0" rx="5.0" fill="#FFFFFF" stroke="#F1A7C0" stroke-width="1.0"/>
+<text x="413.5" y="158.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">grimsel CLI</text>
+<rect x="512.7" y="124.0" width="178.3" height="62.0" rx="5.0" fill="#FFFFFF" stroke="#F1A7C0" stroke-width="1.0"/>
+<text x="601.8" y="158.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">OpenHands &amp; Paseo</text>
+<rect x="701.0" y="124.0" width="178.3" height="62.0" rx="5.0" fill="#FFFFFF" stroke="#F1A7C0" stroke-width="1.0"/>
+<text x="790.2" y="158.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">Secret &amp; Code Defense</text>
+<rect x="889.3" y="124.0" width="178.3" height="62.0" rx="5.0" fill="#FFFFFF" stroke="#F1A7C0" stroke-width="1.0"/>
+<text x="978.5" y="158.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">Multi-Agent Guardrails</text>
+<rect x="1077.7" y="124.0" width="178.3" height="62.0" rx="5.0" fill="#FFFFFF" stroke="#F1A7C0" stroke-width="1.0"/>
+<text x="1166.8" y="158.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">Redaction &amp; Approvals</text>
+<rect x="24.0" y="202.0" width="98.0" height="222.0" rx="6.0" fill="#FFE0B2" stroke="#F5BA6E" stroke-width="1.0"/>
+<text x="73.0" y="307.1" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="14.5" font-weight="700" fill="#7A4300">Core</text>
+<text x="73.0" y="327.6" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="14.5" font-weight="700" fill="#7A4300">Services</text>
+<rect x="136.0" y="202.0" width="1120.0" height="38.0" rx="5.0" fill="#FFE0B2" stroke="#F5BA6E" stroke-width="1.0"/>
+<text x="696.0" y="225.1" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="13.8" font-weight="700" fill="#7A4300">Centralized Policy Decision &amp; State Kernel (dbox-server)</text>
+<rect x="136.0" y="250.0" width="178.3" height="60.0" rx="5.0" fill="#FFFFFF" stroke="#F5BA6E" stroke-width="1.0"/>
+<text x="225.2" y="283.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">4-Layer Policy Eval</text>
+<rect x="324.3" y="250.0" width="178.3" height="60.0" rx="5.0" fill="#FFFFFF" stroke="#F5BA6E" stroke-width="1.0"/>
+<text x="413.5" y="283.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">White-Box Info Flow</text>
+<rect x="512.7" y="250.0" width="178.3" height="60.0" rx="5.0" fill="#FFFFFF" stroke="#F5BA6E" stroke-width="1.0"/>
+<text x="601.8" y="283.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">Dual-Lattice Taint</text>
+<rect x="701.0" y="250.0" width="178.3" height="60.0" rx="5.0" fill="#FFFFFF" stroke="#F5BA6E" stroke-width="1.0"/>
+<text x="790.2" y="283.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">Cross-Agent Taint Flow</text>
+<rect x="889.3" y="250.0" width="178.3" height="60.0" rx="5.0" fill="#FFFFFF" stroke="#F5BA6E" stroke-width="1.0"/>
+<text x="978.5" y="283.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">Multi-Hop Delegation</text>
+<rect x="1077.7" y="250.0" width="178.3" height="60.0" rx="5.0" fill="#FFFFFF" stroke="#F5BA6E" stroke-width="1.0"/>
+<text x="1166.8" y="283.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">Egress &amp; Channel Caps</text>
+<rect x="136.0" y="320.0" width="1120.0" height="34.0" rx="5.0" fill="#FFF0D6" stroke="#F5BA6E" stroke-width="1.0"/>
+<text x="696.0" y="340.9" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="13.0" font-weight="700" fill="#7A4300">Background Governance &amp; Auto-Review Services (dbox-redactor · Registry · Audit)</text>
+<rect x="136.0" y="364.0" width="178.3" height="60.0" rx="5.0" fill="#FFFFFF" stroke="#F5BA6E" stroke-width="1.0"/>
+<text x="225.2" y="397.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">Read-Only Redactor</text>
+<rect x="324.3" y="364.0" width="178.3" height="60.0" rx="5.0" fill="#FFFFFF" stroke="#F5BA6E" stroke-width="1.0"/>
+<text x="413.5" y="397.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">Global Entity Registry</text>
+<rect x="512.7" y="364.0" width="178.3" height="60.0" rx="5.0" fill="#FFFFFF" stroke="#F5BA6E" stroke-width="1.0"/>
+<text x="601.8" y="397.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">Two-Layer Credentials</text>
+<rect x="701.0" y="364.0" width="178.3" height="60.0" rx="5.0" fill="#FFFFFF" stroke="#F5BA6E" stroke-width="1.0"/>
+<text x="790.2" y="397.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">Single-Use Approvals</text>
+<rect x="889.3" y="364.0" width="178.3" height="60.0" rx="5.0" fill="#FFFFFF" stroke="#F5BA6E" stroke-width="1.0"/>
+<text x="978.5" y="397.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">Hot Reload &amp; Rollback</text>
+<rect x="1077.7" y="364.0" width="178.3" height="60.0" rx="5.0" fill="#FFFFFF" stroke="#F5BA6E" stroke-width="1.0"/>
+<text x="1166.8" y="397.7" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.3" font-weight="600" fill="#1F2937">Live Audit Streaming</text>
+<rect x="24.0" y="440.0" width="98.0" height="124.0" rx="6.0" fill="#CDEAC0" stroke="#8EC88F" stroke-width="1.0"/>
+<text x="73.0" y="496.1" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="14.5" font-weight="700" fill="#1D522D">Infra &amp;</text>
+<text x="73.0" y="516.6" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="14.5" font-weight="700" fill="#1D522D">Base</text>
+<rect x="136.0" y="440.0" width="554.0" height="38.0" rx="5.0" fill="#CDEAC0" stroke="#8EC88F" stroke-width="1.0"/>
+<text x="413.0" y="463.1" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="13.5" font-weight="700" fill="#1D522D">Policy Language &amp; Verification Contract</text>
+<rect x="702.0" y="440.0" width="554.0" height="38.0" rx="5.0" fill="#CDEAC0" stroke="#8EC88F" stroke-width="1.0"/>
+<text x="979.0" y="463.1" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="13.5" font-weight="700" fill="#1D522D">Storage &amp; Runtime Infrastructure</text>
+<rect x="136.0" y="488.0" width="178.0" height="76.0" rx="5.0" fill="#FFFFFF" stroke="#8EC88F" stroke-width="1.0"/>
+<text x="225.0" y="529.8" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.6" font-weight="600" fill="#1F2937">Dogwood Temporal Policy</text>
+<rect x="324.0" y="488.0" width="178.0" height="76.0" rx="5.0" fill="#FFFFFF" stroke="#8EC88F" stroke-width="1.0"/>
+<text x="413.0" y="529.8" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.6" font-weight="600" fill="#1F2937">Cedar Policy Engine</text>
+<rect x="512.0" y="488.0" width="178.0" height="76.0" rx="5.0" fill="#FFFFFF" stroke="#8EC88F" stroke-width="1.0"/>
+<text x="601.0" y="529.8" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.6" font-weight="600" fill="#1F2937">Immutable Model Bundles</text>
+<rect x="702.0" y="488.0" width="178.0" height="76.0" rx="5.0" fill="#FFFFFF" stroke="#8EC88F" stroke-width="1.0"/>
+<text x="791.0" y="529.8" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.6" font-weight="600" fill="#1F2937">redb Transactional Store</text>
+<rect x="890.0" y="488.0" width="178.0" height="76.0" rx="5.0" fill="#FFFFFF" stroke="#8EC88F" stroke-width="1.0"/>
+<text x="979.0" y="529.8" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.6" font-weight="600" fill="#1F2937">HTTP &amp; SSE Streaming</text>
+<rect x="1078.0" y="488.0" width="178.0" height="76.0" rx="5.0" fill="#FFFFFF" stroke="#8EC88F" stroke-width="1.0"/>
+<text x="1167.0" y="529.8" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif' font-size="12.6" font-weight="600" fill="#1F2937">Nginx &amp; Container Stack</text>
+</svg>

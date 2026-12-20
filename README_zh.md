@@ -12,28 +12,19 @@ Grimsel 安全体系由三个协同项目组成：
 
 项目主页与文档：[https://grimsel.dev](https://grimsel.dev)
 
-## 三层架构
+## 系统架构
 
-```mermaid
-flowchart LR
-    Registry["第一层：世界注册表<br/>registry.toml ([[agents]] + [[resources]])"] --> Bundle
-    Policies["第三层：白盒策略<br/>policies/*.dw (Dogwood 1.2.0)"] --> Bundle
-    Analyzer["Grimsel Analyzer<br/>GET /v1/verification/bundle"] -.->|"静态形式化验证"| Bundle
-    subgraph Control["Grimsel 控制面 (dbox-server)"]
-        Bundle["安全模型包 (model_hash)"] --> Kernel["第二层：状态转移内核<br/>污点传播 + 委托校验 + 预算 + 放行审批"]
-    end
-    Console["Web 控制台与 grimsel CLI"] -->|"Admin Key"| Control
-    BoxA["Agent 沙箱<br/>Grimsel Box / dbox-node"] -->|"Agent Key + Delegation Permit"| Kernel
-    Redactor["dbox-redactor（可选）<br/>只读自动审核守护进程"] -->|"完成流 SSE + 脱敏降级"| Kernel
-```
+![Grimsel 系统架构](docs/assets/architecture-zh.svg)
 
-Grimsel 将客观世界声明、权威状态转移与白盒授权策略解耦为三个清晰层次，并统一编译为不可变的 **Security Model Bundle（安全模型包，`model_hash`）**：
+### 安全模型三层解耦
 
-1. **世界注册表（`registry.toml`）**：极简两块声明式清单（`[[agents]]` 与 `[[resources]]`，辅以可选的 `[roles]` 角色继承），仅声明客观事实。Agent 条目声明角色、工作区范围、对端地址与委托要求；资源条目通过统一简写匹配器（`fs:`、`net:`、`http:`、`mcp:`、`channel:`）声明命名空间标签（`secret:*`、`meta:*`、`untrusted:*`、`res:*`）、共享外部存储（`shared = true`）以及有界熵通道（`enum_values`、`max_bits`）。
-2. **状态转移内核（`dbox-server`）**：服务端权威运行时内核，负责主体与载荷的机密性/完整性标签传播、多跳衰减委托链验证、出口字节与通道熵预算核算、文件完成事件流水记录、一次性放行审批验签以及实时决策审计流推送。
-3. **白盒策略（`deploy/dbox-server/policies/*.dw`）**：基于官方 **Dogwood**（`=1.2.0`）时序 Cedar 语言的确定性分层策略（`global` → `role` → `workspace` → `resource`）。所有生产与一键部署均以 `deploy/dbox-server/policies/` 作为唯一规范策略目录（`examples/standalone-policy.dw` 仅作单文件示例与测试参考）。所有信息流外发与脱敏放行裁决均以正向集合包含谓词显式写在 `.dw` 规则中，直接检视白盒上下文（`conf_classes`、`integ_classes`、`payload_conf_classes`、`payload_integ_classes`、`res_tags`、`transition.*`），便于 `grimsel-analyzer` 通过 `GET /v1/verification/bundle` 对完整安全模型开展端到端静态验证。
+在安全模型设计上，Grimsel 按“规则裁决、运行期记账、基础事实”划分为三层，并把策略文件与注册配置统一编译为带唯一哈希（`model_hash`）的不可变安全模型包，保证线上执行与上线前静态验证面对的是同一份模型：
 
-### 世界注册表与白盒策略示例
+1. **策略裁决层（`deploy/dbox-server/policies/*.dw`）**：基于官方 **Dogwood**（`=1.2.0`）时序 Cedar 语言编写分层策略，按全局安全护栏、角色能力模板、工作区边界、关键资源保护四层依次求值。外发拦截与脱敏放行规则全部显式写在 `.dw` 文件里，直接读取白盒上下文（`conf_classes`、`integ_classes`、`payload_conf_classes`、`payload_integ_classes`、`res_tags`、`transition.*`），不依赖隐藏开关；生产与一键部署统一加载 `deploy/dbox-server/policies/` 目录（`examples/standalone-policy.dw` 仅作单文件示例与测试参考）。
+2. **运行时内核层（`dbox-server`）**：服务端权威状态转移内核，以 fail-closed 方式实时处理每次操作请求并维护全局状态，涵盖机密性与完整性双维污点追踪（单调累加传播）、多跳委托链衰减校验、出口流量与低带宽枚举通道比特预算扣减、文件完成事件流水、一次性放行审批验签以及实时决策审计流，向上为 Web 控制台、`grimsel` CLI 与可选的只读自动审核守护进程 `dbox-redactor` 提供接口。
+3. **全局注册层（`registry.toml`）**：只负责声明系统里的客观事实，不包含任何授权逻辑。配置精简为两类核心声明：`[[agents]]`（辅以可选 `[roles]` 角色继承图）登记 Agent 身份、通配符兜底规则、工作区归属、对端通信地址与委托要求；`[[resources]]` 用统一前缀匹配器（`fs:`、`net:`、`http:`、`mcp:`、`channel:`）为文件、域名、服务与通信通道打上命名空间标签（`secret:*`、`meta:*`、`untrusted:*`、`res:*`），并标明共享外部存储（`shared = true`）或枚举通道规格（`enum_values`、`max_bits`）。底层由 `dbox-proto`（Schema v2.1.0）、四类凭证体系、服务端 CAS 乐观锁与 `redb` 嵌入式事务存储支撑多代快照与原子回滚。
+
+### 全局注册表与白盒策略示例
 
 ```toml
 # deploy/dbox-server/registry.toml
@@ -77,14 +68,23 @@ unless {
 - **`meta:*` 标签语义**：当资源声明了 `meta:*` 标签时，元数据读取（`fs:stat`、`fs:exists`、`fs:list_dir`）与内容读取（`fs:read`）均会按两段式投影产生机密性污点（写入 `conf_classes`，例如 `meta:existence`）。若仅需不触发污点传播的资源结构标注，请使用 `res:*` 标签（暴露于 `context.dbox.res_tags`）。
 - **完整性污点恢复**：针对特定内容哈希对象，可通过 `POST /v1/taint/endorse`（或 `grimsel approval redeem --action taint:endorse`）进行背书放行；若需为后续工作重置主体累积污点，可通过推进上下文纪元（`POST /v1/agent/{id}/epoch`）或关闭任务（`POST /v1/task/{id}/close`）恢复干净状态。
 
+## 三组件协作流程
+
+![Grimsel 三组件协作流程](docs/assets/collaboration-zh.svg)
+
+Grimsel 生态的三个仓库分别承担“静态验证、集中裁决、沙箱执行”三段职责，通过上线前和运行期两条闭环协同工作：
+
+- **上线前验证闭环（`Grimsel ↔ Grimsel Analyzer`）**：运维或开发者在 Web 控制台或 `grimsel` CLI 中调整全局注册表与 `.dw` 策略后，Grimsel 编译生成带唯一哈希（`model_hash`）的安全模型包。**Grimsel Analyzer** 持 `Admin Key` 从 `GET /v1/verification/bundle` 拉取完整模型包，调用 `cvc5` 按 Partitioned 时序模式完成语法校验、权限增量对比（No-New-Access）与四维安全边界证明，输出门禁结论与反例轨迹，把存在越权或数据泄露风险的规则拦在上线之前。
+- **运行时执行与放行闭环（`Grimsel ↔ Grimsel Box`）**：受管 AI Agent 运行在 **Grimsel Box** 提供的操作系统级隔离沙箱内，所有文件、Shell、网络、HTTP 与 MCP 调用均由本地执行节点（`dbox-node`）拦截，携带按角色与工作区限权的 `Agent Key` 与可选委托凭证请求 `POST /v1/decide`；沙箱严格按 fail-closed 方式执行裁决，并在动作完成后通过 `POST /v1/record` 上报结果与文件 SHA-256 摘要，实时驱动控制面的污点记账、审计流与文件完成流水。需要对外交接文件时，可选的只读守护进程 `dbox-redactor` 以 `:ro` 权限扫描出站目录，通过规则后调用 `POST /v1/taint/declassify` 自动放行，未通过则标记为 `Rejected` 转交人工签发一次性放行审批。
+
 ## 凭证体系
 
-Grimsel 采用两层四概念凭证模型，无需额外维护独立的节点密钥：
+Grimsel 采用两层四类凭证模型，无需额外维护独立的节点密钥：
 
 | 层次 | 凭证类型 | 环境变量 / 接口 | 用途 |
 |---|---|---|---|
 | 控制面 | **Admin Key**（`<GRIMSEL_ADMIN_KEY>`） | `GRIMSEL_ADMIN_KEY` | 运维人员、Web 控制台、Analyzer 与 `grimsel` CLI 管理注册表、策略、密钥与放行审批 |
-| 数据面 | **Agent Key**（`<GRIMSEL_AGENT_KEY>`） | `GRIMSEL_AGENT_KEY`、`POST /v1/keys` | 按 Agent、工作区与角色收敛的运行时密钥，供沙箱、`dbox-node` 与 `dbox-redactor` 使用 |
+| 数据面 | **Agent Key**（`<GRIMSEL_AGENT_KEY>`） | `GRIMSEL_AGENT_KEY`、`POST /v1/keys` | 按 Agent、工作区与角色限权的运行时密钥，供沙箱、`dbox-node` 与 `dbox-redactor` 使用 |
 | 数据面 | **Delegation Permit** | 由 `GRIMSEL_DELEGATION_KEY`（`DBOX_DELEGATION_KEY`）签发 | 跨 Agent 多跳协作交接时携带的加密衰减能力凭证，绑定发起者、跳数与收窄后的任务范围 |
 | 数据面 | **Release Approval** | `POST /v1/approvals`（由 `GRIMSEL_APPROVAL_KEY` 或 `GRIMSEL_DELEGATION_KEY` 签发） | 绑定目标对象内容 SHA-256 摘要与对象版本号的一次性审批凭证，用于受控脱敏或背书放行 |
 
@@ -159,26 +159,26 @@ docker compose --env-file deploy/dev.env.example up --build
 
 统一网关默认监听 `http://127.0.0.1:8000`：
 
-- `/` — Grimsel Web 控制台（运行时治理、世界注册表、实时审计与策略静态分析）
+- `/` — Grimsel Web 控制台（运行时治理、全局注册表、实时审计与策略静态分析）
 - `/api/dbox/*` — 集中式 PDP 接口（`dbox-server`）
 - `/api/analyzer/*` — 部署前静态分析接口（`grimsel-analyzer`）
 
-[deploy/dev.env.example](deploy/dev.env.example) 仅用于本机回环开发；共享或生产环境请配置独立的 `GRIMSEL_ADMIN_KEY` 与 `DBOX_DELEGATION_KEY`，或使用 `grimsel openhands` / `grimsel paseo` 自动在 `~/.grimsel/credentials.env` 生成 `0600` 权限凭证。
+[deploy/dev.env.example](deploy/dev.env.example) 仅用于本地开发；共享或生产环境请配置独立的 `GRIMSEL_ADMIN_KEY` 与 `DBOX_DELEGATION_KEY`，或使用 `grimsel openhands` / `grimsel paseo` 自动在 `~/.grimsel/credentials.env` 生成 `0600` 权限凭证。
 
 ### 3. 直接使用 PDP / PEP 与接入 Grimsel Box
 
-使用统一世界注册表与分层策略目录直接启动 `dbox-server`，签发 Agent Key 并运行受控命令：
+使用全局注册表与分层策略目录直接启动 `dbox-server`，签发 Agent Key 并运行受控命令：
 
 ```bash
 cargo +1.98.1 build --workspace
 
-# 为本机回环开发导出 Admin Key 与签名密钥
+# 为本地开发导出 Admin Key 与签名密钥
 # （未单独设置 GRIMSEL_APPROVAL_KEY 时默认复用 GRIMSEL_DELEGATION_KEY / DBOX_DELEGATION_KEY）
 export GRIMSEL_ADMIN_KEY=<GRIMSEL_ADMIN_KEY>
 export GRIMSEL_DELEGATION_KEY=k1=local-dev-signing-key-replace-me
 mkdir -p "$HOME/proj"
 
-# 使用唯一规范的生产策略目录启动本机回环 PDP 服务
+# 使用规范生产策略目录在本地启动 PDP 服务
 # （examples/standalone-policy.dw 仅作单文件示例与测试参考）
 ./target/debug/dbox-server \
   --listen 127.0.0.1:8080 \
@@ -186,7 +186,7 @@ mkdir -p "$HOME/proj"
   --registry ./deploy/dbox-server/registry.toml \
   --policy-dir ./deploy/dbox-server/policies
 
-# 签发按角色与工作区收敛的 Agent Key（自动读取环境中的 GRIMSEL_ADMIN_KEY）
+# 签发按角色与工作区限权的 Agent Key（自动读取环境中的 GRIMSEL_ADMIN_KEY）
 ./target/debug/grimsel key create --agent-id agent-coder-1 --workspace default --role coder --ttl 3600
 
 # 通过 PEP 节点执行受控 Shell 命令
@@ -207,14 +207,14 @@ GRIMSEL_AGENT_KEY=<GRIMSEL_AGENT_KEY> \
 
 Grimsel 内置可选的只读自动审核守护进程 `dbox-redactor`，基于公开 API 自动完成交接文件的安全脱敏核验，全程无需对 Agent 沙箱目录拥有写权限：
 
-- 使用独立收敛的 `Agent Key`（如 [deploy/dbox-server/policies/12-role-redactor.dw](deploy/dbox-server/policies/12-role-redactor.dw) 定义的 `env-redactor` 角色）消费 `GET /v1/operations/completions`（持久化断点补齐）与 `GET /v1/operations/completions/stream`（实时 SSE）文件完成流。
-- 从只读挂载目录（`:ro`）读取命中的交付文件（同时支持容器路径如 `/workspace/outbox` 与 `dbox-node` 家目录折叠路径如 `~/proj/outbox`），校验路径穿越/符号链接安全与内容 SHA-256 摘要，并依次通过线性时间内置敏感信息预设（`secrets-default`）、自定义正则规则（`deny` / `allow`）以及可选的隔离外部脚本过滤器（清空环境变量、标准输入流式传参、超时与输出上限控制、异常即 fail-closed）。建议将 `max_file_bytes` 保持在 `dbox-node` 4 MiB（`4,194,304` 字节）完成态哈希上限以内，以确保普通文件完成记录始终携带可校验的 SHA-256 摘要。
-- 仅当全部过滤器通过且对象携带的机密类别完全落在 `allowed_conf_classes` 白名单内时，提交绑定对象版本号的 `POST /v1/taint/declassify` 降级请求；未通过时调用 `PATCH /v1/operations/completions/{id}/status`（需在 `.dw` 策略中显式放行 `Box::Action::"operation:review_status"`）标记为 `Rejected`，交由人工签发 `Release Approval`。
+- 使用独立限权的 `Agent Key`（如 [deploy/dbox-server/policies/12-role-redactor.dw](deploy/dbox-server/policies/12-role-redactor.dw) 定义的 `env-redactor` 角色）消费 `GET /v1/operations/completions`（持久化断点补齐）与 `GET /v1/operations/completions/stream`（实时 SSE）文件完成流。
+- 从只读挂载目录（`:ro`）读取待审核的交接文件（同时支持容器路径如 `/workspace/outbox` 与 `dbox-node` 家目录折叠路径如 `~/proj/outbox`），校验路径安全（防止目录穿越与符号链接逃逸）与内容 SHA-256 摘要，并依次执行内置敏感信息规则（`secrets-default`）、自定义正则规则（`deny` / `allow`）以及可选的隔离外部脚本过滤器（清空环境变量、标准输入流式传参、超时与输出上限控制、异常即 fail-closed）。建议将 `max_file_bytes` 保持在 `dbox-node` 4 MiB（`4,194,304` 字节）哈希上限以内，以确保每个完成写入的文件都带有可校验的 SHA-256 摘要。
+- 仅当全部过滤器通过且对象携带的机密类别完全落在 `allowed_conf_classes` 白名单内时，提交绑定对象版本号的 `POST /v1/taint/declassify` 脱敏放行请求；未通过时调用 `PATCH /v1/operations/completions/{id}/status`（需在 `.dw` 策略中显式放行 `Box::Action::"operation:review_status"`）标记为 `Rejected`，交由人工签发 `Release Approval`。
 
 可通过 `grimsel` CLI 或 Docker Compose 可选 Profile 运行：
 
 ```bash
-# 1. 为审核守护进程签发按角色收敛的 Agent Key
+# 1. 为审核守护进程签发按角色限权的 Agent Key
 export GRIMSEL_REDACTOR_KEY="$(grimsel key create --agent-id redactor --workspace prod-service --role env-redactor --json | jq -r .key)"
 
 # 2. 本地离线测试过滤流水线（无需连接服务端）
@@ -235,22 +235,22 @@ GRIMSEL_REDACTOR_OUTBOX_DIR=/path/to/outbox \
   docker compose --env-file deploy/dev.env.example --profile redactor up --build
 ```
 
-完成事件流、状态更新、脱敏降级与放行审批接口均为标准公开 HTTP/SSE API，第三方 DLP 扫描器、审批流或自定义核验服务均可直接接入。
+完成事件流、状态更新、脱敏放行与人工审批接口均为标准公开 HTTP/SSE API，第三方 DLP 扫描器、审批流或自定义核验服务均可直接接入。
 
 ## 使用 `grimsel` CLI 管理治理与运维
 
 治理子命令会自动解析 `--url`（依次检查 `--url` / `--server-url` / `--grimsel-url`、`GRIMSEL_SERVER_URL`、`GRIMSEL_PDP_URL`、`DBOX_PDP_URL`、`~/.grimsel/state.json`，默认 `http://127.0.0.1:8080`）与 `--key`（依次检查 `--key`、`GRIMSEL_ADMIN_KEY`、`DBOX_ADMIN_TOKEN` 及 `~/.grimsel/credentials.env`），全部支持 `--json` 输出：
 
 ```bash
-# 统一世界注册表（[[agents]]、[[resources]]、[roles]）
+# 全局注册表（[[agents]]、[[resources]]、[roles]）
 grimsel registry get --toml
-grimsel registry apply --file deploy/dbox-server/registry.toml --comment "初始化世界模型"
+grimsel registry apply --file deploy/dbox-server/registry.toml --comment "初始化全局注册配置"
 grimsel registry agent list
 grimsel registry agent set agent-coder-1 --role coder --endpoint coder-1.internal:8443
 grimsel registry resource list
 grimsel registry resource set prod-migrations --match "fs:/workspace/migrations/**" --tag "res:migrations"
 grimsel registry role set coder --parent reviewer --description "代码开发与测试执行角色"
-grimsel registry history             # 回滚前查看历史代际编号
+grimsel registry history             # 回滚前查看历史版本号
 grimsel registry bundle              # 拉取统一安全模型包（GET /v1/verification/bundle）
 grimsel registry rollback --target-generation 1
 
@@ -297,7 +297,7 @@ grimsel operation trace <request-id>
 | 模块 | 接口列表 |
 |---|---|
 | 健康、指标与 Schema | `GET /v1/health`、`GET /v1/metrics`、`GET /v1/schema`、`GET /v1/verification/bundle` |
-| 世界注册表 | `GET/PUT /v1/registry`、`GET/POST /v1/registry/agents`（v1 `GET` 直接返回 JSON 数组 `AgentEntry[]`）、`PUT/DELETE /v1/registry/agents/{id}`、`GET/POST /v1/registry/resources`（v1 `GET` 直接返回 JSON 数组 `ResourceEntry[]`）、`PUT/DELETE /v1/registry/resources/{id}`、`GET /v1/registry/roles`、`PUT/DELETE /v1/registry/roles/{id}`、`POST /v1/registry/rollback` |
+| 全局注册表 | `GET/PUT /v1/registry`、`GET/POST /v1/registry/agents`（v1 `GET` 直接返回 JSON 数组 `AgentEntry[]`）、`PUT/DELETE /v1/registry/agents/{id}`、`GET/POST /v1/registry/resources`（v1 `GET` 直接返回 JSON 数组 `ResourceEntry[]`）、`PUT/DELETE /v1/registry/resources/{id}`、`GET /v1/registry/roles`、`PUT/DELETE /v1/registry/roles/{id}`、`POST /v1/registry/rollback` |
 | 策略文档与历史 | `GET/PUT /v1/policies`、`POST /v1/policies/validate`、`GET /v1/policies/history`、`GET /v1/policies/history/{generation}`、`POST /v1/policies/rollback`、`GET /v1/policies/documents`、`GET/PUT/DELETE /v1/policies/documents/{doc_id}`、`PATCH /v1/policies/documents/{doc_id}/enabled`、`POST /v1/policies/documents/validate` |
 | 角色与资源分组 | `GET /v1/roles`、`PUT/DELETE /v1/roles/{role_id}`、`GET/PUT /v1/agents/{agent_id}/roles`、`GET /v1/resources/groups`、`GET/PUT/DELETE /v1/resources/groups/{group_id}` |
 | 密钥、委托与放行审批 | `GET/POST /v1/keys`、`DELETE /v1/keys/{key_id}`、`POST /v1/keys/{key_id}/revoke`、`GET/POST /v1/tokens`、`DELETE /v1/tokens/{token_id}`、`POST /v1/tokens/{token_id}/revoke`、`POST /v1/delegate/root`、`POST /v1/approvals`、`POST /v1/taint/approval` |
@@ -321,5 +321,5 @@ cargo +1.98.1 test --workspace
 ## 生态项目、上游致谢与协议
 
 - **Grimsel 生态**：[Grimsel](https://github.com/liusmycroft/grimsel) · [Grimsel Analyzer](https://github.com/liusmycroft/grimsel-analyzer) · [Grimsel Box](https://github.com/liusmycroft/grimsel-box) · [grimsel.dev](https://grimsel.dev)
-- **上游致谢**：Grimsel 基于官方上游 **[Dogwood](https://github.com/dogwood-policy/dogwood)**（`=1.2.0`）时序 Cedar 策略语言与求值库构建，并复用了源自 **[Strands Box](https://github.com/strands-agents/box)** 的沙箱 Shell 与出口网关机制层组件。
+- **上游致谢**：Grimsel 基于官方上游 **[Dogwood](https://github.com/dogwood-policy/dogwood)**（`=1.2.0`）时序 Cedar 策略语言与求值库构建，并复用了源自 **[Strands Box](https://github.com/strands-agents/box)** 的沙箱 Shell 与出网网关底层组件。
 - **开源协议**：基于 [Apache License 2.0](LICENSE) 发布，上游版权与归属声明保留在 [NOTICE](NOTICE)。

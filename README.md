@@ -12,28 +12,19 @@ Grimsel is the central component of a three-part agent security stack:
 
 Documentation and overview: [https://grimsel.dev](https://grimsel.dev)
 
-## Three-Layer Architecture
+## Architecture
 
-```mermaid
-flowchart LR
-    Registry["Layer 1: World Registry<br/>registry.toml ([[agents]] + [[resources]])"] --> Bundle
-    Policies["Layer 3: White-Box Policies<br/>policies/*.dw (Dogwood 1.2.0)"] --> Bundle
-    Analyzer["Grimsel Analyzer<br/>GET /v1/verification/bundle"] -.->|"Static Verification"| Bundle
-    subgraph Control["Grimsel Control Plane (dbox-server)"]
-        Bundle["Security Model Bundle (model_hash)"] --> Kernel["Layer 2: Transition Kernel<br/>Taint + Delegation + Budget + Approvals"]
-    end
-    Console["Web Console & grimsel CLI"] -->|"Admin Key"| Control
-    BoxA["Agent Sandboxes<br/>Grimsel Box / dbox-node"] -->|"Agent Key + Delegation Permit"| Kernel
-    Redactor["dbox-redactor (Optional)<br/>Read-Only Auto-Review Daemon"] -->|"Completions SSE + Declassify"| Kernel
-```
+![Grimsel Architecture](docs/assets/architecture-en.svg)
 
-Grimsel separates objective world declarations, authoritative runtime state transitions, and declarative authorization rules into three distinct layers compiled into a single immutable **Security Model Bundle** (`model_hash`):
+### Security Model
 
-1. **World Registry (`registry.toml`)**: A two-block declarative inventory (`[[agents]]` and `[[resources]]`, plus optional `[roles]` inheritance) describing objective facts only. Agents declare roles, workspace scopes, peer endpoints, and delegation requirements; resources declare shorthand matchers (`fs:`, `net:`, `http:`, `mcp:`, `channel:`), namespaced tags (`secret:*`, `meta:*`, `untrusted:*`, `res:*`), shared external stores (`shared = true`), and bounded-entropy channels (`enum_values`, `max_bits`).
-2. **Transition Kernel (`dbox-server`)**: The server-authoritative runtime engine that tracks principal and payload confidentiality/integrity labels, verifies attenuated multi-hop delegation chains, accounts for egress and channel entropy budgets, records file completion events, validates single-use release approvals, and streams real-time decision audits.
-3. **White-Box Policies (`deploy/dbox-server/policies/*.dw`)**: Deterministic layered **Dogwood** (`=1.2.0`) temporal Cedar policies (`global` → `role` → `workspace` → `resource`). All production and turnkey deployments load `deploy/dbox-server/policies/` as the single canonical policy pack (while `examples/standalone-policy.dw` is a standalone single-file reference for examples and tests). All information-flow and release rules are written explicitly inside `.dw` using positive set-inclusion checks over white-box telemetry (`conf_classes`, `integ_classes`, `payload_conf_classes`, `payload_integ_classes`, `res_tags`, and `transition.*`), enabling `grimsel-analyzer` to verify the complete Security Model Bundle directly via `GET /v1/verification/bundle`.
+Grimsel separates declarative authorization rules, authoritative runtime state transitions, and objective system facts into three layers compiled into a single immutable **Security Model Bundle** (`model_hash`):
 
-### Example World Registry & White-Box Policy
+1. **Policy Layer (`deploy/dbox-server/policies/*.dw`)**: Deterministic layered **Dogwood** (`=1.2.0`) temporal Cedar policies evaluated across four layers (`global` → `role` → `workspace` → `resource`). All production and turnkey deployments load `deploy/dbox-server/policies/` as the canonical policy pack (`examples/standalone-policy.dw` is a standalone single-file reference for examples and tests). Information-flow egress guards and release rules are written explicitly in `.dw` using positive set-inclusion checks over white-box context fields (`conf_classes`, `integ_classes`, `payload_conf_classes`, `payload_integ_classes`, `res_tags`, and `transition.*`), enabling `grimsel-analyzer` to verify the complete bundle via `GET /v1/verification/bundle`.
+2. **Runtime Kernel (`dbox-server`)**: The server-authoritative execution engine that enforces fail-closed decisions and tracks runtime state: dual-lattice confidentiality/integrity taint propagation, attenuated multi-hop delegation chains, shared egress and typed-channel bit budgets, durable file completion records, single-use release approval verification, and real-time SSE audit streams, exposing APIs to the optional read-only `dbox-redactor` daemon, Web Console, and `grimsel` CLI.
+3. **Global Registry (`registry.toml`)**: A concise two-block declarative inventory (`[[agents]]` and `[[resources]]`, plus optional `[roles]` inheritance) describing objective facts only—zero authorization logic. Agents declare roles, wildcard fallbacks, workspace scopes, peer endpoints, and delegation requirements; resources declare unified shorthand matchers (`fs:`, `net:`, `http:`, `mcp:`, `channel:`), namespaced tags (`secret:*`, `meta:*`, `untrusted:*`, `res:*`), shared external stores (`shared = true`), and bounded-enum channels (`enum_values`, `max_bits`), backed by `dbox-proto` (Schema v2.1.0), server-side CAS versioning, and `redb` persistence.
+
+### Example Global Registry & White-Box Policy
 
 ```toml
 # deploy/dbox-server/registry.toml
@@ -76,6 +67,13 @@ unless {
 - **Two-segment label projection**: Concrete confidentiality and integrity tags in `registry.toml` are projected to their first two `:`-delimited segments when exposed to `.dw` policy classes (`conf_classes`, `integ_classes`, `payload_conf_classes`, `payload_integ_classes`). For example, `secret:env:prod` projects to `secret:env` and `untrusted:mcp:issues` projects to `untrusted:mcp`.
 - **`meta:*` tags**: Tags under `meta:*` taint confidentiality on metadata reads (`fs:stat`, `fs:exists`, `fs:list_dir`) as well as content reads (`fs:read`) whenever declared on a matched resource, populating `conf_classes` with their projected two-segment class (for example `meta:existence`). Use `res:*` tags when you need non-tainting structural resource annotations exposed via `context.dbox.res_tags`.
 - **Integrity-taint recovery**: Clear integrity labels on a specific content-addressed object via `POST /v1/taint/endorse` (or `grimsel approval redeem --action taint:endorse`), or reset accumulated principal taint for a clean continuation by advancing the agent context epoch (`POST /v1/agent/{id}/epoch`) or closing the task (`POST /v1/task/{id}/close`).
+
+## How the Three Components Work Together
+
+![Grimsel Three-Component Collaboration](docs/assets/collaboration-en.svg)
+
+- **Pre-Rollout Verification Loop (`Grimsel ↔ Grimsel Analyzer`)**: Whenever an operator updates the Global Registry or `.dw` policy files through the Web Console or `grimsel` CLI, Grimsel compiles an immutable Security Model Bundle (`model_hash`). **Grimsel Analyzer** fetches `GET /v1/verification/bundle` with an `Admin Key`, runs partitioned temporal SMT verification (`cvc5`) for policy validation, no-new-access diffs, and 4D safety perimeters, and returns a gate verdict (with concrete counterexample traces on failure) before rollout.
+- **Runtime Enforcement Loop (`Grimsel ↔ Grimsel Box`)**: Managed AI agents execute inside **Grimsel Box** OS-level sandboxes. Every filesystem, shell, network, HTTP, and MCP action is intercepted by `dbox-node` and sent to `dbox-server` (`POST /v1/decide`) with a scoped `Agent Key` and optional `Delegation Permit`. Decisions are enforced fail-closed; execution results and file digests are reported back (`POST /v1/record`) to update taint and completion streams. For controlled handoffs, `dbox-redactor` scans mounted outbox files read-only (`:ro`) and submits `POST /v1/taint/declassify` once all filters pass (or marks files `Rejected` for manual `Release Approval`).
 
 ## Credential Model
 
@@ -159,7 +157,7 @@ docker compose --env-file deploy/dev.env.example up --build
 
 The unified gateway listens on `http://127.0.0.1:8000`:
 
-- `/` — Grimsel Web Console (Runtime Governance, World Registry, Audit & Static Policy Analyzer)
+- `/` — Grimsel Web Console (Runtime Governance, Global Registry, Audit & Static Policy Analyzer)
 - `/api/dbox/*` — Centralized PDP API (`dbox-server`)
 - `/api/analyzer/*` — Pre-deployment static analysis API (`grimsel-analyzer`)
 
@@ -242,7 +240,7 @@ All completion, status-update, declassification, and approval endpoints are publ
 Governance subcommands automatically resolve `--url` (from `--url` / `--server-url` / `--grimsel-url`, `GRIMSEL_SERVER_URL`, `GRIMSEL_PDP_URL`, `DBOX_PDP_URL`, `~/.grimsel/state.json`, or `http://127.0.0.1:8080`) and `--key` (from `--key`, `GRIMSEL_ADMIN_KEY`, `DBOX_ADMIN_TOKEN`, or `~/.grimsel/credentials.env`), and support `--json` output:
 
 ```bash
-# Unified World Registry ([[agents]], [[resources]], [roles])
+# Unified Global Registry ([[agents]], [[resources]], [roles])
 grimsel registry get --toml
 grimsel registry apply --file deploy/dbox-server/registry.toml --comment "initial model"
 grimsel registry agent list
@@ -297,7 +295,7 @@ All governance endpoints require Bearer authentication (`Admin Key` for manageme
 | Area | Endpoints |
 |---|---|
 | Health, Metrics & Schema | `GET /v1/health`, `GET /v1/metrics`, `GET /v1/schema`, `GET /v1/verification/bundle` |
-| World Registry | `GET/PUT /v1/registry`, `GET/POST /v1/registry/agents` (v1 `GET` returns a JSON array `AgentEntry[]`), `PUT/DELETE /v1/registry/agents/{id}`, `GET/POST /v1/registry/resources` (v1 `GET` returns a JSON array `ResourceEntry[]`), `PUT/DELETE /v1/registry/resources/{id}`, `GET /v1/registry/roles`, `PUT/DELETE /v1/registry/roles/{id}`, `POST /v1/registry/rollback` |
+| Global Registry | `GET/PUT /v1/registry`, `GET/POST /v1/registry/agents` (v1 `GET` returns a JSON array `AgentEntry[]`), `PUT/DELETE /v1/registry/agents/{id}`, `GET/POST /v1/registry/resources` (v1 `GET` returns a JSON array `ResourceEntry[]`), `PUT/DELETE /v1/registry/resources/{id}`, `GET /v1/registry/roles`, `PUT/DELETE /v1/registry/roles/{id}`, `POST /v1/registry/rollback` |
 | Policy Documents & History | `GET/PUT /v1/policies`, `POST /v1/policies/validate`, `GET /v1/policies/history`, `GET /v1/policies/history/{generation}`, `POST /v1/policies/rollback`, `GET /v1/policies/documents`, `GET/PUT/DELETE /v1/policies/documents/{doc_id}`, `PATCH /v1/policies/documents/{doc_id}/enabled`, `POST /v1/policies/documents/validate` |
 | Roles & Resource Groups | `GET /v1/roles`, `PUT/DELETE /v1/roles/{role_id}`, `GET/PUT /v1/agents/{agent_id}/roles`, `GET /v1/resources/groups`, `GET/PUT/DELETE /v1/resources/groups/{group_id}` |
 | Keys, Delegation & Approvals | `GET/POST /v1/keys`, `DELETE /v1/keys/{key_id}`, `POST /v1/keys/{key_id}/revoke`, `GET/POST /v1/tokens`, `DELETE /v1/tokens/{token_id}`, `POST /v1/tokens/{token_id}/revoke`, `POST /v1/delegate/root`, `POST /v1/approvals`, `POST /v1/taint/approval` |
