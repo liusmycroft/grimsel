@@ -3,9 +3,9 @@
 
 #[cfg(unix)]
 use std::ffi::CString;
-use std::fs::{self, File, Metadata};
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
+use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -97,9 +97,12 @@ pub fn read_sandbox_snapshot(
     #[cfg(not(unix))]
     {
         let (host_path, _lstat) = resolve_sandbox_path_fallback(watch, sandbox_path)?;
-        let file = OpenOptions::new().read(true).open(&host_path).map_err(|err| {
-            RedactorError::FileIo(format!("failed to open file read-only: {err}"))
-        })?;
+        let file = OpenOptions::new()
+            .read(true)
+            .open(&host_path)
+            .map_err(|err| {
+                RedactorError::FileIo(format!("failed to open file read-only: {err}"))
+            })?;
         let open_meta = file.metadata().map_err(|err| {
             RedactorError::FileIo(format!("failed to stat open file handle: {err}"))
         })?;
@@ -174,9 +177,12 @@ pub fn read_local_file_snapshot(
             )));
         }
         let canonical = fs::canonicalize(path_ref).unwrap_or_else(|_| path_ref.to_path_buf());
-        let file = OpenOptions::new().read(true).open(&canonical).map_err(|err| {
-            RedactorError::FileIo(format!("failed to open file read-only: {err}"))
-        })?;
+        let file = OpenOptions::new()
+            .read(true)
+            .open(&canonical)
+            .map_err(|err| {
+                RedactorError::FileIo(format!("failed to open file read-only: {err}"))
+            })?;
         let open_meta = file.metadata().map_err(|err| {
             RedactorError::FileIo(format!("failed to stat open file handle: {err}"))
         })?;
@@ -381,7 +387,9 @@ fn resolve_sandbox_path_fallback(
     }
 
     let lstat = final_lstat.ok_or_else(|| {
-        RedactorError::FileRejected(format!("failed to resolve file metadata for '{sandbox_path}'"))
+        RedactorError::FileRejected(format!(
+            "failed to resolve file metadata for '{sandbox_path}'"
+        ))
     })?;
     Ok((canonical_final, lstat))
 }
@@ -580,9 +588,7 @@ fn classify_leaf_openat_error(err: io::Error, target: &str) -> RedactorError {
         Some(code) if code == libc::ELOOP => RedactorError::FileRejected(format!(
             "symlink component rejected while opening '{target}'"
         )),
-        Some(code)
-            if code == libc::ENOTDIR || code == libc::ENXIO || code == libc::EOPNOTSUPP =>
-        {
+        Some(code) if code == libc::ENOTDIR || code == libc::ENXIO || code == libc::EOPNOTSUPP => {
             RedactorError::FileRejected(format!("target '{target}' is not a regular file"))
         }
         _ => RedactorError::FileIo(format!("failed to open '{target}' read-only: {err}")),

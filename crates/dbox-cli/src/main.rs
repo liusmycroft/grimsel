@@ -26,8 +26,7 @@ use dbox_cli::governance::{
     registry_apply, registry_get, registry_resource_delete_with_options, registry_resource_list,
     registry_resource_set, registry_role_delete_with_options, registry_role_list,
     registry_role_set, registry_rollback, resource_delete, resource_get, resource_list,
-    resource_put, role_assign, role_delete, role_inspect, role_list, role_put,
-    verification_bundle,
+    resource_put, role_assign, role_delete, role_inspect, role_list, role_put, verification_bundle,
 };
 use dbox_cli::http_client::UreqHttpClient;
 use dbox_cli::lifecycle::{
@@ -324,7 +323,12 @@ struct GovernanceTargetArgs {
     url: Option<String>,
 
     /// Bearer Admin or Agent Key (falls back to GRIMSEL_ADMIN_KEY / GRIMSEL_AGENT_KEY or local credentials)
-    #[arg(long = "key", visible_alias = "token", alias = "admin-key", global = true)]
+    #[arg(
+        long = "key",
+        visible_alias = "token",
+        alias = "admin-key",
+        global = true
+    )]
     token: Option<String>,
 
     /// Emit machine-readable JSON output
@@ -1121,7 +1125,10 @@ enum ApprovalSubcommand {
         requester: String,
 
         /// Human-readable audit justification
-        #[arg(long, default_value = "manual release approval redeemed via grimsel CLI")]
+        #[arg(
+            long,
+            default_value = "manual release approval redeemed via grimsel CLI"
+        )]
         reason: String,
 
         /// Single-use signed Release Approval token
@@ -1156,10 +1163,7 @@ enum DelegateSubcommand {
         origin: String,
 
         /// Optional workspace scope of origin for upstream non-temporal re-evaluation
-        #[arg(
-            long = "origin-workspace",
-            visible_alias = "origin-group"
-        )]
+        #[arg(long = "origin-workspace", visible_alias = "origin-group")]
         origin_group: Option<String>,
 
         /// Task identifier binding the delegation chain lifecycle
@@ -1293,7 +1297,12 @@ enum RedactorSubcommand {
         config: Option<PathBuf>,
 
         /// Optional override for dbox-server base URL (takes precedence over GRIMSEL_SERVER_URL / GRIMSEL_PDP_URL and config.server.url)
-        #[arg(long = "server-url", alias = "url", alias = "pdp", alias = "grimsel-url")]
+        #[arg(
+            long = "server-url",
+            alias = "url",
+            alias = "pdp",
+            alias = "grimsel-url"
+        )]
         server_url: Option<String>,
     },
 
@@ -1319,7 +1328,12 @@ enum RedactorSubcommand {
         config: Option<PathBuf>,
 
         /// Optional override for dbox-server base URL (takes precedence over GRIMSEL_SERVER_URL / GRIMSEL_PDP_URL and config.server.url)
-        #[arg(long = "server-url", alias = "url", alias = "pdp", alias = "grimsel-url")]
+        #[arg(
+            long = "server-url",
+            alias = "url",
+            alias = "pdp",
+            alias = "grimsel-url"
+        )]
         server_url: Option<String>,
 
         /// Emit machine-readable JSON output
@@ -2466,7 +2480,13 @@ mod tests {
                 "--delete",
                 "--replay-diff",
             ],
-            vec!["grimsel", "policy", "bundle", "--url", "http://127.0.0.1:8080"],
+            vec![
+                "grimsel",
+                "policy",
+                "bundle",
+                "--url",
+                "http://127.0.0.1:8080",
+            ],
         ] {
             Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
         }
@@ -2672,13 +2692,7 @@ mod tests {
             // Legacy `token` alias for `key`
             vec!["grimsel", "token", "list"],
             vec![
-                "grimsel",
-                "token",
-                "create",
-                "--agent",
-                "agent-1",
-                "--group",
-                "default",
+                "grimsel", "token", "create", "--agent", "agent-1", "--group", "default",
             ],
             vec!["grimsel", "token", "revoke", "key_abcd"],
             vec![
@@ -2757,10 +2771,24 @@ mod tests {
                 "--json",
             ],
             // Default $GRIMSEL_HOME redactor config path (no --config) + unified --url alias
-            vec!["grimsel", "redactor", "status", "--url", "http://127.0.0.1:8080"],
+            vec![
+                "grimsel",
+                "redactor",
+                "status",
+                "--url",
+                "http://127.0.0.1:8080",
+            ],
             vec!["grimsel", "policy", "history", "--json"],
             vec!["grimsel", "policy", "history", "--generation", "2"],
-            vec!["grimsel", "policy", "rollback", "--to", "2", "--expected-generation", "3"],
+            vec![
+                "grimsel",
+                "policy",
+                "rollback",
+                "--to",
+                "2",
+                "--expected-generation",
+                "3",
+            ],
             vec!["grimsel", "registry", "history"],
             vec![
                 "grimsel",
@@ -2847,12 +2875,7 @@ mod tests {
                 "http://dbox-server:8080",
                 "--dry-run",
             ],
-            vec![
-                "grimsel",
-                "upgrade",
-                "--upgrade-starter-pack",
-                "--dry-run",
-            ],
+            vec!["grimsel", "upgrade", "--upgrade-starter-pack", "--dry-run"],
         ] {
             Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
         }

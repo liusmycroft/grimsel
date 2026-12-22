@@ -12,11 +12,12 @@ use dbox_proto::{
     ACTION_FS_WRITE, ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_NET_CONNECT, ACTION_SHELL_SPAWN,
     ACTION_TAINT_DECLASSIFY, ACTION_TAINT_ENDORSE, ACTION_WEBSOCKET_CONNECT, AdvanceEpochResponse,
     AgentRestriction, AgentRestrictionSource, ApiError, DEFAULT_TASK_ID, DeclassifyRequest,
-    EndorseRequest, Event, FileCompletionRecord, FileObjectMeta, FileReviewStatus,
-    IssueApprovalRequest, IssueApprovalResponse, KIND_ERROR, KIND_RESPONSE, PrincipalTaintSummary,
-    ReleaseAuditItem, RequestEnvelope, RuntimeControlsConfig, StoreOp, TaintAlert, TaintLabel,
-    TaintStateResponse, Value, WorldClassifier, error_code, extract_entity_id, normalize_host,
-    normalize_lexical_path, normalize_url_path, random_nonce_hex, tag_matches,
+    EndorseRequest, Event, EventClassification, FileCompletionRecord, FileObjectMeta,
+    FileReviewStatus, IssueApprovalRequest, IssueApprovalResponse, KIND_ERROR, KIND_RESPONSE,
+    PrincipalTaintSummary, ReleaseAuditItem, RequestEnvelope, RuntimeControlsConfig, StoreOp,
+    TaintAlert, TaintLabel, TaintStateResponse, Value, WorldClassifier, error_code,
+    extract_entity_id, extract_namespaced_mcp_action, normalize_host, normalize_lexical_path,
+    normalize_url_path, random_nonce_hex, tag_matches,
 };
 use ring::hmac::{HMAC_SHA256, Key, sign, verify};
 use serde::{Deserialize, Serialize};
@@ -233,6 +234,13 @@ pub(crate) struct UpstreamTaintSnapshot {
     pub(crate) quarantined: bool,
 }
 
+#[derive(Debug, Clone)]
+struct TaskEndorseTarget {
+    task_id: String,
+    principal_versions: BTreeMap<PrincipalKey, u64>,
+    expected_task_revision: u64,
+}
+
 /// Step-1 prepared state for internal PDP evaluation of `taint:declassify` / `taint:endorse`.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedTransition {
@@ -241,6 +249,7 @@ pub(crate) struct PreparedTransition {
     pub(crate) raw_object_id: String,
     pub(crate) canonical_object_ref: String,
     resolved_key: Option<ObjectKey>,
+    task_endorse_target: Option<TaskEndorseTarget>,
     pub(crate) path_hints: Vec<String>,
     pub(crate) expected_version: Option<u64>,
     pub(crate) content_sha256: String,
@@ -454,6 +463,12 @@ struct TaintPersistedState {
     typed_channel_bits: BTreeMap<TypedChannelKey, f64>,
     #[serde(default)]
     task_opened_ns: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    task_parents: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    task_workspaces: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    task_revisions: BTreeMap<String, u64>,
     #[serde(default)]
     closed_tasks: BTreeMap<String, i64>,
     #[serde(default)]
@@ -482,6 +497,12 @@ struct TaintCoreState {
     typed_channel_bits: BTreeMap<TypedChannelKey, f64>,
     #[serde(default)]
     task_opened_ns: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    task_parents: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    task_workspaces: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    task_revisions: BTreeMap<String, u64>,
     #[serde(default)]
     closed_tasks: BTreeMap<String, i64>,
     #[serde(default)]
@@ -516,6 +537,12 @@ struct TaintCoreWire {
     #[serde(default)]
     task_opened_ns: BTreeMap<String, i64>,
     #[serde(default)]
+    task_parents: BTreeMap<String, String>,
+    #[serde(default)]
+    task_workspaces: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    task_revisions: BTreeMap<String, u64>,
+    #[serde(default)]
     closed_tasks: BTreeMap<String, i64>,
     #[serde(default)]
     quarantined_tasks: BTreeSet<String>,
@@ -537,6 +564,9 @@ impl Default for TaintCoreState {
             pending_moves: BTreeMap::new(),
             typed_channel_bits: BTreeMap::new(),
             task_opened_ns: BTreeMap::new(),
+            task_parents: BTreeMap::new(),
+            task_workspaces: BTreeMap::new(),
+            task_revisions: BTreeMap::new(),
             closed_tasks: BTreeMap::new(),
             quarantined_tasks: BTreeSet::new(),
             consumed_nonces: BTreeMap::new(),
@@ -552,6 +582,9 @@ impl TaintCoreState {
             && self.pending_moves.is_empty()
             && self.typed_channel_bits.is_empty()
             && self.task_opened_ns.is_empty()
+            && self.task_parents.is_empty()
+            && self.task_workspaces.is_empty()
+            && self.task_revisions.is_empty()
             && self.closed_tasks.is_empty()
             && self.quarantined_tasks.is_empty()
             && self.consumed_nonces.is_empty()
@@ -600,6 +633,12 @@ impl TaintCoreState {
                     i128::from(now_ns) - i128::from(closed_ns) > max_ttl_ns
                 }))
         });
+        self.task_parents
+            .retain(|tid, _| !closed_tasks.contains_key(tid));
+        self.task_workspaces
+            .retain(|tid, _| !closed_tasks.contains_key(tid));
+        self.task_revisions
+            .retain(|tid, _| !closed_tasks.contains_key(tid));
     }
 }
 
@@ -769,6 +808,9 @@ impl TaintState {
             pending_moves: persisted.pending_moves,
             typed_channel_bits: persisted.typed_channel_bits,
             task_opened_ns: persisted.task_opened_ns,
+            task_parents: persisted.task_parents,
+            task_workspaces: persisted.task_workspaces,
+            task_revisions: persisted.task_revisions,
             closed_tasks: persisted.closed_tasks,
             quarantined_tasks: persisted.quarantined_tasks,
             consumed_nonces: persisted.consumed_nonces,
@@ -829,6 +871,9 @@ impl TaintState {
             pending_moves: self.core.pending_moves.clone(),
             typed_channel_bits: self.core.typed_channel_bits.clone(),
             task_opened_ns: self.core.task_opened_ns.clone(),
+            task_parents: self.core.task_parents.clone(),
+            task_workspaces: self.core.task_workspaces.clone(),
+            task_revisions: self.core.task_revisions.clone(),
             closed_tasks: self.core.closed_tasks.clone(),
             quarantined_tasks: self.core.quarantined_tasks.clone(),
             consumed_nonces: self.core.consumed_nonces.clone(),
@@ -854,7 +899,9 @@ impl TaintState {
 
     #[cfg(test)]
     fn alerts_contains_message(&self, message: &str) -> bool {
-        self.alerts.iter().any(|existing| existing.message == message)
+        self.alerts
+            .iter()
+            .any(|existing| existing.message == message)
     }
 
     fn object_count(&self) -> usize {
@@ -1678,6 +1725,7 @@ fn default_approval_version() -> u8 {
 pub(crate) struct TaintManager {
     controls: RuntimeControlsConfig,
     registry: Arc<RegistryStore>,
+    mcp_namespace_to_server: RwLock<BTreeMap<String, String>>,
     locked: RwLock<LockedTaintState>,
     log: Arc<BatchLog>,
     approval_key: Vec<u8>,
@@ -1690,6 +1738,29 @@ pub(crate) struct TaintManager {
 impl TaintManager {
     fn classifier(&self) -> Arc<WorldClassifier> {
         self.registry.classifier()
+    }
+
+    /// Updates the `namespace -> server` lookup map used when classifying per-tool
+    /// namespaced MCP actions (`<ServerNs>::Action::"<tool>"`).
+    pub(crate) fn set_mcp_namespace_map(&self, map: BTreeMap<String, String>) {
+        *self
+            .mcp_namespace_to_server
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = map;
+    }
+
+    fn classify_event(
+        &self,
+        classifier: &WorldClassifier,
+        action: &str,
+        event: &Event,
+        envelope: Option<&RequestEnvelope>,
+    ) -> EventClassification {
+        let map = self
+            .mcp_namespace_to_server
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        classifier.classify_event_with_mcp_servers(action, event, envelope, Some(&map))
     }
 
     /// Opens a [`TaintManager`] from an optional legacy monolithic blob (unit tests).
@@ -1810,11 +1881,8 @@ impl TaintManager {
                         (deserialize_alerts(&b)?, len, false)
                     }
                     None => {
-                        let migrated: VecDeque<TaintAlert> = core_wire
-                            .alerts
-                            .into_iter()
-                            .map(TaintAlert::from)
-                            .collect();
+                        let migrated: VecDeque<TaintAlert> =
+                            core_wire.alerts.into_iter().map(TaintAlert::from).collect();
                         let need_sync = !migrated.is_empty();
                         (migrated, 0, need_sync)
                     }
@@ -1913,6 +1981,9 @@ impl TaintManager {
                     pending_moves: core_wire.pending_moves,
                     typed_channel_bits: core_wire.typed_channel_bits,
                     task_opened_ns: core_wire.task_opened_ns,
+                    task_parents: core_wire.task_parents,
+                    task_workspaces: core_wire.task_workspaces,
+                    task_revisions: core_wire.task_revisions,
                     closed_tasks: core_wire.closed_tasks,
                     quarantined_tasks: core_wire.quarantined_tasks,
                     consumed_nonces: core_wire.consumed_nonces,
@@ -1951,6 +2022,7 @@ impl TaintManager {
         Ok(Self {
             controls,
             registry,
+            mcp_namespace_to_server: RwLock::new(BTreeMap::new()),
             locked: RwLock::new(LockedTaintState { state, tracker }),
             log: log.into(),
             approval_key,
@@ -2521,8 +2593,11 @@ impl TaintManager {
         if classifier.is_dynamic_fs_path(&path) {
             return false;
         }
-        let ev_cls = classifier.classify_event(action, event, envelope);
-        if !ev_cls.content_label.is_empty() || !ev_cls.metadata_label.is_empty() || !ev_cls.res_tags.is_empty() {
+        let ev_cls = self.classify_event(&classifier, action, event, envelope);
+        if !ev_cls.content_label.is_empty()
+            || !ev_cls.metadata_label.is_empty()
+            || !ev_cls.res_tags.is_empty()
+        {
             return false;
         }
         let locked = self.read_locked();
@@ -2596,7 +2671,8 @@ impl TaintManager {
                 | ACTION_HTTP_REQUEST
                 | ACTION_MCP_CALL
                 | ACTION_FS_MOVE
-        ) {
+        ) && !is_mcp_action(action, event)
+        {
             return Ok(true);
         }
         Ok(self.record_would_be_noop(
@@ -2778,7 +2854,7 @@ impl TaintManager {
         extra_source: Option<&TaintLabel>,
     ) -> (TaintLabel, bool) {
         let mut label = TaintLabel::empty();
-        let ev_cls = classifier.classify_event(action, event, envelope);
+        let ev_cls = self.classify_event(classifier, action, event, envelope);
 
         if is_fs_action(action) {
             let path = if action == ACTION_FS_MOVE {
@@ -2833,7 +2909,7 @@ impl TaintManager {
             return (label, false);
         }
 
-        if action == ACTION_MCP_CALL {
+        if is_mcp_action(action, event) {
             label.join_in_place(&ev_cls.content_label);
             if let Some(extra) = extra_source {
                 label.join_in_place(extra);
@@ -2899,7 +2975,7 @@ impl TaintManager {
             envelope.and_then(|e| e.file_meta),
             file_sha,
         );
-        let ev_cls = classifier.classify_event(action, event, envelope);
+        let ev_cls = self.classify_event(classifier, action, event, envelope);
         let mut delta = TaintLabel::empty();
         if !self.bench_options.disable_precision_escapes() && is_metadata_only_read(event) {
             delta.join_in_place(&filter_meta_only(&tracked));
@@ -3031,7 +3107,7 @@ impl TaintManager {
                 delta.conf.insert(format!("secret:cred:{trimmed}"));
             }
         }
-        let ev_cls = classifier.classify_event(action, event, None);
+        let ev_cls = self.classify_event(classifier, action, event, None);
         delta.join_in_place(&ev_cls.content_label);
         if !delta.is_empty() {
             delta.normalize();
@@ -3056,7 +3132,7 @@ impl TaintManager {
             return None;
         }
         let ver = state.principal_active_union(agent_id).1;
-        let ev_cls = classifier.classify_event(action, event, envelope);
+        let ev_cls = self.classify_event(classifier, action, event, envelope);
         match action {
             ACTION_FS_READ => {
                 let delta = self.compute_fs_read_delta(
@@ -3169,7 +3245,7 @@ impl TaintManager {
                 });
                 all_mounts_unchanged.then_some(ver)
             }
-            ACTION_MCP_CALL => {
+            act if is_mcp_action(act, event) => {
                 let mut delta = ev_cls.content_label;
                 if let Some(extra) = extra_source {
                     delta.join_in_place(extra);
@@ -3177,12 +3253,8 @@ impl TaintManager {
                 principal_tasks_already_hold(state, agent_id, norm_tasks, &delta).then_some(ver)
             }
             ACTION_AGENT_HANDOFF | ACTION_AGENT_MESSAGE => {
-                if !principal_tasks_already_hold(
-                    state,
-                    agent_id,
-                    norm_tasks,
-                    &ev_cls.content_label,
-                ) {
+                if !principal_tasks_already_hold(state, agent_id, norm_tasks, &ev_cls.content_label)
+                {
                     return None;
                 }
                 let sender_label = state.principal_active_union_label(agent_id);
@@ -3306,13 +3378,32 @@ impl TaintManager {
         extra_source: Option<&TaintLabel>,
     ) -> Result<bool, ApiError> {
         let mut changed = false;
+        let event_workspace = dbox_proto::extract_entity_id(event, "resource");
         for tid in norm_tasks {
             if tid != DEFAULT_TASK_ID {
-                changed |= staged.ensure_task_opened(tid, now_ns)?;
+                let newly_opened = staged.ensure_task_opened(tid, now_ns)?;
+                changed |= newly_opened;
                 changed |= staged.ensure_principal(agent_id, tid, now_ns)?;
+                if let Some(ref ws) = event_workspace
+                    && !ws.is_empty()
+                    && !staged
+                        .state
+                        .core
+                        .task_workspaces
+                        .get(tid)
+                        .is_some_and(|set| set.contains(ws))
+                {
+                    staged
+                        .core_mut()
+                        .task_workspaces
+                        .entry(tid.clone())
+                        .or_default()
+                        .insert(ws.clone());
+                    changed = true;
+                }
             }
         }
-        let ev_cls = classifier.classify_event(action, event, envelope);
+        let ev_cls = self.classify_event(classifier, action, event, envelope);
 
         match action {
             ACTION_FS_READ => {
@@ -3334,7 +3425,8 @@ impl TaintManager {
                 {
                     let p_label = staged.state.principal_active_union_label(agent_id);
                     let meta = envelope.and_then(|e| e.file_meta);
-                    let static_tagged = meta.is_some() && fs_path_has_static_tags(classifier, &path);
+                    let static_tagged =
+                        meta.is_some() && fs_path_has_static_tags(classifier, &path);
                     if !p_label.is_empty() || static_tagged {
                         changed |= write_fs_object(
                             staged,
@@ -3420,7 +3512,7 @@ impl TaintManager {
                     extra_source,
                 )?;
             }
-            ACTION_MCP_CALL => {
+            act if is_mcp_action(act, event) => {
                 let mut delta = ev_cls.content_label;
                 if let Some(extra) = extra_source {
                     delta.join_in_place(extra);
@@ -3744,7 +3836,7 @@ impl TaintManager {
         allow_message_declass_override: bool,
     ) -> Result<bool, ApiError> {
         let mut changed = false;
-        let ev_cls = classifier.classify_event(action, event, envelope);
+        let ev_cls = self.classify_event(classifier, action, event, envelope);
         if !ev_cls.content_label.is_empty() {
             changed |=
                 staged.join_principal_tasks(agent_id, task_ids, &ev_cls.content_label, now_ns)?;
@@ -3927,7 +4019,7 @@ impl TaintManager {
     ) -> Result<bool, ApiError> {
         let mut changed = false;
         let sender_label = staged.state.principal_active_union_label(agent_id);
-        let ev_cls = classifier.classify_event(action, event, None);
+        let ev_cls = self.classify_event(classifier, action, event, None);
 
         if let Some(host) = input_str(event, "host") {
             if let Some(ref peer) = ev_cls.peer {
@@ -4015,7 +4107,7 @@ impl TaintManager {
         expected_delete_target: Option<(&str, u64)>,
         extra_source: Option<&TaintLabel>,
     ) -> bool {
-        let ev_cls = classifier.classify_event(action, event, envelope);
+        let ev_cls = self.classify_event(classifier, action, event, envelope);
         match action {
             ACTION_FS_READ => {
                 let (delta, alert) = self.inspect_fs_read_record_drift(
@@ -4145,7 +4237,7 @@ impl TaintManager {
                 }
                 true
             }
-            ACTION_MCP_CALL => {
+            act if is_mcp_action(act, event) => {
                 let mut delta = ev_cls.content_label;
                 if let Some(extra) = extra_source {
                     delta.join_in_place(extra);
@@ -4223,7 +4315,8 @@ impl TaintManager {
                     | ACTION_HTTP_REQUEST
                     | ACTION_MCP_CALL
                     | ACTION_FS_MOVE
-            ) {
+            ) && !is_mcp_action(action, event)
+            {
                 return Ok(None);
             }
             if self.record_would_be_noop(
@@ -4260,7 +4353,7 @@ impl TaintManager {
                 extra_source,
             )?;
         }
-        let ev_cls = classifier.classify_event(action, event, envelope);
+        let ev_cls = self.classify_event(&classifier, action, event, envelope);
         match action {
             ACTION_FS_READ if !post_record_mode => {
                 let (delta, alert) = self.inspect_fs_read_record_drift(
@@ -4634,7 +4727,7 @@ impl TaintManager {
                         staged.join_principal_tasks(agent_id, &norm_tasks, &src_delta, now_ns)?;
                 }
             }
-            ACTION_MCP_CALL if !post_record_mode => {
+            act if is_mcp_action(act, event) && !post_record_mode => {
                 let mut delta = ev_cls.content_label;
                 if let Some(extra) = extra_source {
                     delta.join_in_place(extra);
@@ -4649,6 +4742,27 @@ impl TaintManager {
 
         if !changed {
             return Ok(None);
+        }
+        if let Some(ws) = dbox_proto::extract_entity_id(event, "resource")
+            && !ws.is_empty()
+        {
+            for tid in &norm_tasks {
+                if tid != DEFAULT_TASK_ID
+                    && !staged
+                        .state
+                        .core
+                        .task_workspaces
+                        .get(tid)
+                        .is_some_and(|set| set.contains(&ws))
+                {
+                    staged
+                        .core_mut()
+                        .task_workspaces
+                        .entry(tid.clone())
+                        .or_default()
+                        .insert(ws.clone());
+                }
+            }
         }
         staged.prune_bounded(now_ns, self.controls.max_task_ttl_secs);
         Ok(Some(self.finalize_staged(staged, &tracker)?))
@@ -4945,7 +5059,6 @@ impl TaintManager {
 
         let locked = self.read_locked();
         let state = &locked.state;
-
         let classifier = self.classifier();
         let mut resolved = resolve_object_key(state, object_id, content_sha256);
         let mut canonical_object_ref = resolved
@@ -4990,16 +5103,13 @@ impl TaintManager {
             ));
         }
 
-        let mut combined_provenance = collect_object_provenance(state, resolved.as_ref(), object_id);
+        let mut combined_provenance =
+            collect_object_provenance(state, resolved.as_ref(), object_id);
 
         let existing_label = match resolved.as_ref() {
-            Some(k) => effective_object_label_for_sha(
-                state,
-                &classifier,
-                k,
-                content_sha256,
-                &path_hints,
-            ),
+            Some(k) => {
+                effective_object_label_for_sha(state, &classifier, k, content_sha256, &path_hints)
+            }
             None => static_label_for_paths(&classifier, &path_hints),
         };
 
@@ -5032,9 +5142,7 @@ impl TaintManager {
             if existing_label.is_empty() && release_approval.is_none() {
                 return Err(ApiError::new(
                     error_code::DECLASSIFY_FORBIDDEN,
-                    format!(
-                        "declassification source label is empty for `{canonical_object_ref}`"
-                    ),
+                    format!("declassification source label is empty for `{canonical_object_ref}`"),
                 ));
             }
             (existing_label, DeclassifySourceOfTruth::TrackedState)
@@ -5165,6 +5273,7 @@ impl TaintManager {
             raw_object_id: object_id.to_string(),
             canonical_object_ref,
             resolved_key: resolved,
+            task_endorse_target: None,
             path_hints,
             expected_version: object_version.or_else(|| existing_rec.map(|r| r.version)),
             content_sha256: content_sha256.to_string(),
@@ -5246,6 +5355,158 @@ impl TaintManager {
         let locked = self.read_locked();
         let state = &locked.state;
 
+        if object_id
+            .strip_prefix("task:")
+            .is_some_and(|rest| rest.trim() == DEFAULT_TASK_ID)
+        {
+            return Err(ApiError::new(
+                error_code::DECLASSIFY_FORBIDDEN,
+                "task-level endorse cannot target the default task",
+            ));
+        }
+
+        if let Some(target_task_id) = parse_task_endorse_target(object_id) {
+            state.ensure_task_not_closed(&target_task_id)?;
+            let canonical_object_ref = format!("task:{target_task_id}");
+            let agents = state.agents_in_task(&target_task_id);
+            let mut current_label = TaintLabel::empty();
+            let mut max_principal_ver = 0u64;
+            let mut principal_versions: BTreeMap<PrincipalKey, u64> = BTreeMap::new();
+            let mut combined_provenance = BTreeSet::new();
+            for agent in &agents {
+                let epoch = state.current_epoch(agent);
+                let pk = PrincipalKey {
+                    agent_id: agent.clone(),
+                    task_id: target_task_id.clone(),
+                    epoch,
+                };
+                if let Some(vl) = state.get_principal(&pk) {
+                    current_label.join_in_place(&vl.label);
+                    max_principal_ver = max_principal_ver.max(vl.version);
+                    principal_versions.insert(pk, vl.version);
+                    if vl
+                        .label
+                        .integ
+                        .iter()
+                        .any(|tag| remove_patterns.iter().any(|pat| tag_matches(pat, tag)))
+                    {
+                        combined_provenance.insert(agent.clone());
+                    }
+                }
+            }
+            current_label.normalize();
+            let current_revision = state
+                .core
+                .task_revisions
+                .get(&target_task_id)
+                .copied()
+                .unwrap_or(0)
+                .max(max_principal_ver);
+
+            if let Some(expected_ver) = object_version
+                && current_revision != expected_ver
+            {
+                return Err(ApiError::new(
+                    error_code::OBJECT_VERSION_CONFLICT,
+                    format!(
+                        "object_version mismatch for `{canonical_object_ref}`: expected {expected_ver}, actual {current_revision}"
+                    ),
+                ));
+            }
+
+            let provenance_clean = requester != approver
+                && !state.has_any_active_integrity_defect(approver)
+                && !submitter
+                    .as_deref()
+                    .is_some_and(|s| state.has_any_active_integrity_defect(s))
+                && !combined_provenance.contains(approver);
+
+            let mut new_label = current_label.clone();
+            new_label
+                .integ
+                .retain(|tag| !remove_patterns.iter().any(|pat| tag_matches(pat, tag)));
+            new_label.normalize();
+
+            let (approval_verified, consumed_nonce) =
+                if let Some(ref approval_str) = release_approval {
+                    let verified = self.verify_approval(
+                        approval_str,
+                        ACTION_TAINT_ENDORSE,
+                        &effective_ws,
+                        object_id,
+                        &canonical_object_ref,
+                        &[],
+                        current_revision,
+                        &current_label,
+                        content_sha256,
+                        &new_label,
+                        requester,
+                        now_ns,
+                        &state.core.consumed_nonces,
+                    )?;
+                    (true, Some((verified.nonce, verified.expires_at_ns)))
+                } else {
+                    (false, None)
+                };
+
+            let removed_conf: BTreeSet<String> = current_label
+                .conf
+                .difference(&new_label.conf)
+                .cloned()
+                .collect();
+            let removed_integ: BTreeSet<String> = current_label
+                .integ
+                .difference(&new_label.integ)
+                .cloned()
+                .collect();
+
+            let caller_for_pc = submitter.as_deref().unwrap_or(approver);
+            let (principal_label, _) = state.principal_active_union(caller_for_pc);
+
+            let transition_ctx = DboxTransitionCtx {
+                object_version: i64::try_from(current_revision).unwrap_or(i64::MAX),
+                from_conf: current_label.conf.clone(),
+                to_conf: new_label.conf.clone(),
+                removed_conf,
+                from_integ: current_label.integ.clone(),
+                to_integ: new_label.integ.clone(),
+                removed_integ,
+                provenance_clean,
+                approval_verified,
+                submitter: submitter.clone().unwrap_or_else(|| approver.to_string()),
+                requester: requester.to_string(),
+                approver: approver.to_string(),
+            };
+
+            return Ok(PreparedTransition {
+                action: ACTION_TAINT_ENDORSE.to_string(),
+                workspace_id: effective_ws,
+                raw_object_id: object_id.to_string(),
+                canonical_object_ref,
+                resolved_key: None,
+                task_endorse_target: Some(TaskEndorseTarget {
+                    task_id: target_task_id,
+                    principal_versions,
+                    expected_task_revision: current_revision,
+                }),
+                path_hints: Vec::new(),
+                expected_version: object_version.or(Some(current_revision)),
+                content_sha256: content_sha256.to_string(),
+                from_label: current_label,
+                to_label: new_label,
+                pre_send_source_label: None,
+                approver: approver.to_string(),
+                submitter,
+                requester: requester.to_string(),
+                reason,
+                provenance: combined_provenance,
+                consumed_nonce,
+                principal_conf: principal_label.conf,
+                principal_integ: principal_label.integ,
+                transition_ctx,
+            });
+        }
+
         let classifier = self.classifier();
         let resolved = resolve_object_key(state, object_id, content_sha256);
         let canonical_object_ref = resolved
@@ -5299,13 +5560,9 @@ impl TaintManager {
             && !combined_provenance.contains(approver);
 
         let current_label = match resolved.as_ref() {
-            Some(k) => effective_object_label_for_sha(
-                state,
-                &classifier,
-                k,
-                content_sha256,
-                &path_hints,
-            ),
+            Some(k) => {
+                effective_object_label_for_sha(state, &classifier, k, content_sha256, &path_hints)
+            }
             None => static_label_for_paths(&classifier, &path_hints),
         };
 
@@ -5371,6 +5628,7 @@ impl TaintManager {
             raw_object_id: object_id.to_string(),
             canonical_object_ref,
             resolved_key: resolved,
+            task_endorse_target: None,
             path_hints,
             expected_version: object_version.or_else(|| existing_rec.map(|r| r.version)),
             content_sha256: content_sha256.to_string(),
@@ -5424,7 +5682,11 @@ impl TaintManager {
                     "kernel invariant violated: endorse must not alter confidentiality tags",
                 ));
             }
-            if !prepared.to_label.integ.is_subset(&prepared.from_label.integ) {
+            if !prepared
+                .to_label
+                .integ
+                .is_subset(&prepared.from_label.integ)
+            {
                 return Err(ApiError::new(
                     error_code::DECLASSIFY_FORBIDDEN,
                     "kernel invariant violated: endorse to_integ must be a subset of from_integ",
@@ -5450,6 +5712,121 @@ impl TaintManager {
                 ));
             }
 
+            if let Some((ref nonce, _)) = prepared.consumed_nonce
+                && staged.state.core.consumed_nonces.contains_key(nonce)
+            {
+                return Err(ApiError::new(
+                    error_code::DECLASSIFY_FORBIDDEN,
+                    "release approval nonce has already been consumed",
+                ));
+            }
+
+            if let Some(target) = prepared.task_endorse_target {
+                let target_task_id = target.task_id;
+                staged.state.ensure_task_not_closed(&target_task_id)?;
+                let agents = staged.state.agents_in_task(&target_task_id);
+                let mut live_principal_versions: BTreeMap<PrincipalKey, u64> = BTreeMap::new();
+                let mut live_max_ver = 0u64;
+                for agent in &agents {
+                    let epoch = staged.state.current_epoch(agent);
+                    let pk = PrincipalKey {
+                        agent_id: agent.clone(),
+                        task_id: target_task_id.clone(),
+                        epoch,
+                    };
+                    if let Some(vl) = staged.state.get_principal(&pk) {
+                        live_max_ver = live_max_ver.max(vl.version);
+                        live_principal_versions.insert(pk, vl.version);
+                    }
+                }
+                let live_revision = staged
+                    .state
+                    .core
+                    .task_revisions
+                    .get(&target_task_id)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(live_max_ver);
+                if live_principal_versions != target.principal_versions
+                    || live_revision != target.expected_task_revision
+                {
+                    return Err(ApiError::new(
+                        error_code::OBJECT_VERSION_CONFLICT,
+                        format!(
+                            "concurrent principal taint mutation detected for `{}`: expected revision {}, actual {}",
+                            prepared.canonical_object_ref,
+                            target.expected_task_revision,
+                            live_revision
+                        ),
+                    ));
+                }
+
+                // Remove ONLY the exact concrete integrity tags reviewed and authorized by Step-2
+                // policy evaluation (never re-applying broad wildcard patterns at commit time).
+                let exact_removed = &prepared.transition_ctx.removed_integ;
+                let mut max_after_ver = live_revision;
+                let mut resulting_label = TaintLabel::empty();
+                for pk in live_principal_versions.keys() {
+                    if let Some(existing) = staged.state.get_principal(pk) {
+                        let before_integ = existing.label.integ.clone();
+                        let mut updated = existing.label.clone();
+                        updated.integ.retain(|tag| !exact_removed.contains(tag));
+                        updated.normalize();
+                        debug_assert_eq!(updated.conf, existing.label.conf);
+                        debug_assert!(updated.integ.is_subset(&before_integ));
+                        resulting_label.join_in_place(&updated);
+                        if updated.integ != before_integ {
+                            let idx = bucket_idx_str(&pk.agent_id);
+                            let entry = staged
+                                .bucket_mut(idx)
+                                .principals
+                                .get_mut(pk)
+                                .expect("principal checked above");
+                            entry.label = updated;
+                            entry.version = entry.version.saturating_add(1);
+                            entry.updated_ns = now_ns;
+                            max_after_ver = max_after_ver.max(entry.version);
+                            staged.bump_principal_union_version(&pk.agent_id, pk.epoch);
+                        }
+                    }
+                }
+                resulting_label.normalize();
+                let new_revision = max_after_ver.max(live_revision.saturating_add(1));
+                staged
+                    .core_mut()
+                    .task_revisions
+                    .insert(target_task_id, new_revision);
+
+                if let Some((nonce, expires_at_ns)) = prepared.consumed_nonce {
+                    staged
+                        .core_mut()
+                        .consumed_nonces
+                        .insert(nonce, expires_at_ns);
+                }
+                staged.push_audit(AuditRecord {
+                    action: prepared.action,
+                    workspace_id: prepared.workspace_id,
+                    object_id: prepared.canonical_object_ref.clone(),
+                    content_sha256: prepared.content_sha256,
+                    from: prepared.from_label,
+                    to: resulting_label.clone(),
+                    approver: prepared.approver,
+                    requester: prepared.requester,
+                    reason: prepared.reason,
+                    model_hash,
+                    ts_ns: now_ns,
+                });
+                staged.prune_bounded(now_ns, self.controls.max_task_ttl_secs);
+
+                return Ok(TransitionCommitResult {
+                    object_id: prepared.raw_object_id,
+                    object_ref: prepared.canonical_object_ref,
+                    version: new_revision,
+                    label: resulting_label,
+                    path_hints: Vec::new(),
+                });
+            }
+
             // Re-verify optimistic object_version under lock to catch concurrent writes.
             let live_resolved = resolve_object_key(
                 &staged.state,
@@ -5471,15 +5848,6 @@ impl TaintManager {
                         ),
                     ));
                 }
-            }
-
-            if let Some((ref nonce, _)) = prepared.consumed_nonce
-                && staged.state.core.consumed_nonces.contains_key(nonce)
-            {
-                return Err(ApiError::new(
-                    error_code::DECLASSIFY_FORBIDDEN,
-                    "release approval nonce has already been consumed",
-                ));
             }
 
             let canonical_ref = live_resolved
@@ -5618,7 +5986,8 @@ impl TaintManager {
                         if !rec.workspace_id.is_empty() && rec.workspace_id != comp.workspace_id {
                             return false;
                         }
-                        let path_ref = (!comp.path.is_empty()).then(|| format!("path:{}", comp.path));
+                        let path_ref =
+                            (!comp.path.is_empty()).then(|| format!("path:{}", comp.path));
                         rec.object_id == comp.object_ref
                             || (!comp.path.is_empty() && rec.object_id == comp.path)
                             || path_ref.as_deref() == Some(rec.object_id.as_str())
@@ -5699,10 +6068,7 @@ impl TaintManager {
             ));
         }
         let msg = if payload.v >= 2 {
-            let act = payload
-                .action
-                .as_deref()
-                .unwrap_or(ACTION_TAINT_DECLASSIFY);
+            let act = payload.action.as_deref().unwrap_or(ACTION_TAINT_DECLASSIFY);
             build_approval_message_v2(
                 act,
                 payload.workspace_id.as_deref(),
@@ -5845,6 +6211,7 @@ impl TaintManager {
         let locked = self.read_locked();
         let core = &locked.state.core;
         core.task_opened_ns.contains_key(&tid)
+            || core.task_parents.contains_key(&tid)
             || core.closed_tasks.contains_key(&tid)
             || core.quarantined_tasks.contains(&tid)
             || locked
@@ -5852,6 +6219,127 @@ impl TaintManager {
                 .buckets
                 .iter()
                 .any(|b| b.principals.keys().any(|k| k.task_id == tid))
+    }
+
+    /// Returns the registered parent task for `task_id`, if any.
+    pub(crate) fn registered_task_parent(&self, task_id: &str) -> Option<String> {
+        let tid = normalize_task_id(task_id);
+        self.read_locked()
+            .state
+            .core
+            .task_parents
+            .get(&tid)
+            .cloned()
+    }
+
+    /// Returns all workspaces recorded for `task_id` in IFC taint state.
+    pub(crate) fn task_workspaces(&self, task_id: &str) -> BTreeSet<String> {
+        let tid = normalize_task_id(task_id);
+        self.read_locked()
+            .state
+            .core
+            .task_workspaces
+            .get(&tid)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Stages recording an optional `task_id -> parent_task_id` relationship and optional
+    /// authoritative workspace binding (used by admin-authenticated `issue_delegation_root`).
+    ///
+    /// Performs full ancestor-chain cycle detection and refuses to overwrite an existing
+    /// different parent mapping.
+    pub(crate) fn stage_register_task_metadata(
+        &self,
+        task_id: &str,
+        parent_task_id: Option<&str>,
+        workspace_id: Option<&str>,
+        now_ns: i64,
+    ) -> Result<Option<StagedTaintCommit>, ApiError> {
+        let task_id = normalize_task_id(task_id);
+        if task_id == DEFAULT_TASK_ID {
+            return Ok(None);
+        }
+        let parent_norm = parent_task_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_task_id);
+        if parent_norm.as_deref() == Some(task_id.as_str()) {
+            return Err(ApiError::new(
+                error_code::DELEGATION_INVALID,
+                format!("task '{task_id}' cannot be its own parent"),
+            ));
+        }
+        let ws_norm = workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let locked = self.read_locked();
+        locked.state.ensure_task_not_closed(&task_id)?;
+
+        let mut need_parent = false;
+        if let Some(ref parent_tid) = parent_norm {
+            if let Some(existing) = locked.state.core.task_parents.get(&task_id) {
+                if existing != parent_tid {
+                    return Err(ApiError::new(
+                        error_code::DELEGATION_INVALID,
+                        format!(
+                            "task '{task_id}' already has registered parent '{existing}'; cannot overwrite with '{parent_tid}'"
+                        ),
+                    ));
+                }
+            } else {
+                // Full ancestor-chain cycle detection before registering `task_id -> parent_tid`.
+                let mut visited = BTreeSet::new();
+                let mut cur = Some(parent_tid.as_str());
+                while let Some(anc) = cur {
+                    if anc == task_id.as_str() || !visited.insert(anc.to_string()) {
+                        return Err(ApiError::new(
+                            error_code::DELEGATION_INVALID,
+                            format!(
+                                "registering parent '{parent_tid}' for task '{task_id}' would create a cycle"
+                            ),
+                        ));
+                    }
+                    cur = locked.state.core.task_parents.get(anc).map(String::as_str);
+                }
+                need_parent = true;
+            }
+        }
+
+        let need_ws = ws_norm.as_ref().is_some_and(|ws| {
+            !locked
+                .state
+                .core
+                .task_workspaces
+                .get(&task_id)
+                .is_some_and(|set| set.contains(ws))
+        });
+        if !need_parent && !need_ws {
+            return Ok(None);
+        }
+
+        let tracker = locked.tracker.clone();
+        let mut staged = StagedTaintMut::from_state(&locked.state, &self.state_clone_count);
+        drop(locked);
+
+        staged.ensure_task_opened(&task_id, now_ns)?;
+        if need_parent && let Some(parent_tid) = parent_norm {
+            staged
+                .core_mut()
+                .task_parents
+                .insert(task_id.clone(), parent_tid);
+        }
+        if need_ws && let Some(ws) = ws_norm {
+            staged
+                .core_mut()
+                .task_workspaces
+                .entry(task_id)
+                .or_default()
+                .insert(ws);
+        }
+        Ok(Some(self.finalize_staged(staged, &tracker)?))
     }
 
     /// Returns `true` if `task_id` has been permanently closed in IFC taint state.
@@ -5993,9 +6481,22 @@ impl TaintManager {
     ///
     /// Monotonically bumps `(agent_id, epoch)` union versions for any affected agent whose active
     /// union label changes upon closing `task_id`. `"default"` is never sealed.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn stage_close_task(
         &self,
         task_id: &str,
+        now_ns: i64,
+    ) -> Result<Option<StagedTaintCommit>, ApiError> {
+        self.stage_close_task_with_parent(task_id, None, now_ns)
+    }
+
+    /// Stages closing `task_id`, atomically merging active current-epoch principal taint labels
+    /// into an active (unclosed) `parent_task_id` before sealing `task_id` in `closed_tasks`.
+    pub(crate) fn stage_close_task_with_parent(
+        &self,
+        task_id: &str,
+        override_parent_task_id: Option<&str>,
         now_ns: i64,
     ) -> Result<Option<StagedTaintCommit>, ApiError> {
         let task_id = normalize_task_id(task_id);
@@ -6024,8 +6525,97 @@ impl TaintManager {
             })
             .collect();
 
+        let override_parent = override_parent_task_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_task_id);
+        if override_parent.as_deref() == Some(task_id.as_str()) {
+            return Err(ApiError::new(
+                error_code::DELEGATION_INVALID,
+                format!("parent_task_id cannot equal closing task '{task_id}'"),
+            ));
+        }
+        if let Some(ref ov) = override_parent {
+            if let Some(existing) = staged.state.core.task_parents.get(&task_id)
+                && existing != ov
+            {
+                return Err(ApiError::new(
+                    error_code::DELEGATION_INVALID,
+                    format!(
+                        "close parent_task_id '{ov}' conflicts with registered parent '{existing}' for task '{task_id}'"
+                    ),
+                ));
+            }
+            let mut visited = BTreeSet::new();
+            let mut cur = Some(ov.as_str());
+            while let Some(anc) = cur {
+                if anc == task_id.as_str() || !visited.insert(anc.to_string()) {
+                    return Err(ApiError::new(
+                        error_code::DELEGATION_INVALID,
+                        format!(
+                            "parent_task_id '{ov}' forms a cycle with closing task '{task_id}'"
+                        ),
+                    ));
+                }
+                cur = staged.state.core.task_parents.get(anc).map(String::as_str);
+            }
+        }
+
+        // If `task_id` has an explicit parent chain (registered or provided on admin close),
+        // walk upward to find the nearest unclosed ancestor; if every explicit ancestor is
+        // already closed, fall back to `DEFAULT_TASK_ID` so closing a child subtask never
+        // washes away taint. Top-level root tasks without a parent preserve standard close.
+        let initial_parent =
+            override_parent.or_else(|| staged.state.core.task_parents.get(&task_id).cloned());
+        let merge_target = initial_parent.map(|start_parent| {
+            let mut visited = BTreeSet::new();
+            let mut cur = Some(start_parent);
+            while let Some(anc) = cur {
+                if anc == task_id || !visited.insert(anc.clone()) {
+                    break;
+                }
+                if !staged.state.core.closed_tasks.contains_key(&anc) {
+                    return anc;
+                }
+                cur = staged.state.core.task_parents.get(&anc).cloned();
+            }
+            DEFAULT_TASK_ID.to_string()
+        });
+
+        let mut bumped_agents = BTreeSet::new();
+        if let Some(parent_tid) = merge_target {
+            let parent_tasks = vec![parent_tid];
+            for (agent, epoch, _) in &affected_before {
+                let sub_key = PrincipalKey {
+                    agent_id: agent.clone(),
+                    task_id: task_id.clone(),
+                    epoch: *epoch,
+                };
+                if let Some(sub_label) = staged
+                    .state
+                    .get_principal(&sub_key)
+                    .map(|vl| vl.label.clone())
+                    .filter(|l| !l.is_empty())
+                {
+                    let version_before = staged.state.principal_active_union(agent).1;
+                    let _ =
+                        staged.join_principal_tasks(agent, &parent_tasks, &sub_label, now_ns)?;
+                    if staged.state.principal_active_union(agent).1 == version_before {
+                        staged.bump_principal_union_version(agent, *epoch);
+                    }
+                    bumped_agents.insert(agent.clone());
+                }
+            }
+        }
+
+        staged.core_mut().task_parents.remove(&task_id);
+        staged.core_mut().task_workspaces.remove(&task_id);
+        staged.core_mut().task_revisions.remove(&task_id);
         staged.core_mut().closed_tasks.insert(task_id, now_ns);
         for (agent, epoch, before_label) in affected_before {
+            if bumped_agents.contains(&agent) {
+                continue;
+            }
             let after_label = staged.state.principal_active_union_label(&agent);
             if after_label != before_label {
                 staged.bump_principal_union_version(&agent, epoch);
@@ -6037,8 +6627,21 @@ impl TaintManager {
     }
 
     /// Marks `task_id` as closed and persists the updated state.
+    #[cfg(test)]
     pub(crate) fn close_task(&self, task_id: &str, now_ns: i64) -> Result<(), ApiError> {
-        if let Some(mut staged) = self.stage_close_task(task_id, now_ns)? {
+        self.close_task_with_parent(task_id, None, now_ns)
+    }
+
+    /// Marks `task_id` as closed (merging into `parent_task_id` when active) and persists state.
+    pub(crate) fn close_task_with_parent(
+        &self,
+        task_id: &str,
+        parent_task_id: Option<&str>,
+        now_ns: i64,
+    ) -> Result<(), ApiError> {
+        if let Some(mut staged) =
+            self.stage_close_task_with_parent(task_id, parent_task_id, now_ns)?
+        {
             let entries = staged.take_meta_entries();
             self.log
                 .set_meta_batch(entries)
@@ -6174,6 +6777,9 @@ fn deserialize_core(bytes: &[u8]) -> Result<TaintCoreState, String> {
         pending_moves: w.pending_moves,
         typed_channel_bits: w.typed_channel_bits,
         task_opened_ns: w.task_opened_ns,
+        task_parents: w.task_parents,
+        task_workspaces: w.task_workspaces,
+        task_revisions: w.task_revisions,
         closed_tasks: w.closed_tasks,
         quarantined_tasks: w.quarantined_tasks,
         consumed_nonces: w.consumed_nonces,
@@ -6759,8 +7365,30 @@ fn resolve_typed_channel_bits(
     Some((ch_name.to_string(), bits, rule.max_bits))
 }
 
+/// Returns `true` when `action` is `Box::Action::"mcp:call"` or `event` is a per-tool
+/// namespaced MCP action (`<ServerNs>::Action::"<tool>"`).
+fn is_mcp_action(action: &str, event: &Event) -> bool {
+    action == ACTION_MCP_CALL || extract_namespaced_mcp_action(event).is_some()
+}
+
+/// Parses a task-level endorsement target selector `"task:<task_id>"`, rejecting
+/// `DEFAULT_TASK_ID` (`"default"`) so global default-task taints cannot be cleared in bulk.
+pub(crate) fn parse_task_endorse_target(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix("task:")?.trim();
+    if rest.is_empty()
+        || rest == DEFAULT_TASK_ID
+        || rest.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
 /// Validates and canonicalizes an approval `object_id` before signing.
 fn canonicalize_approval_object_id(raw: &str) -> Result<String, ApiError> {
+    if let Some(task_id) = parse_task_endorse_target(raw) {
+        return Ok(format!("task:{task_id}"));
+    }
     if raw.starts_with('/') || raw == "~" || raw.starts_with("~/") {
         let norm = normalize_path(raw).ok_or_else(|| {
             ApiError::new(
@@ -6775,7 +7403,7 @@ fn canonicalize_approval_object_id(raw: &str) -> Result<String, ApiError> {
             ApiError::new(
                 error_code::INVALID_EVENT_PAYLOAD,
                 format!(
-                    "invalid approval object_id `{raw}`: supported prefixes are `inode:`, `path:`, `msg:`, `ext:`, and `mount:` (or an absolute/`~/` filesystem path)"
+                    "invalid approval object_id `{raw}`: supported prefixes are `inode:`, `path:`, `msg:`, `ext:`, `mount:`, and `task:` (or an absolute/`~/` filesystem path)"
                 ),
             )
         })?;
@@ -6974,9 +7602,12 @@ fn lookup_fs_object_with_declass(
             if let Some((cov_sha, cov)) = state.get_declassified_coverage(key)
                 && cov_sha == req_sha
             {
-                let entry = combined_coverage.get_or_insert_with(TransitionOverrideCoverage::default);
+                let entry =
+                    combined_coverage.get_or_insert_with(TransitionOverrideCoverage::default);
                 entry.removed_conf.extend(cov.removed_conf.iter().cloned());
-                entry.removed_integ.extend(cov.removed_integ.iter().cloned());
+                entry
+                    .removed_integ
+                    .extend(cov.removed_integ.iter().cloned());
             }
             return;
         }
@@ -7338,18 +7969,10 @@ fn commit_object_transition(
                 }
                 next_ver
             };
-            let removed_conf: BTreeSet<String> = tx
-                .from
-                .conf
-                .difference(&tx.to.conf)
-                .cloned()
-                .collect();
-            let removed_integ: BTreeSet<String> = tx
-                .from
-                .integ
-                .difference(&tx.to.integ)
-                .cloned()
-                .collect();
+            let removed_conf: BTreeSet<String> =
+                tx.from.conf.difference(&tx.to.conf).cloned().collect();
+            let removed_integ: BTreeSet<String> =
+                tx.from.integ.difference(&tx.to.integ).cloned().collect();
             staged.insert_declassified_hash_with_coverage(
                 key.clone(),
                 tx.content_sha256.to_string(),
@@ -7617,8 +8240,8 @@ mod tests {
     use dbox_proto::{
         AgentRegistryEntry, DeclassifyResponse, EndorseResponse, FS_DELETE_OPERATION_TYPE,
         FS_MOVE_OPERATION_TYPE, FS_READ_OPERATION_TYPE, FS_RESPONSE_RESULT_TYPE,
-        FS_WRITE_OPERATION_TYPE, KIND_REQUEST, NodeIdentity, RegistryConfig,
-        ResourceRegistryEntry, RuntimeControlsConfig, build_event, entity_value, sha256_hex,
+        FS_WRITE_OPERATION_TYPE, KIND_REQUEST, NodeIdentity, RegistryConfig, ResourceRegistryEntry,
+        RuntimeControlsConfig, build_event, entity_value, sha256_hex,
     };
     use dogwood_local_engine::DurableLog;
 
@@ -7712,8 +8335,16 @@ mod tests {
             resources: vec![
                 test_resource("env-secrets", &["fs:**/.env"], &["secret:env", "meta:env"]),
                 test_resource("pii-files", &["fs:**/pii.csv"], &["secret:pii:customer"]),
-                test_resource("untrusted-web", &["http:untrusted.example"], &["untrusted:web"]),
-                test_resource("vault", &["http:vault.internal", "net:vault.internal"], &["res:vault"]),
+                test_resource(
+                    "untrusted-web",
+                    &["http:untrusted.example"],
+                    &["untrusted:web"],
+                ),
+                test_resource(
+                    "vault",
+                    &["http:vault.internal", "net:vault.internal"],
+                    &["res:vault"],
+                ),
                 test_resource("issues-mcp", &["mcp:issues-mcp"], &["untrusted:mcp:issues"]),
                 s3,
                 chan,
@@ -7749,7 +8380,13 @@ mod tests {
         batch: impl Into<Arc<BatchLog>>,
     ) -> Result<TaintManager, String> {
         let store = registry_store_from(&cfg);
-        TaintManager::open(cfg.controls, store, persisted_bytes, batch, APPROVAL_KEY.to_vec())
+        TaintManager::open(
+            cfg.controls,
+            store,
+            persisted_bytes,
+            batch,
+            APPROVAL_KEY.to_vec(),
+        )
     }
 
     fn open_recovered_with(
@@ -8429,8 +9066,22 @@ mod tests {
         assert!(reopened.get_meta(META_TAINT_CORE).unwrap().is_some());
 
         // Corrupt metadata bytes MUST fail startup (never start with empty state).
-        assert!(open_with(base_config(), Some(b"{not-valid-json".to_vec()), batch.clone()).is_err());
-        assert!(open_with(base_config(), Some(br#"{"v":99,"state":{}}"#.to_vec()), batch).is_err());
+        assert!(
+            open_with(
+                base_config(),
+                Some(b"{not-valid-json".to_vec()),
+                batch.clone()
+            )
+            .is_err()
+        );
+        assert!(
+            open_with(
+                base_config(),
+                Some(br#"{"v":99,"state":{}}"#.to_vec()),
+                batch
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -13425,7 +14076,10 @@ mod tests {
                 object_version: None,
                 workspace_id: None,
                 content_sha256: approved_sha.clone(),
-                from_label: TaintLabel::from_tags(["secret:env", "meta:env"], std::iter::empty::<&str>()),
+                from_label: TaintLabel::from_tags(
+                    ["secret:env", "meta:env"],
+                    std::iter::empty::<&str>(),
+                ),
                 to_label: TaintLabel::empty(),
                 requester: "agent-reader".to_string(),
                 reason: "declassify safe snapshot".to_string(),
@@ -13804,7 +14458,10 @@ mod tests {
                 object_version: None,
                 workspace_id: None,
                 content_sha256: approved_sha.clone(),
-                from_label: TaintLabel::from_tags(["secret:env", "meta:env"], std::iter::empty::<&str>()),
+                from_label: TaintLabel::from_tags(
+                    ["secret:env", "meta:env"],
+                    std::iter::empty::<&str>(),
+                ),
                 to_label: TaintLabel::empty(),
                 requester: "agent-reader".to_string(),
                 reason: "unverifiable drift test".to_string(),
@@ -13932,9 +14589,17 @@ mod tests {
                 roles: BTreeMap::new(),
                 agents: Vec::new(),
                 resources: vec![
-                    test_resource("untrusted-web", &["http:untrusted.example"], &["untrusted:web"]),
+                    test_resource(
+                        "untrusted-web",
+                        &["http:untrusted.example"],
+                        &["untrusted:web"],
+                    ),
                     test_resource("proj-env", &["fs:~/proj/.env"], &["secret:env"]),
-                    test_resource("trusted-api", &["http:trusted.internal"], &["res:trusted_sink"]),
+                    test_resource(
+                        "trusted-api",
+                        &["http:trusted.internal"],
+                        &["res:trusted_sink"],
+                    ),
                 ],
             },
             controls: RuntimeControlsConfig::default(),
@@ -14330,27 +14995,28 @@ tags = ["untrusted:web"]
             ],
             None,
         );
-        mgr.prepropagate_on_allow("agent-a", "g1", ACTION_AGENT_MESSAGE, &msg_ev, None, "t1", 10)
-            .unwrap();
+        mgr.prepropagate_on_allow(
+            "agent-a",
+            "g1",
+            ACTION_AGENT_MESSAGE,
+            &msg_ev,
+            None,
+            "t1",
+            10,
+        )
+        .unwrap();
 
         // Resolving `/workspace/incoming/a.txt` must pick ObjectKey::Path, NOT ObjectKey::Message(shared_sha).
         {
             let locked = mgr.read_locked();
-            let resolved = resolve_object_key(
-                &locked.state,
-                "/workspace/incoming/a.txt",
-                &shared_sha,
-            );
+            let resolved =
+                resolve_object_key(&locked.state, "/workspace/incoming/a.txt", &shared_sha);
             assert_eq!(
                 resolved,
                 Some(ObjectKey::Path("/workspace/incoming/a.txt".to_string())),
                 "leading `/` filesystem path must resolve before ObjectKey::Message fallback"
             );
-            let tilde_resolved = resolve_object_key(
-                &locked.state,
-                "~/incoming/b.txt",
-                &shared_sha,
-            );
+            let tilde_resolved = resolve_object_key(&locked.state, "~/incoming/b.txt", &shared_sha);
             assert_eq!(
                 tilde_resolved,
                 Some(ObjectKey::Path("~/incoming/b.txt".to_string())),
@@ -14541,9 +15207,22 @@ tags = ["untrusted:web"]
             inode: 7002,
             r#gen: 0,
         };
-        let write_req = fs_write_ev("coder", "ws-1", "/workspace/outbox/sample.env", "write_content");
-        mgr.prepropagate_on_allow("coder", "ws-1", ACTION_FS_WRITE, &write_req, None, "t1", 200)
-            .unwrap();
+        let write_req = fs_write_ev(
+            "coder",
+            "ws-1",
+            "/workspace/outbox/sample.env",
+            "write_content",
+        );
+        mgr.prepropagate_on_allow(
+            "coder",
+            "ws-1",
+            ACTION_FS_WRITE,
+            &write_req,
+            None,
+            "t1",
+            200,
+        )
+        .unwrap();
         let write_resp = build_event(
             &NodeIdentity::new("coder", "ws-1"),
             ACTION_FS_WRITE,
@@ -14641,8 +15320,12 @@ tags = ["untrusted:web"]
             inode: 7003,
             r#gen: 0,
         };
-        let res_only_write =
-            fs_write_ev("coder", "ws-1", "/workspace/outbox/plain.txt", "write_content");
+        let res_only_write = fs_write_ev(
+            "coder",
+            "ws-1",
+            "/workspace/outbox/plain.txt",
+            "write_content",
+        );
         let res_only_env = RequestEnvelope {
             file_meta: Some(res_only_meta),
             ..Default::default()
@@ -14669,7 +15352,12 @@ tags = ["untrusted:web"]
 
         // 4. Orphaned tracked inode with empty `path_hints` (e.g. unlinked with surviving nlink > 0)
         //    must still be rejected fail-closed in prepare_declassify and prepare_endorse.
-        let del_ev = fs_delete_ev("coder", "ws-1", "/workspace/outbox/sample.env", KIND_RESPONSE);
+        let del_ev = fs_delete_ev(
+            "coder",
+            "ws-1",
+            "/workspace/outbox/sample.env",
+            KIND_RESPONSE,
+        );
         let del_env = RequestEnvelope {
             file_meta: Some(outbox_meta),
             nlink_after_delete: Some(1),
@@ -14779,12 +15467,9 @@ tags = ["untrusted:web"]
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("pre-send-contract.redb");
         let log = Arc::new(dogwood_local_engine::DurableLog::open(&db_path).unwrap());
-        let rec0 = crate::engine::recover_from_log(
-            &log,
-            0,
-            crate::engine::RetentionConfig::default(),
-        )
-        .unwrap();
+        let rec0 =
+            crate::engine::recover_from_log(&log, 0, crate::engine::RetentionConfig::default())
+                .unwrap();
         let batch = Arc::new(BatchLog::start(Arc::clone(&log), &rec0, 16).unwrap());
         let reg = RegistryConfig::from_toml_str(
             r#"
@@ -14835,8 +15520,16 @@ tags = ["secret:env:prod"]
             file_content_sha256: Some(file_sha.clone()),
             ..Default::default()
         };
-        mgr.prepropagate_on_allow("coder", "ws-1", ACTION_FS_WRITE, &w_out, Some(&w_env), "t1", 10)
-            .unwrap();
+        mgr.prepropagate_on_allow(
+            "coder",
+            "ws-1",
+            ACTION_FS_WRITE,
+            &w_out,
+            Some(&w_env),
+            "t1",
+            10,
+        )
+        .unwrap();
         mgr.apply_on_record(
             "coder",
             ACTION_FS_WRITE,
@@ -14867,7 +15560,10 @@ tags = ["secret:env:prod"]
                 12,
             )
             .expect_err("tracked object must reject tags absent from tracked state");
-        assert_eq!(tracked_mismatch.error.code, error_code::DECLASSIFY_FORBIDDEN);
+        assert_eq!(
+            tracked_mismatch.error.code,
+            error_code::DECLASSIFY_FORBIDDEN
+        );
 
         let tracked_ok = mgr
             .prepare_declassify(
@@ -14970,7 +15666,9 @@ tags = ["secret:env:prod"]
             .stage_commit_transition(held_prep, "model-h1".to_string(), 21)
             .unwrap();
         assert_eq!(held_res.object_ref, format!("msg:{held_sha}"));
-        batch.set_meta_batch(held_commit.take_meta_entries()).unwrap();
+        batch
+            .set_meta_batch(held_commit.take_meta_entries())
+            .unwrap();
         mgr.commit_staged_taint(held_commit);
 
         // 4. Approval-verified pre-send message when requester holds no taint:
@@ -15080,7 +15778,9 @@ tags = ["secret:env:prod"]
         let (_, mut appr_commit) = mgr
             .stage_commit_transition(appr_prep, "model-h1".to_string(), 27)
             .unwrap();
-        batch.set_meta_batch(appr_commit.take_meta_entries()).unwrap();
+        batch
+            .set_meta_batch(appr_commit.take_meta_entries())
+            .unwrap();
         mgr.commit_staged_taint(appr_commit);
 
         // 5. Durable restart recovery preserves `ObjectKey::Message(...)`, `provenance`, and
@@ -15089,12 +15789,9 @@ tags = ["secret:env:prod"]
         drop(batch);
         drop(log);
         let log2 = Arc::new(dogwood_local_engine::DurableLog::open(&db_path).unwrap());
-        let rec2 = crate::engine::recover_from_log(
-            &log2,
-            100,
-            crate::engine::RetentionConfig::default(),
-        )
-        .unwrap();
+        let rec2 =
+            crate::engine::recover_from_log(&log2, 100, crate::engine::RetentionConfig::default())
+                .unwrap();
         let batch2 = Arc::new(BatchLog::start(Arc::clone(&log2), &rec2, 16).unwrap());
         let reopened = TaintManager::open_recovered(
             RuntimeControlsConfig::default(),

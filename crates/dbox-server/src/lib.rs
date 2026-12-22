@@ -12,6 +12,7 @@ mod layered;
 mod pdp;
 mod registry;
 mod schema;
+mod scoped_sets;
 mod taint;
 mod world;
 
@@ -33,7 +34,9 @@ pub use pdp::{
     RuntimeOptions, SecurityBenchOptions, SecurityConfig, SecuritySnapshot,
     parse_legacy_ifc_config_toml, parse_registry_config_toml,
 };
-pub use schema::{augmented_action_schema, export_schemas, pinned_event_schema};
+pub use schema::{
+    augmented_action_schema, export_schemas, load_mcp_schema_dir, pinned_event_schema,
+};
 
 /// Number of nanoseconds in one second.
 pub(crate) const NANOS_PER_SEC: i64 = 1_000_000_000;

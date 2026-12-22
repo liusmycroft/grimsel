@@ -2237,20 +2237,14 @@ pub(crate) mod tests {
 
         let req2: DecideRequest = serde_json::from_str(&captured[1].1).unwrap();
         let env2 = req2.envelope.expect("default envelope should be attached");
-        assert_eq!(
-            env2.delegation_permit.as_deref(),
-            Some("default-deleg-tok")
-        );
+        assert_eq!(env2.delegation_permit.as_deref(), Some("default-deleg-tok"));
         assert_eq!(env2.task_id.as_deref(), Some("task-42"));
 
         let rec3: RecordRequest = serde_json::from_str(&captured[2].1).unwrap();
         let env3 = rec3
             .envelope
             .expect("record should inherit default envelope");
-        assert_eq!(
-            env3.delegation_permit.as_deref(),
-            Some("default-deleg-tok")
-        );
+        assert_eq!(env3.delegation_permit.as_deref(), Some("default-deleg-tok"));
         assert_eq!(env3.task_id.as_deref(), Some("task-42"));
 
         let req4: DecideRequest = serde_json::from_str(&captured[3].1).unwrap();
@@ -2347,6 +2341,7 @@ pub(crate) mod tests {
             origin: "user-alice".to_string(),
             origin_group: None,
             task_id: "task-1".to_string(),
+            parent_task_id: None,
             to_agent: "agent-a".to_string(),
             to_group: "group-g".to_string(),
             scopes: vec!["fs:read:path=/workspace/**".to_string()],
@@ -2622,7 +2617,10 @@ pub(crate) mod tests {
         let indet_env_out = indet_replayed
             .envelope
             .expect("indeterminate replayed envelope");
-        assert_eq!(indet_env_out.delegation_permit.as_deref(), Some("tok-indet"));
+        assert_eq!(
+            indet_env_out.delegation_permit.as_deref(),
+            Some("tok-indet")
+        );
         assert_eq!(indet_env_out.task_id.as_deref(), Some("task-indet"));
         assert_eq!(indet_env_out.file_meta, Some(FileObjectMeta::new(4, 5, 6)));
     }

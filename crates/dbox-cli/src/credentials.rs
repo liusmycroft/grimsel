@@ -181,9 +181,7 @@ struct ParsedCredentialsFile {
     has_primary_analyzer_token: bool,
 }
 
-fn parse_credentials_file(
-    path: &Path,
-) -> Result<(Option<String>, Option<String>, Option<String>)> {
+fn parse_credentials_file(path: &Path) -> Result<(Option<String>, Option<String>, Option<String>)> {
     let parsed = parse_credentials_file_detailed(path)?;
     Ok((parsed.admin, parsed.delegation, parsed.analyzer))
 }

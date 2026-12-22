@@ -7,36 +7,38 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dbox_proto::{
     ACTION_AGENT_HANDOFF, ACTION_AGENT_MESSAGE, ACTION_FS_DELETE, ACTION_FS_MOVE, ACTION_FS_READ,
-    ACTION_FS_WRITE, ACTION_HTTP_REQUEST, ACTION_OPERATION_REVIEW_STATUS, ACTION_TAINT_DECLASSIFY,
-    ACTION_TAINT_ENDORSE,
-    AdvanceEpochRequest, AdvanceEpochResponse, AgentRegistryEntry, AgentRestriction,
-    AgentRestrictionSource, AgentRolesResponse, AgentSummary, AgentsQuery, AgentsResponse,
-    ApiError, AuditDecisionsQuery, AuditDecisionsResponse, AuditDelegationInfo, AuditTaintInfo,
-    CloseTaskResponse, CompletionsQuery, CompletionsResponse, CreateKeyRequest, CreateKeyResponse,
-    CreateTokenRequest, CreateTokenResponse, DEFAULT_GROUP_ID, DEFAULT_TASK_ID, DecideRequest,
-    DecideResponse, DecisionAuditRecord, DecisionKind, DeclassifyRequest, DeclassifyResponse,
+    ACTION_FS_WRITE, ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_OPERATION_REVIEW_STATUS,
+    ACTION_TAINT_DECLASSIFY, ACTION_TAINT_ENDORSE, AdvanceEpochRequest, AdvanceEpochResponse,
+    AgentRegistryEntry, AgentRestriction, AgentRestrictionSource, AgentRolesResponse, AgentSummary,
+    AgentsQuery, AgentsResponse, ApiError, AuditDecisionsQuery, AuditDecisionsResponse,
+    AuditDelegationInfo, AuditTaintInfo, CloseTaskResponse, CompletionsQuery, CompletionsResponse,
+    CreateKeyRequest, CreateKeyResponse, CreateTokenRequest, CreateTokenResponse, DEFAULT_GROUP_ID,
+    DEFAULT_TASK_ID, DecideRequest, DecideResponse, DecisionAuditRecord, DecisionKind,
+    DeclassifyRequest, DeclassifyResponse, DeleteGroupScopedSetsResponse, DeleteMcpSchemaResponse,
     DeletePolicyDocumentResponse, DeleteRegistryItemResponse, DeleteResourceGroupResponse,
     DeleteRoleResponse, DocumentSpan, EndorseRequest, EndorseResponse, EventRecordItem,
-    EventsQuery, EventsResponse,
-    FileCompletionRecord, FileReviewStatus, GetPoliciesResponse, GetRegistryResponse, GroupSummary,
-    GroupsResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse, IssueApprovalRequest,
-    IssueApprovalResponse, IssueDelegationRequest, IssueDelegationResponse, KIND_ERROR,
-    KIND_REQUEST, KIND_RESPONSE, LegacyIfcMigration, ListKeysResponse, ListPolicyDocumentsResponse,
-    ListResourceGroupsResponse, ListRolesResponse, ListTokensResponse, MetricsResponse,
-    NodeIdentity, OperationLifecycleState, OperationTraceResponse, PatchCompletionStatusRequest,
-    PolicyDocumentDetail, PolicyHistoryResponse, PolicyHistoryVersionResponse, PolicyReplayDiff,
-    PolicyReplayDiffSample, PolicyRuleInfo, PutPoliciesRequest, PutPoliciesResponse,
-    PutPolicyDocumentResponse, PutRegistryRequest, PutRegistryResponse, QuarantineAgentResponse,
-    RecordRequest, RecordResponse, RegistryConfig, RegistryDeleteQuery, RequestEnvelope,
-    ResetAgentRiskResponse, ResourceGroup, ResourceRegistryEntry, RevokeKeyResponse, RevokeTokenResponse, RoleSummary,
-    RollbackPolicyRequest, RollbackPolicyResponse, RuntimeControlsConfig, SchemaResponse,
-    SetAgentRolesRequest, SourceRule, TaintLabel, TaintStateResponse, TogglePolicyDocumentRequest,
+    EventsQuery, EventsResponse, FileCompletionRecord, FileReviewStatus, GetPoliciesResponse,
+    GetRegistryResponse, GroupScopedSetsResponse, GroupSummary, GroupsResponse, HealthResponse,
+    HeartbeatRequest, HeartbeatResponse, IssueApprovalRequest, IssueApprovalResponse,
+    IssueDelegationRequest, IssueDelegationResponse, KIND_ERROR, KIND_REQUEST, KIND_RESPONSE,
+    LegacyIfcMigration, ListKeysResponse, ListMcpSchemasResponse, ListPolicyDocumentsResponse,
+    ListResourceGroupsResponse, ListRolesResponse, ListTokensResponse, McpSchemaEntry,
+    MetricsResponse, NodeIdentity, OperationLifecycleState, OperationTraceResponse,
+    PatchCompletionStatusRequest, PolicyDocumentDetail, PolicyHistoryResponse,
+    PolicyHistoryVersionResponse, PolicyReplayDiff, PolicyReplayDiffSample, PolicyRuleInfo,
+    PutGroupScopedSetsRequest, PutMcpSchemaRequest, PutMcpSchemaResponse, PutPoliciesRequest,
+    PutPoliciesResponse, PutPolicyDocumentResponse, PutRegistryRequest, PutRegistryResponse,
+    QuarantineAgentResponse, RecordRequest, RecordResponse, RegistryConfig, RegistryDeleteQuery,
+    RequestEnvelope, ResetAgentRiskResponse, ResourceGroup, ResourceRegistryEntry,
+    RevokeKeyResponse, RevokeTokenResponse, RoleSummary, RollbackPolicyRequest,
+    RollbackPolicyResponse, RuntimeControlsConfig, SchemaResponse, SetAgentRolesRequest,
+    SourceRule, TaintLabel, TaintStateResponse, TogglePolicyDocumentRequest,
     UpsertPolicyDocumentRequest, UpsertRegistryAgentRequest, UpsertRegistryResourceRequest,
     UpsertRegistryRoleRequest, UpsertResourceGroupRequest, UpsertRoleRequest,
     ValidatePolicyDocumentRequest, ValidatePolicyRequest, ValidatePolicyResponse,
     VerificationBundleResponse, WorldClassifier, build_event, error_code, event_from_json,
-    event_to_json, extract_entity_id, extract_request_id, parse_legacy_ifc_toml,
-    project_label_classes,
+    event_to_json, extract_entity_id, extract_namespaced_mcp_action, extract_request_id,
+    parse_legacy_ifc_toml, project_label_classes,
 };
 use dogwood_language::cedar::Effect;
 use dogwood_language::temporal_ast::{AggExprKind, Condition, ConditionKind, Term, WithinSpec};
@@ -57,9 +59,9 @@ use crate::deleg::{
 use crate::engine::{
     AUDIT_HEALTH_PRUNE_INTERVAL_NS, AuditStore, BatchLog, BundleCommitError, CommitModeSlot,
     DeferredEvent, EventPage, GroupHistory, GroupReject, GroupTemporalEngine,
-    META_ADMITTED_DELETES, META_COMPLETIONS, META_QUARANTINED_AGENTS, PersistedReservation,
-    RetainedEntry, RetentionConfig,
-    commit_deferred_event, commit_deferred_events, lock, recover_from_log_at, reservation_key,
+    META_ADMITTED_DELETES, META_COMPLETIONS, META_MCP_SCHEMAS, META_QUARANTINED_AGENTS,
+    META_SCOPED_SETS, PersistedReservation, RetainedEntry, RetentionConfig, commit_deferred_event,
+    commit_deferred_events, lock, recover_from_log_at, reservation_key,
 };
 use crate::layered::{
     InitialPolicyDocument, LayeredBootstrapConfig, PersistedPolicyDocument, PolicyDocumentStore,
@@ -70,13 +72,16 @@ use crate::registry::{
     AgentRegistry, DynamicTokenAuth, DynamicTokenStore, PolicyHistoryEntry, PolicyHistoryStore,
     QuarantineStore,
 };
+#[cfg(test)]
+use crate::schema::load_box_schemas;
 use crate::schema::{
     BoxSchemas, DboxContextInput, DboxDelegationCtx, DboxTransitionCtx, GRIMSEL_SCHEMA_VERSION,
-    build_dbox_context_value, load_box_schemas,
+    build_dbox_context_value, compose_box_and_mcp_schemas, extract_mcp_fragment_namespace,
 };
+use crate::scoped_sets::{ScopedSetProjection, ScopedSetStore};
 use crate::taint::{
     PreparedTransition, TaintInspectOutcome, TaintManager, canonicalize_fs_event_paths,
-    normalize_fs_path,
+    normalize_fs_path, parse_task_endorse_target,
 };
 use crate::world::{RegistryStore, StagedRegistryCommit, compute_model_hash};
 
@@ -1200,7 +1205,7 @@ type SyncHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Centralized stateful Dogwood policy decision point backed by a durable log.
 pub struct PdpService {
-    schemas: BoxSchemas,
+    schemas: RwLock<Arc<BoxSchemas>>,
     // Declared before `batch_log` so the independent audit `redb` handle closes before
     // `BatchLogInner::drop` signals `debug_storage_close_waiter` on restart.
     audit: Arc<AuditStore>,
@@ -1246,6 +1251,7 @@ pub struct PdpService {
     policy_documents: PolicyDocumentStore,
     world: Arc<RegistryStore>,
     completions: FileCompletionStore,
+    scoped_sets: ScopedSetStore,
     #[cfg(test)]
     before_replay: Option<Box<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
@@ -1367,8 +1373,7 @@ impl PdpService {
         runtime_controls.ro_runtime_prefixes = ro_runtime.prefixes.clone();
         if let Some(budget) = config.egress_budget {
             runtime_controls.egress_budget_max_bytes = Some(budget.max_bytes);
-            runtime_controls.egress_budget_window_secs =
-                Some(retention_secs(budget.window_ns));
+            runtime_controls.egress_budget_window_secs = Some(retention_secs(budget.window_ns));
         }
         if let Some(ref deleg_cfg) = security.delegation {
             runtime_controls.risk_threshold = deleg_cfg.risk_threshold;
@@ -1380,7 +1385,6 @@ impl PdpService {
         }
         runtime_controls.validate().map_err(PdpError::Policy)?;
         let runtime_controls_hash = runtime_controls.canonical_hash();
-        let schemas = load_box_schemas().map_err(PdpError::Schema)?;
         let log = match &config.db_path {
             Some(path) => {
                 if let Some(parent) = path.parent()
@@ -1397,6 +1401,22 @@ impl PdpService {
         let mut recovered =
             recover_from_log_at(&log, config.db_path.as_deref(), now, config.retention)
                 .map_err(PdpError::Storage)?;
+        let (initial_mcp_entries, mcp_schemas_needs_persist) = if config.override_policy
+            && layered.initial_mcp_schemas.is_some()
+        {
+            (layered.initial_mcp_schemas.unwrap_or_default(), true)
+        } else if let Some(ref raw_mcp) = recovered.mcp_schemas {
+            let entries: Vec<McpSchemaEntry> = serde_json::from_slice(raw_mcp).map_err(|err| {
+                PdpError::Storage(format!("corrupt `{META_MCP_SCHEMAS}` metadata: {err}"))
+            })?;
+            (entries, false)
+        } else if let Some(init_mcp) = layered.initial_mcp_schemas {
+            (init_mcp, true)
+        } else {
+            (Vec::new(), false)
+        };
+        let schemas =
+            Arc::new(compose_box_and_mcp_schemas(&initial_mcp_entries).map_err(PdpError::Schema)?);
         let last_ts_ns = recovered.max_ts_ns;
         let boot_ts_ns = now.max(last_ts_ns);
         let batch_log = Arc::new(
@@ -1408,6 +1428,8 @@ impl PdpService {
             .map_err(PdpError::Storage)?;
         let completions = FileCompletionStore::from_persisted(recovered.completions)
             .map_err(PdpError::Storage)?;
+        let scoped_sets = ScopedSetStore::open_recovered(recovered.scoped_sets)
+            .map_err(classify_security_open_error)?;
 
         let policy_history = PolicyHistoryStore::from_persisted(
             recovered.policy_history,
@@ -1467,7 +1489,13 @@ impl PdpService {
                                 && a.source == b.source
                         });
                     if desired_src == persisted && same_docs {
-                        (persisted, recovered.policy_generation, false, None, prev_docs)
+                        (
+                            persisted,
+                            recovered.policy_generation,
+                            false,
+                            None,
+                            prev_docs,
+                        )
                     } else {
                         (
                             desired_src,
@@ -1480,7 +1508,13 @@ impl PdpService {
                 } else {
                     let desired = config.initial_policy.unwrap_or_default();
                     if desired == persisted {
-                        (persisted, recovered.policy_generation, false, None, prev_docs)
+                        (
+                            persisted,
+                            recovered.policy_generation,
+                            false,
+                            None,
+                            prev_docs,
+                        )
                     } else {
                         let desired_compiled = compile_and_shadow_validate(
                             &desired,
@@ -1591,6 +1625,12 @@ impl PdpService {
         .map_err(classify_security_open_error)?;
         let world = Arc::new(world_store);
         let mut staged_bootstrap_meta: Vec<(String, Vec<u8>)> = Vec::new();
+        if mcp_schemas_needs_persist {
+            let mcp_bytes = serde_json::to_vec(&schemas.mcp_fragments).map_err(|err| {
+                PdpError::Storage(format!("serialize `{META_MCP_SCHEMAS}`: {err}"))
+            })?;
+            staged_bootstrap_meta.push((META_MCP_SCHEMAS.to_string(), mcp_bytes));
+        }
         let initial_registry_hash = world.registry_hash();
         let registry_override_changed = override_registry_requested
             && recovered_had_policy
@@ -1657,6 +1697,7 @@ impl PdpService {
             options.bench_options,
         )
         .map_err(classify_security_open_error)?;
+        taint.set_mcp_namespace_map(schemas.mcp_namespace_to_server.clone());
 
         let mut admitted_deletes = AdmittedDeleteStore::from_persisted(recovered.admitted_deletes)
             .map_err(PdpError::Storage)?;
@@ -1878,7 +1919,7 @@ impl PdpService {
             shards.insert(group, Arc::new(Mutex::new(shard)));
         }
         Ok(Self {
-            schemas,
+            schemas: RwLock::new(schemas),
             audit: Arc::new(audit),
             audit_bg_prune: Arc::new((Mutex::new(0), Condvar::new())),
             audit_tx,
@@ -1915,6 +1956,7 @@ impl PdpService {
             policy_documents,
             world,
             completions,
+            scoped_sets,
             #[cfg(test)]
             before_replay: None,
             #[cfg(test)]
@@ -1925,9 +1967,7 @@ impl PdpService {
     }
 
     fn ifc_active(&self) -> bool {
-        self.ifc_explicit
-            || self.world.classifier().has_ifc_rules()
-            || self.taint.has_any_state()
+        self.ifc_explicit || self.world.classifier().has_ifc_rules() || self.taint.has_any_state()
     }
 
     /// Returns a snapshot of runtime log-batching, policy-replay, and security metadata counters.
@@ -2400,10 +2440,258 @@ impl PdpService {
         }
     }
 
+    /// Returns the currently active `BoxSchemas` snapshot.
+    pub(crate) fn current_schemas(&self) -> Arc<BoxSchemas> {
+        Arc::clone(&read(&self.schemas))
+    }
+
+    fn project_scoped_sets(
+        &self,
+        group_id: &str,
+        action: &str,
+        event: &Event,
+        principal_roles: &BTreeSet<String>,
+    ) -> ScopedSetProjection {
+        if !self.scoped_sets.has_group(group_id) {
+            return ScopedSetProjection::default();
+        }
+        let schemas = self.current_schemas();
+        let scope_keys = event_scope_keys(action, event, &schemas.mcp_namespace_to_server);
+        self.scoped_sets
+            .project_for_event(group_id, &scope_keys, principal_roles, event)
+    }
+
+    /// Lists all dynamically registered per-server MCP Cedar schema fragments.
+    pub fn list_mcp_schemas(&self) -> ListMcpSchemasResponse {
+        let schemas = self.current_schemas();
+        let policy = read(&self.policy_swap);
+        ListMcpSchemasResponse {
+            schemas: schemas.mcp_fragments.clone(),
+            schema_hash: schemas.schema_hash.clone(),
+            generation: policy.generation,
+            model_hash: policy.model_hash.clone(),
+        }
+    }
+
+    /// Registers or replaces a per-server MCP Cedar schema fragment, persists it durably under
+    /// `META_MCP_SCHEMAS`, recompiles all Authorizers atomically, and updates `schema_hash` /
+    /// `model_hash`.
+    pub fn put_mcp_schema(
+        &self,
+        server: &str,
+        req: PutMcpSchemaRequest,
+    ) -> Result<PutMcpSchemaResponse, ApiError> {
+        let server = validate_mcp_server_name(server)?;
+        let schema_cedar = req.schema_cedar.trim().to_string();
+        if schema_cedar.is_empty() {
+            return Err(ApiError::new(
+                error_code::INVALID_EVENT_PAYLOAD,
+                "schema_cedar must not be empty",
+            ));
+        }
+        let namespace = extract_mcp_fragment_namespace(&schema_cedar).map_err(|err| {
+            ApiError::new(
+                error_code::INVALID_EVENT_PAYLOAD,
+                format!("invalid MCP schema fragment for server `{server}`: {err}"),
+            )
+        })?;
+
+        let _update = lock(&self.update_lock);
+        self.check_expected_generation(req.expected_generation)?;
+        let created_at_ns = now_ns().max(self.high_water());
+        let prev_schemas = self.current_schemas();
+        if let Some(existing) = prev_schemas
+            .mcp_fragments
+            .iter()
+            .find(|entry| entry.namespace == namespace && entry.server != server)
+        {
+            return Err(ApiError::new(
+                error_code::INVALID_EVENT_PAYLOAD,
+                format!(
+                    "MCP schema namespace `{namespace}` is already registered by server `{}`",
+                    existing.server
+                ),
+            ));
+        }
+
+        let mut next_fragments: Vec<McpSchemaEntry> = prev_schemas
+            .mcp_fragments
+            .iter()
+            .filter(|entry| entry.server != server)
+            .cloned()
+            .collect();
+        next_fragments.push(McpSchemaEntry {
+            server: server.clone(),
+            namespace: namespace.clone(),
+            schema_cedar,
+        });
+        next_fragments.sort_by(|a, b| a.server.cmp(&b.server));
+
+        let next_schemas =
+            Arc::new(compose_box_and_mcp_schemas(&next_fragments).map_err(|err| {
+                ApiError::new(
+                    error_code::POLICY_ENGINE_REJECTED,
+                    format!("failed to compose MCP schema for server `{server}`: {err}"),
+                )
+            })?);
+        let current_source = read(&self.policy_swap).source.clone();
+        let current_docs = self.policy_documents.snapshot();
+        let compiled = compile_and_shadow_validate(
+            &current_source,
+            &next_schemas,
+            self.retention.retention_ns,
+        )?;
+        let next_schema_hash = next_schemas.schema_hash.clone();
+        let resp = self.apply_bundle_update_locked_with_schema(
+            &_update,
+            Some((current_source, compiled, current_docs)),
+            None,
+            Some(next_schemas),
+            req.expected_generation,
+            created_at_ns,
+            None,
+            Some(format!("put mcp schema `{server}`")),
+            None,
+        )?;
+        Ok(PutMcpSchemaResponse {
+            server,
+            namespace,
+            generation: resp.generation,
+            schema_hash: next_schema_hash,
+            model_hash: resp.model_hash,
+            replayed_events: resp.replayed_events,
+        })
+    }
+
+    /// Removes a dynamically registered per-server MCP Cedar schema fragment, persists the update,
+    /// and atomically recompiles all Authorizers.
+    pub fn delete_mcp_schema(
+        &self,
+        server: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<DeleteMcpSchemaResponse, ApiError> {
+        let server = validate_mcp_server_name(server)?;
+        let _update = lock(&self.update_lock);
+        self.check_expected_generation(expected_generation)?;
+        let created_at_ns = now_ns().max(self.high_water());
+        let prev_schemas = self.current_schemas();
+        let existed = prev_schemas
+            .mcp_fragments
+            .iter()
+            .any(|entry| entry.server == server);
+        if !existed {
+            return Err(ApiError::new(
+                error_code::NOT_FOUND,
+                format!("MCP schema for server `{server}` not found"),
+            ));
+        }
+
+        let next_fragments: Vec<McpSchemaEntry> = prev_schemas
+            .mcp_fragments
+            .iter()
+            .filter(|entry| entry.server != server)
+            .cloned()
+            .collect();
+        let next_schemas =
+            Arc::new(compose_box_and_mcp_schemas(&next_fragments).map_err(|err| {
+                ApiError::new(
+                    error_code::POLICY_ENGINE_REJECTED,
+                    format!("failed to compose MCP schema after deleting `{server}`: {err}"),
+                )
+            })?);
+        let current_source = read(&self.policy_swap).source.clone();
+        let current_docs = self.policy_documents.snapshot();
+        let compiled = compile_and_shadow_validate(
+            &current_source,
+            &next_schemas,
+            self.retention.retention_ns,
+        )?;
+        let next_schema_hash = next_schemas.schema_hash.clone();
+        let resp = self.apply_bundle_update_locked_with_schema(
+            &_update,
+            Some((current_source, compiled, current_docs)),
+            None,
+            Some(next_schemas),
+            expected_generation,
+            created_at_ns,
+            None,
+            Some(format!("delete mcp schema `{server}`")),
+            None,
+        )?;
+        Ok(DeleteMcpSchemaResponse {
+            server,
+            deleted: true,
+            generation: resp.generation,
+            schema_hash: next_schema_hash,
+            model_hash: resp.model_hash,
+            replayed_events: resp.replayed_events,
+        })
+    }
+
+    /// Replaces group-scoped target and channel allowlist rules for `group_id` and persists
+    /// durably under `META_SCOPED_SETS`.
+    pub fn put_group_scoped_sets(
+        &self,
+        group_id: &str,
+        req: PutGroupScopedSetsRequest,
+    ) -> Result<GroupScopedSetsResponse, ApiError> {
+        let _update = lock(&self.update_lock);
+        self.ensure_not_poisoned()?;
+        let (rules, staged) = self.scoped_sets.stage_put(group_id, req.rules)?;
+        self.batch_log
+            .set_meta_batch(vec![(
+                META_SCOPED_SETS.to_string(),
+                staged.meta_bytes().to_vec(),
+            )])
+            .map_err(|err| ApiError::new(error_code::STORAGE_UNAVAILABLE, err))?;
+        self.scoped_sets.commit_staged(staged);
+        Ok(GroupScopedSetsResponse {
+            group_id: group_id.trim().to_string(),
+            rules,
+        })
+    }
+
+    /// Returns active group-scoped target and channel allowlist rules for `group_id`.
+    pub fn get_group_scoped_sets(
+        &self,
+        group_id: &str,
+    ) -> Result<GroupScopedSetsResponse, ApiError> {
+        let rules = self.scoped_sets.get(group_id)?;
+        Ok(GroupScopedSetsResponse {
+            group_id: group_id.trim().to_string(),
+            rules,
+        })
+    }
+
+    /// Removes all group-scoped target and channel allowlist rules for `group_id` and persists
+    /// durably under `META_SCOPED_SETS`.
+    pub fn delete_group_scoped_sets(
+        &self,
+        group_id: &str,
+    ) -> Result<DeleteGroupScopedSetsResponse, ApiError> {
+        let _update = lock(&self.update_lock);
+        self.ensure_not_poisoned()?;
+        let (deleted, staged) = self.scoped_sets.stage_delete(group_id)?;
+        if let Some(staged) = staged {
+            self.batch_log
+                .set_meta_batch(vec![(
+                    META_SCOPED_SETS.to_string(),
+                    staged.meta_bytes().to_vec(),
+                )])
+                .map_err(|err| ApiError::new(error_code::STORAGE_UNAVAILABLE, err))?;
+            self.scoped_sets.commit_staged(staged);
+        }
+        Ok(DeleteGroupScopedSetsResponse {
+            group_id: group_id.trim().to_string(),
+            deleted,
+        })
+    }
+
     /// Returns the unified Security Model Bundle (`GET /v1/verification/bundle`) aligning
     /// runtime serving state, audit digests, and external verification tools.
     pub fn verification_bundle(&self) -> VerificationBundleResponse {
         let policy = read(&self.policy_swap);
+        let schemas = self.current_schemas();
         let (assembled_source, document_spans) = self.policy_documents.assembled_with_spans();
         let documents = self.policy_documents.list_details();
         let registry = self.world.config();
@@ -2415,12 +2703,12 @@ impl PdpService {
             model_hash: policy.model_hash.clone(),
             registry_hash: policy.registry_hash.clone(),
             policy_hash: policy.policy_hash.clone(),
-            schema_hash: self.schemas.schema_hash.clone(),
+            schema_hash: schemas.schema_hash.clone(),
             assembled_source,
             documents,
             document_spans,
-            schema_cedar: self.schemas.action_schema.clone(),
-            event_schema: self.schemas.event_schema.clone(),
+            schema_cedar: schemas.action_schema.clone(),
+            event_schema: schemas.event_schema.clone(),
             registry,
             effective_roles,
             effective_resources,
@@ -2462,9 +2750,10 @@ impl PdpService {
         req: UpsertPolicyDocumentRequest,
     ) -> Result<PutPolicyDocumentResponse, ApiError> {
         let doc_id = validate_doc_id(doc_id)?;
-        let doc_compiled =
-            compile_and_shadow_validate(&req.source, &self.schemas, self.retention.retention_ns)?;
         let _update = lock(&self.update_lock);
+        let schemas = self.current_schemas();
+        let doc_compiled =
+            compile_and_shadow_validate(&req.source, &schemas, self.retention.retention_ns)?;
         self.check_expected_generation(req.expected_generation)?;
         let created_at_ns = now_ns().max(self.high_water());
         let author = req
@@ -2490,7 +2779,7 @@ impl PdpService {
         );
         let assembled = assemble_policy_documents(&next_docs);
         let bundle_compiled =
-            compile_and_shadow_validate(&assembled, &self.schemas, self.retention.retention_ns)?;
+            compile_and_shadow_validate(&assembled, &schemas, self.retention.retention_ns)?;
         let resp = self.apply_bundle_update_locked(
             &_update,
             Some((assembled, bundle_compiled, next_docs)),
@@ -2522,6 +2811,7 @@ impl PdpService {
     ) -> Result<PutPolicyDocumentResponse, ApiError> {
         let doc_id = validate_doc_id(doc_id)?;
         let _update = lock(&self.update_lock);
+        let schemas = self.current_schemas();
         self.check_expected_generation(req.expected_generation)?;
         let created_at_ns = now_ns().max(self.high_water());
         let author = req
@@ -2541,7 +2831,7 @@ impl PdpService {
         )?;
         let assembled = assemble_policy_documents(&next_docs);
         let bundle_compiled =
-            compile_and_shadow_validate(&assembled, &self.schemas, self.retention.retention_ns)?;
+            compile_and_shadow_validate(&assembled, &schemas, self.retention.retention_ns)?;
         let resp = self.apply_bundle_update_locked(
             &_update,
             Some((assembled, bundle_compiled, next_docs)),
@@ -2585,8 +2875,9 @@ impl PdpService {
             .filter(|c| !c.is_empty());
         let next_docs = self.policy_documents.stage_delete(&doc_id)?;
         let assembled = assemble_policy_documents(&next_docs);
+        let schemas = self.current_schemas();
         let bundle_compiled =
-            compile_and_shadow_validate(&assembled, &self.schemas, self.retention.retention_ns)?;
+            compile_and_shadow_validate(&assembled, &schemas, self.retention.retention_ns)?;
         let resp = self.apply_bundle_update_locked(
             &_update,
             Some((assembled, bundle_compiled, next_docs)),
@@ -2617,9 +2908,10 @@ impl PdpService {
     ) -> Result<ValidatePolicyResponse, ApiError> {
         let candidate_docs = self.policy_documents.stage_validate_candidate(&req)?;
         let (assembled, document_spans) = assemble_policy_documents_with_spans(&candidate_docs);
+        let schemas = self.current_schemas();
         if !req.delete
             && let Err(api_err) =
-                compile_and_shadow_validate(&req.source, &self.schemas, self.retention.retention_ns)
+                compile_and_shadow_validate(&req.source, &schemas, self.retention.retention_ns)
         {
             let errors = if api_err.error.details.is_empty() {
                 vec![api_err.error.message]
@@ -2686,9 +2978,10 @@ impl PdpService {
         &self,
         req: PutPoliciesRequest,
     ) -> Result<PutPoliciesResponse, ApiError> {
-        let compiled =
-            compile_and_shadow_validate(&req.source, &self.schemas, self.retention.retention_ns)?;
         let _update = lock(&self.update_lock);
+        let schemas = self.current_schemas();
+        let compiled =
+            compile_and_shadow_validate(&req.source, &schemas, self.retention.retention_ns)?;
         let created_at_ns = now_ns().max(self.high_water());
         let author = req
             .author
@@ -2729,14 +3022,44 @@ impl PdpService {
         comment: Option<String>,
         restored_from: Option<u64>,
     ) -> Result<PutPoliciesResponse, ApiError> {
+        self.apply_bundle_update_locked_with_schema(
+            _update_guard,
+            policy_update,
+            staged_registry,
+            None,
+            expected_generation,
+            created_at_ns,
+            author,
+            comment,
+            restored_from,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_bundle_update_locked_with_schema(
+        &self,
+        _update_guard: &std::sync::MutexGuard<'_, ()>,
+        policy_update: Option<(String, CompiledPolicy, Vec<PersistedPolicyDocument>)>,
+        staged_registry: Option<StagedRegistryCommit>,
+        schema_update: Option<Arc<BoxSchemas>>,
+        expected_generation: Option<u64>,
+        created_at_ns: i64,
+        author: Option<String>,
+        comment: Option<String>,
+        restored_from: Option<u64>,
+    ) -> Result<PutPoliciesResponse, ApiError> {
         let policy_changed = policy_update.is_some();
-        let mut blocking_active = (policy_changed && self.options.blocking_policy_replay).then(
-            || {
+        let prev_schemas = self.current_schemas();
+        let effective_schemas = schema_update
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| Arc::clone(&prev_schemas));
+        let mut blocking_active =
+            (policy_changed && self.options.blocking_policy_replay).then(|| {
                 self.policy_swap
                     .write()
                     .unwrap_or_else(|err| err.into_inner())
-            },
-        );
+            });
         let prev_docs = self.policy_documents.snapshot();
         let prev_reg = self.world.config();
         let (current_generation, prev_history_entry, prev_source, prev_compiled_clone) =
@@ -2832,7 +3155,7 @@ impl PdpService {
             compiled,
             generation,
             next_registry_hash,
-            &self.schemas.schema_hash,
+            &effective_schemas.schema_hash,
             &self.runtime_controls_hash,
             created_at_ns,
             author,
@@ -2860,9 +3183,8 @@ impl PdpService {
                 if let Some(hook) = &self.before_replay {
                     hook();
                 }
-                let mut shadow =
-                    Self::shadow(&candidate, history, &self.batch_log, self.retention)
-                        .map_err(|err| ApiError::new(error_code::POLICY_ENGINE_REJECTED, err))?;
+                let mut shadow = Self::shadow(&candidate, history, &self.batch_log, self.retention)
+                    .map_err(|err| ApiError::new(error_code::POLICY_ENGINE_REJECTED, err))?;
                 replayed_events += shadow.replay(&snapshot);
                 shadow.last_offset = last_offset;
                 shadows.insert(group, shadow);
@@ -2873,10 +3195,7 @@ impl PdpService {
             .policy_history
             .stage_transition(
                 prev_history_entry,
-                candidate.to_history_entry(
-                    Some(next_documents.clone()),
-                    Some(next_registry_cfg),
-                ),
+                candidate.to_history_entry(Some(next_documents.clone()), Some(next_registry_cfg)),
             )
             .map_err(storage_error)?;
         let docs_bytes = if policy_changed {
@@ -2885,9 +3204,15 @@ impl PdpService {
             None
         };
         let registry_bytes = staged_registry.as_ref().map(|r| r.meta_bytes.clone());
+        let mcp_schemas_bytes = match &schema_update {
+            Some(next_schemas) => Some(serde_json::to_vec(&next_schemas.mcp_fragments).map_err(
+                |err| storage_error(format!("failed to encode {META_MCP_SCHEMAS}: {err}")),
+            )?),
+            None => None,
+        };
 
         self.batch_log
-            .set_bundle_cas(
+            .set_bundle_cas_with_schemas(
                 &candidate.source,
                 generation,
                 expected_generation,
@@ -2895,13 +3220,12 @@ impl PdpService {
                 Some(history_bytes),
                 docs_bytes,
                 registry_bytes,
+                mcp_schemas_bytes,
             )
             .map_err(|err| match err {
                 BundleCommitError::GenerationConflict { expected, actual } => ApiError::new(
                     error_code::POLICY_GENERATION_CONFLICT,
-                    format!(
-                        "policy generation conflict: expected {expected}, current is {actual}"
-                    ),
+                    format!("policy generation conflict: expected {expected}, current is {actual}"),
                 ),
                 BundleCommitError::Storage(msg) => storage_error(msg),
             })?;
@@ -2915,10 +3239,15 @@ impl PdpService {
         if policy_changed {
             // Update stateless Cedar_nt under policy_swap(write) -> delegation lock order before
             // touching shards; never clear or reset TaintManager across hot policy updates.
-            if let Some(dm) = &self.delegation
-                && let Err(reason) = dm.update_policy(&candidate.source)
-            {
-                return Err(self.rollback_policy(&mut active, reason, false));
+            if let Some(dm) = &self.delegation {
+                let dm_res = if schema_update.is_some() {
+                    dm.update_schemas_and_policy(Arc::clone(&effective_schemas), &candidate.source)
+                } else {
+                    dm.update_policy(&candidate.source)
+                };
+                if let Err(reason) = dm_res {
+                    return Err(self.rollback_policy(&mut active, reason, false));
+                }
             }
             let groups = read(&self.shards).clone();
             retired.reserve(groups.len());
@@ -2931,7 +3260,11 @@ impl PdpService {
                         .swap(false, Ordering::AcqRel)
                 {
                     if let Some(dm) = &self.delegation {
-                        let _ = dm.update_policy(&active.source);
+                        let _ = if schema_update.is_some() {
+                            dm.update_schemas_and_policy(Arc::clone(&prev_schemas), &active.source)
+                        } else {
+                            dm.update_policy(&active.source)
+                        };
                     }
                     return Err(self.rollback_policy(
                         &mut active,
@@ -2952,7 +3285,14 @@ impl PdpService {
                         Err(reason) => {
                             drop(shard);
                             if let Some(dm) = &self.delegation {
-                                let _ = dm.update_policy(&active.source);
+                                let _ = if schema_update.is_some() {
+                                    dm.update_schemas_and_policy(
+                                        Arc::clone(&prev_schemas),
+                                        &active.source,
+                                    )
+                                } else {
+                                    dm.update_policy(&active.source)
+                                };
                             }
                             return Err(self.rollback_policy(
                                 &mut active,
@@ -2977,7 +3317,11 @@ impl PdpService {
                     .swap(false, Ordering::AcqRel)
             {
                 if let Some(dm) = &self.delegation {
-                    let _ = dm.update_policy(&active.source);
+                    let _ = if schema_update.is_some() {
+                        dm.update_schemas_and_policy(Arc::clone(&prev_schemas), &active.source)
+                    } else {
+                        dm.update_policy(&active.source)
+                    };
                 }
                 return Err(self.rollback_policy(
                     &mut active,
@@ -2996,6 +3340,11 @@ impl PdpService {
             warnings,
         };
         let previous = std::mem::replace(&mut *active, candidate);
+        if let Some(next_schemas) = schema_update {
+            self.taint
+                .set_mcp_namespace_map(next_schemas.mcp_namespace_to_server.clone());
+            *write(&self.schemas) = next_schemas;
+        }
         if let Some(staged_reg) = staged_registry {
             self.world.commit(staged_reg);
         }
@@ -3071,12 +3420,13 @@ impl PdpService {
                 ));
             }
         };
+        let _update = lock(&self.update_lock);
+        let schemas = self.current_schemas();
         let compiled = compile_and_shadow_validate(
             &target_entry.source,
-            &self.schemas,
+            &schemas,
             self.retention.retention_ns,
         )?;
-        let _update = lock(&self.update_lock);
         let created_at_ns = now_ns().max(self.high_water());
         let author = req
             .author
@@ -3593,9 +3943,7 @@ impl PdpService {
         self.ensure_not_poisoned()?;
         let _update = lock(&self.update_lock);
         let now = now_ns().max(self.high_water());
-        let (staged, group) = self
-            .world
-            .stage_upsert_resource_group(group_id, req, now)?;
+        let (staged, group) = self.world.stage_upsert_resource_group(group_id, req, now)?;
         let _ = self.apply_bundle_update_locked(
             &_update,
             None,
@@ -3717,6 +4065,9 @@ impl PdpService {
                 payload_integ,
                 res_conf,
                 res_integ,
+                scoped_targets,
+                scoped_channels,
+                scoped_pair_matched,
                 transition,
                 risk,
             ) = if let Some(ref map) = existing_dbox {
@@ -3757,6 +4108,9 @@ impl PdpService {
                     extract_set(map, "payload_integ"),
                     extract_opt_set(map, "res_conf"),
                     extract_opt_set(map, "res_integ"),
+                    extract_opt_set(map, "scoped_targets"),
+                    extract_opt_set(map, "scoped_channels"),
+                    extract_bool(map, "scoped_pair_matched"),
                     tx,
                     extract_int(map, "risk"),
                 )
@@ -3769,6 +4123,9 @@ impl PdpService {
                     BTreeSet::new(),
                     None,
                     None,
+                    None,
+                    None,
+                    false,
                     None,
                     0,
                 )
@@ -3784,6 +4141,9 @@ impl PdpService {
                 res_conf: res_conf.as_ref(),
                 res_integ: res_integ.as_ref(),
                 res_tags: Some(&res_tags),
+                scoped_targets: scoped_targets.as_ref(),
+                scoped_channels: scoped_channels.as_ref(),
+                scoped_pair_matched,
                 transition: transition.as_ref(),
                 risk,
             });
@@ -3812,32 +4172,30 @@ impl PdpService {
                 end_line: req.source.lines().count().max(1),
             }]
         };
-        let compiled = match compile_and_shadow_validate(
-            &req.source,
-            &self.schemas,
-            self.retention.retention_ns,
-        ) {
-            Ok(c) => c,
-            Err(api_err) => {
-                let errors = if api_err.error.details.is_empty() {
-                    vec![api_err.error.message]
-                } else {
-                    api_err.error.details
-                };
-                return Ok(ValidatePolicyResponse {
-                    valid: false,
-                    errors,
-                    warnings: Vec::new(),
-                    rule_count: 0,
-                    stable_ids: false,
-                    rules: Vec::new(),
-                    replay_diff: None,
-                    assembled_source: req.source,
-                    document_spans: single_spans,
-                    model_hash: String::new(),
-                });
-            }
-        };
+        let schemas = self.current_schemas();
+        let compiled =
+            match compile_and_shadow_validate(&req.source, &schemas, self.retention.retention_ns) {
+                Ok(c) => c,
+                Err(api_err) => {
+                    let errors = if api_err.error.details.is_empty() {
+                        vec![api_err.error.message]
+                    } else {
+                        api_err.error.details
+                    };
+                    return Ok(ValidatePolicyResponse {
+                        valid: false,
+                        errors,
+                        warnings: Vec::new(),
+                        rule_count: 0,
+                        stable_ids: false,
+                        rules: Vec::new(),
+                        replay_diff: None,
+                        assembled_source: req.source,
+                        document_spans: single_spans,
+                        model_hash: String::new(),
+                    });
+                }
+            };
 
         let mut warnings = Vec::new();
         if !compiled.stable_ids {
@@ -3850,7 +4208,7 @@ impl PdpService {
         let candidate_model_hash = compute_model_hash(
             &self.world.registry_hash(),
             compiled.lowered.version_hash(),
-            &self.schemas.schema_hash,
+            &schemas.schema_hash,
             &self.runtime_controls_hash,
         );
 
@@ -4378,26 +4736,44 @@ impl PdpService {
         self.ensure_not_poisoned()?;
 
         let classifier = self.world.classifier();
+        let active_schemas = self.current_schemas();
         let resolved_roles =
             resolved_roles_from_classifier(&classifier, &agent_id, &group, token_roles);
         let direct_roles_set: BTreeSet<String> =
             resolved_roles.direct_roles.iter().cloned().collect();
-        let classification = classifier.classify_event(&action, &event, envelope);
+        let effective_roles_set: BTreeSet<String> =
+            resolved_roles.effective_roles.iter().cloned().collect();
+        let classification = classifier.classify_event_with_mcp_servers(
+            &action,
+            &event,
+            envelope,
+            Some(&active_schemas.mcp_namespace_to_server),
+        );
         let mut res_tags = classification.res_tags;
         if self.options.bench_options.disable_precision_escapes()
-            && matches!(
+            && (matches!(
                 action.as_str(),
                 ACTION_HTTP_REQUEST
                     | dbox_proto::ACTION_NET_CONNECT
                     | dbox_proto::ACTION_WEBSOCKET_CONNECT
                     | dbox_proto::ACTION_MCP_CALL
-            )
+            ) || extract_namespaced_mcp_action(&event).is_some())
         {
             res_tags.clear();
         }
+        let has_group_scoped_sets = self.scoped_sets.has_group(&group);
+        let scoped_projection = if has_group_scoped_sets {
+            let scope_keys =
+                event_scope_keys(&action, &event, &active_schemas.mcp_namespace_to_server);
+            self.scoped_sets
+                .project_for_event(&group, &scope_keys, &effective_roles_set, &event)
+        } else {
+            ScopedSetProjection::default()
+        };
         let has_dynamic_resource_tags = !res_tags.is_empty()
             || !classification.content_label.is_empty()
-            || !classification.metadata_label.is_empty();
+            || !classification.metadata_label.is_empty()
+            || has_group_scoped_sets;
         let agent_requires_delegation = classifier.agent_requires_delegation(&agent_id);
         let require_delegation_effective = force_non_ambient
             || agent_requires_delegation
@@ -4423,8 +4799,7 @@ impl PdpService {
         let ifc_active = self.ifc_active();
         let has_pending_delete_permits =
             action == ACTION_FS_DELETE && !lock(&self.admitted_requests).entries.is_empty();
-        let sec_needed =
-            self.delegation.is_some() || ifc_active || has_pending_delete_permits;
+        let sec_needed = self.delegation.is_some() || ifc_active || has_pending_delete_permits;
 
         // Pure Dogwood path (no delegation, IFC, or delete permits): lock-free across groups,
         // with single-transaction commit when HTTP egress budgeting is active.
@@ -4444,6 +4819,8 @@ impl PdpService {
                 &resolved_roles,
                 &direct_roles_set,
                 &res_tags,
+                &scoped_projection,
+                has_group_scoped_sets,
                 has_dynamic_resource_tags,
             );
         }
@@ -4476,6 +4853,8 @@ impl PdpService {
                 &direct_roles_set,
                 token_roles,
                 &res_tags,
+                &scoped_projection,
+                has_group_scoped_sets,
                 has_dynamic_resource_tags,
             )?
         {
@@ -4510,6 +4889,25 @@ impl PdpService {
         let raw_token = envelope.and_then(|e| e.delegation_permit.as_deref());
         let (mut effective_task_id, verified_envelope_tok) =
             self.resolve_decide_task_id(&event, envelope, inspect_now_ns)?;
+        self.validate_claimed_parent_task(&effective_task_id, envelope)?;
+        // Never trust client-supplied `envelope.parent_task_id` for obligation pruning; when no
+        // delegation permit is presented (`raw_token.is_none()`), force `scoped_task_id = None`
+        // so ambient requests intersect ALL active obligations held by the principal.
+        let explicit_scope_task_id: Option<String> = if raw_token.is_some() {
+            envelope
+                .and_then(|e| e.task_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    event_input_str(&event, "task_id")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(ToString::to_string)
+        } else {
+            None
+        };
+        let source_task_ids: [&str; 0] = [];
 
         // Read pass 1: inspect taint state across caller's global active epoch union and atomically
         // mirror newly expired task quarantines into delegation via `set_meta_batch`.
@@ -4536,9 +4934,8 @@ impl PdpService {
             let res_conf = taint_outcome
                 .as_ref()
                 .and_then(|o| o.resource_conf.as_ref());
-            let has_integ = |subject: &str| {
-                ifc_active && self.taint.has_any_active_integrity_defect(subject)
-            };
+            let has_integ =
+                |subject: &str| ifc_active && self.taint.has_any_active_integrity_defect(subject);
             let res_tags_opt = (!res_tags.is_empty()).then_some(&res_tags);
             let build_upstream_dbox = |up_agent: &str,
                                        up_group: &str,
@@ -4624,13 +5021,15 @@ impl PdpService {
             if is_child_handoff {
                 let (to_a, to_g) = handoff_target.expect("handoff target present");
                 let raw = raw_token.expect("delegation permit present");
-                let outcome = dm.evaluate_handoff_child_token_staged_with_roles(
+                let outcome = dm.evaluate_handoff_child_token_staged_with_scope(
                     &agent_id,
                     &group,
                     to_a,
                     to_g,
                     &event,
                     raw,
+                    explicit_scope_task_id.as_deref(),
+                    &source_task_ids,
                     &has_integ,
                     &build_upstream_dbox,
                     &attach_upstream_roles,
@@ -4645,12 +5044,14 @@ impl PdpService {
                         "agent with require_delegation must present a valid delegation permit",
                     ));
                 }
-                Some(dm.evaluate_request_staged_with_roles(
+                Some(dm.evaluate_request_staged_with_scope(
                     &agent_id,
                     &group,
                     &action,
                     &event,
                     raw_token,
+                    explicit_scope_task_id.as_deref(),
+                    &source_task_ids,
                     res_conf,
                     &has_integ,
                     &build_upstream_dbox,
@@ -4719,11 +5120,13 @@ impl PdpService {
                 || ifc_active
                 || res_tags_opt.is_some()
                 || !direct_roles_set.is_empty()
+                || has_group_scoped_sets
                 || admin_quarantined,
             &direct_roles_set,
             taint_outcome.as_ref(),
             deleg_outcome.as_ref(),
             res_tags_opt,
+            Some(&scoped_projection),
             admin_quarantined,
         );
         let event = attach_role_parents_for_effective(event, &agent_id, &resolved_roles);
@@ -4867,8 +5270,14 @@ impl PdpService {
                     let peer_prop = peer_target_owned
                         .as_deref()
                         .map(|target| (agent_id.as_str(), target, raw_token));
-                    staged_deleg =
-                        dm.stage_post_allow_commit(pending_fanout, handoff_ob, peer_prop, ts_ns)?;
+                    staged_deleg = dm.stage_post_allow_commit_scoped(
+                        pending_fanout,
+                        handoff_ob,
+                        peer_prop,
+                        explicit_scope_task_id.as_deref(),
+                        &source_task_ids,
+                        ts_ns,
+                    )?;
                 }
 
                 if !self.options.bench_options.skip_pre_allow_taint() && ifc_active {
@@ -5147,6 +5556,37 @@ impl PdpService {
         }
     }
 
+    fn validate_claimed_parent_task(
+        &self,
+        effective_task_id: &str,
+        envelope: Option<&RequestEnvelope>,
+    ) -> Result<(), ApiError> {
+        let Some(claimed_parent) = envelope
+            .and_then(|e| e.parent_task_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        if let Some(dm) = &self.delegation {
+            dm.validate_envelope_parent_task_id(effective_task_id, Some(claimed_parent))
+        } else if self
+            .taint
+            .registered_task_parent(effective_task_id)
+            .as_deref()
+            == Some(claimed_parent)
+        {
+            Ok(())
+        } else {
+            Err(ApiError::new(
+                error_code::DELEGATION_INVALID,
+                format!(
+                    "envelope.parent_task_id '{claimed_parent}' does not match registered parent task for '{effective_task_id}'"
+                ),
+            ))
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_upstream_dbox_value(
         &self,
@@ -5165,6 +5605,8 @@ impl PdpService {
         res_tags: Option<&BTreeSet<String>>,
     ) -> Value {
         let up_roles = classifier.resolve_roles(up_agent, up_group, effective_token_roles);
+        let up_scoped =
+            self.project_scoped_sets(up_group, action, event, &up_roles.effective_roles);
         let up_admin_risk: u32 = if self.quarantine.is_quarantined(up_agent) {
             QUARANTINED_RISK
         } else {
@@ -5200,6 +5642,9 @@ impl PdpService {
                 res_conf: snap.resource_conf.as_ref(),
                 res_integ: snap.resource_integ.as_ref(),
                 res_tags,
+                scoped_targets: Some(&up_scoped.targets),
+                scoped_channels: Some(&up_scoped.channels),
+                scoped_pair_matched: up_scoped.pair_matched,
                 transition: None,
                 risk: i64::from(combined_risk),
             })
@@ -5216,6 +5661,9 @@ impl PdpService {
                 res_conf: None,
                 res_integ: None,
                 res_tags,
+                scoped_targets: Some(&up_scoped.targets),
+                scoped_channels: Some(&up_scoped.channels),
+                scoped_pair_matched: up_scoped.pair_matched,
                 transition: None,
                 risk: i64::from(combined_risk),
             })
@@ -5239,14 +5687,16 @@ impl PdpService {
         resolved_roles: &ResolvedRoles,
         direct_roles_set: &BTreeSet<String>,
         res_tags: &BTreeSet<String>,
+        scoped_projection: &ScopedSetProjection,
+        has_group_scoped_sets: bool,
         has_dynamic_resource_tags: bool,
     ) -> Result<(DecideResponse, AuditDecisionContext), ApiError> {
         let fs_path_is_dynamic = action == ACTION_FS_READ
-            && event_input_str(&event, "path")
-                .is_some_and(|p| classifier.is_dynamic_fs_path(p));
+            && event_input_str(&event, "path").is_some_and(|p| classifier.is_dynamic_fs_path(p));
         let res_tags_opt = (!res_tags.is_empty()).then_some(res_tags);
         let attach_dbox = res_tags_opt.is_some()
             || !direct_roles_set.is_empty()
+            || has_group_scoped_sets
             || policy.references_dynamic_context
             || admin_quarantined;
         let event = build_security_event(
@@ -5256,6 +5706,7 @@ impl PdpService {
             None,
             None,
             res_tags_opt,
+            Some(scoped_projection),
             admin_quarantined,
         );
         let event = attach_role_parents_for_effective(event, &key.0, resolved_roles);
@@ -5455,6 +5906,8 @@ impl PdpService {
         direct_roles_set: &BTreeSet<String>,
         token_roles: Option<&[String]>,
         res_tags: &BTreeSet<String>,
+        scoped_projection: &ScopedSetProjection,
+        has_group_scoped_sets: bool,
         has_dynamic_resource_tags: bool,
     ) -> Result<Option<(DecideResponse, AuditDecisionContext)>, ApiError> {
         let agent_id = key.0.as_str();
@@ -5465,12 +5918,28 @@ impl PdpService {
         let raw_token = envelope.and_then(|e| e.delegation_permit.as_deref());
         let (mut effective_task_id, _) =
             self.resolve_decide_task_id(event, envelope, inspect_now_ns)?;
+        self.validate_claimed_parent_task(&effective_task_id, envelope)?;
+        let explicit_scope_task_id = if raw_token.is_some() {
+            envelope
+                .and_then(|e| e.task_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    event_input_str(event, "task_id")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+        } else {
+            None
+        };
+        let source_task_ids: [&str; 0] = [];
 
         let mut taint_outcome: Option<TaintInspectOutcome> = if ifc_active {
-            if self
-                .taint
-                .has_pending_quarantine(agent_id, &[effective_task_id.as_str()], inspect_now_ns)?
-            {
+            if self.taint.has_pending_quarantine(
+                agent_id,
+                &[effective_task_id.as_str()],
+                inspect_now_ns,
+            )? {
                 return Ok(None);
             }
             Some(self.taint.inspect_decide_readonly(
@@ -5492,9 +5961,8 @@ impl PdpService {
             let res_conf = taint_outcome
                 .as_ref()
                 .and_then(|o| o.resource_conf.as_ref());
-            let has_integ = |subject: &str| {
-                ifc_active && self.taint.has_any_active_integrity_defect(subject)
-            };
+            let has_integ =
+                |subject: &str| ifc_active && self.taint.has_any_active_integrity_defect(subject);
             let res_tags_opt = (!res_tags.is_empty()).then_some(res_tags);
             let build_upstream_dbox = |up_agent: &str,
                                        up_group: &str,
@@ -5542,12 +6010,14 @@ impl PdpService {
                     "agent with require_delegation must present a valid delegation permit",
                 ));
             }
-            let outcome = dm.evaluate_request_staged_with_roles(
+            let outcome = dm.evaluate_request_staged_with_scope(
                 agent_id,
                 group,
                 action,
                 event,
                 raw_token,
+                explicit_scope_task_id,
+                &source_task_ids,
                 res_conf,
                 &has_integ,
                 &build_upstream_dbox,
@@ -5644,11 +6114,13 @@ impl PdpService {
                 || ifc_active
                 || res_tags_opt.is_some()
                 || !direct_roles_set.is_empty()
+                || has_group_scoped_sets
                 || admin_quarantined,
             direct_roles_set,
             taint_outcome.as_ref(),
             deleg_outcome.as_ref(),
             res_tags_opt,
+            Some(scoped_projection),
             admin_quarantined,
         );
         let enriched = attach_role_parents_for_effective(enriched, agent_id, resolved_roles);
@@ -6553,7 +7025,34 @@ impl PdpService {
                 format!("task '{}' is permanently closed in IFC state", req.task_id),
             ));
         }
-        dm.issue_root(req, now_ns().max(self.high_water()))
+        let task_id = req.task_id.clone();
+        let to_group = req.to_group.clone();
+        let parent_task_id = req
+            .parent_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let now = now_ns().max(self.high_water());
+        let (resp, mut deleg_staged) = dm.stage_issue_root(req, now)?;
+        let mut taint_staged = self.taint.stage_register_task_metadata(
+            &task_id,
+            parent_task_id.as_deref(),
+            Some(&to_group),
+            now,
+        )?;
+        let mut meta_entries = deleg_staged.take_meta_entries();
+        if let Some(ref mut t_commit) = taint_staged {
+            meta_entries.extend(t_commit.take_meta_entries());
+        }
+        self.batch_log
+            .set_meta_batch(meta_entries)
+            .map_err(|err| ApiError::new(error_code::STORAGE_UNAVAILABLE, err))?;
+        dm.commit_staged_deleg(deleg_staged);
+        if let Some(t_commit) = taint_staged {
+            self.taint.commit_staged_taint(t_commit);
+        }
+        Ok(resp)
     }
 
     /// Marks `agent_id` as quarantined (`risk = 100`) and persists durably across both delegation
@@ -6763,6 +7262,17 @@ impl PdpService {
     /// Closes a task across delegation and IFC managers atomically in a single durable
     /// metadata transaction, revoking delegation permits and sealing task taint state.
     pub fn close_task(&self, task_id: &str) -> Result<CloseTaskResponse, ApiError> {
+        self.close_task_with_parent(task_id, None)
+    }
+
+    /// Closes a task across delegation and IFC managers atomically, merging active subtask
+    /// principal taint labels upward into `parent_task_id` (or the task's recorded parent)
+    /// when that parent task is still open.
+    pub fn close_task_with_parent(
+        &self,
+        task_id: &str,
+        parent_task_id: Option<&str>,
+    ) -> Result<CloseTaskResponse, ApiError> {
         let task_id = task_id.trim();
         if task_id.is_empty() {
             return Err(ApiError::new(
@@ -6775,7 +7285,9 @@ impl PdpService {
         let ts = now_ns().max(self.high_water());
         let resp = if let Some(dm) = &self.delegation {
             let taint_has_task = self.taint.has_task(task_id);
-            let mut taint_staged = self.taint.stage_close_task(task_id, ts)?;
+            let mut taint_staged =
+                self.taint
+                    .stage_close_task_with_parent(task_id, parent_task_id, ts)?;
             let ttl_candidates = dm.task_ttl_quarantined_agents();
             let clear_ttl_agents: Vec<String> = ttl_candidates
                 .into_iter()
@@ -6817,7 +7329,8 @@ impl PdpService {
                 closed: true,
             }
         } else {
-            self.taint.close_task(task_id, ts)?;
+            self.taint
+                .close_task_with_parent(task_id, parent_task_id, ts)?;
             CloseTaskResponse {
                 task_id: task_id.to_string(),
                 closed: true,
@@ -6934,8 +7447,7 @@ impl PdpService {
 
         let classifier = self.world.classifier();
         let eval_principal_pre = submitter.unwrap_or(approver);
-        let registry_requires_deleg =
-            classifier.agent_requires_delegation(eval_principal_pre);
+        let registry_requires_deleg = classifier.agent_requires_delegation(eval_principal_pre);
         let non_ambient_deleg = self
             .delegation
             .as_ref()
@@ -6943,9 +7455,7 @@ impl PdpService {
         let require_delegation_effective =
             caller_requires_delegation || registry_requires_deleg || non_ambient_deleg;
         let bypass_deleg_for_admin_approval = is_admin_caller && has_release_approval;
-        let clean_permit = delegation_permit
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let clean_permit = delegation_permit.map(str::trim).filter(|s| !s.is_empty());
 
         if clean_permit.is_some() && self.delegation.is_none() {
             return Err(ApiError::new(
@@ -7019,8 +7529,7 @@ impl PdpService {
                                 up_group: &str,
                                 deleg_ctx: &DboxDelegationCtx,
                                 up_risk: u32| {
-                    let up_roles =
-                        classifier.resolve_roles(up_agent, up_group, caller_key_roles);
+                    let up_roles = classifier.resolve_roles(up_agent, up_group, caller_key_roles);
                     let up_label = self.taint.principal_active_union_label(up_agent);
                     let up_taint_risk: u32 = if !up_label.integ.is_empty() { 2 } else { 0 };
                     let up_admin_risk: u32 = if self.quarantine.is_quarantined(up_agent) {
@@ -7029,6 +7538,12 @@ impl PdpService {
                         0
                     };
                     let combined = up_risk.max(up_taint_risk).max(up_admin_risk);
+                    let up_scoped = self.project_scoped_sets(
+                        up_group,
+                        action,
+                        &base_req_event,
+                        &up_roles.effective_roles,
+                    );
                     build_dbox_context_value(&DboxContextInput {
                         delegation: Some(deleg_ctx),
                         direct_roles: &up_roles.direct_roles,
@@ -7039,6 +7554,9 @@ impl PdpService {
                         res_conf: Some(&prepared.from_label.conf),
                         res_integ: Some(&prepared.from_label.integ),
                         res_tags: Some(&path_res_tags),
+                        scoped_targets: Some(&up_scoped.targets),
+                        scoped_channels: Some(&up_scoped.channels),
+                        scoped_pair_matched: up_scoped.pair_matched,
                         transition: Some(&prepared.transition_ctx),
                         risk: i64::from(combined),
                     })
@@ -7095,8 +7613,18 @@ impl PdpService {
         };
         let combined_risk = deleg_risk.max(taint_risk).max(admin_risk);
 
+        let effective_roles_set: BTreeSet<String> =
+            resolved_roles.effective_roles.iter().cloned().collect();
+        let scoped_proj = self.project_scoped_sets(
+            &prepared.workspace_id,
+            action,
+            &base_req_event,
+            &effective_roles_set,
+        );
         let dbox_val = build_dbox_context_value(&DboxContextInput {
-            delegation: deleg_outcome.as_ref().and_then(|o| o.delegation_ctx.as_ref()),
+            delegation: deleg_outcome
+                .as_ref()
+                .and_then(|o| o.delegation_ctx.as_ref()),
             direct_roles: &direct_roles_set,
             conf: &prepared.principal_conf,
             integ: &prepared.principal_integ,
@@ -7105,6 +7633,9 @@ impl PdpService {
             res_conf: Some(&prepared.from_label.conf),
             res_integ: Some(&prepared.from_label.integ),
             res_tags: Some(&path_res_tags),
+            scoped_targets: Some(&scoped_proj.targets),
+            scoped_channels: Some(&scoped_proj.channels),
+            scoped_pair_matched: scoped_proj.pair_matched,
             transition: Some(&prepared.transition_ctx),
             risk: i64::from(combined_risk),
         });
@@ -7130,12 +7661,7 @@ impl PdpService {
                 self.rollback_shard_or_poison(&mut shard, &policy, Some(&err))?;
                 return Err(err);
             };
-            let mut pdp_decision = if auth_resp.decision() == Decision::Allow && !deleg_hard_deny {
-                DecisionKind::Allow
-            } else {
-                DecisionKind::Deny
-            };
-            let determining_policies: Vec<String> = auth_resp
+            let mut determining_policies: Vec<String> = auth_resp
                 .diagnostics()
                 .determining()
                 .map(|r| r.id().to_string())
@@ -7145,26 +7671,48 @@ impl PdpService {
                 .errors()
                 .map(ToString::to_string)
                 .collect();
-            if deleg_hard_deny {
-                pdp_decision = DecisionKind::Deny;
-                if let Some(reason) = deleg_outcome
-                    .as_ref()
-                    .and_then(|o| o.deny_reason.as_ref())
+            let cedar_eval_error = !diag_errors.is_empty();
+            let mut pdp_decision =
+                if auth_resp.decision() == Decision::Allow && !deleg_hard_deny && !cedar_eval_error
                 {
+                    DecisionKind::Allow
+                } else {
+                    DecisionKind::Deny
+                };
+            if deleg_hard_deny {
+                if auth_resp.decision() == Decision::Allow {
+                    determining_policies.clear();
+                }
+                determining_policies.push("delegation_enforcement".to_string());
+                pdp_decision = DecisionKind::Deny;
+                if let Some(reason) = deleg_outcome.as_ref().and_then(|o| o.deny_reason.as_ref()) {
                     diag_errors.push(reason.clone());
                 }
+            } else if auth_resp.decision() == Decision::Allow && cedar_eval_error {
+                determining_policies.clear();
+                determining_policies.push("cedar_evaluation_error".to_string());
+                pdp_decision = DecisionKind::Deny;
             }
             if pdp_decision != DecisionKind::Allow {
                 if let Some(d_req) = deferred_req
-                    && let Err(api_err) =
-                        shard.commit_deferred_with_meta(&self.batch_log, self.retention, d_req, Vec::new())
+                    && let Err(api_err) = shard.commit_deferred_with_meta(
+                        &self.batch_log,
+                        self.retention,
+                        d_req,
+                        Vec::new(),
+                    )
                 {
                     self.rollback_shard_or_poison(&mut shard, &policy, Some(&api_err))?;
                     return Err(api_err);
                 }
                 (pdp_decision, determining_policies, diag_errors, None)
             } else {
-                (pdp_decision, determining_policies, diag_errors, deferred_req)
+                (
+                    pdp_decision,
+                    determining_policies,
+                    diag_errors,
+                    deferred_req,
+                )
             }
         };
 
@@ -7270,10 +7818,7 @@ impl PdpService {
                 meta_entries.extend(d_commit.take_meta_entries());
                 staged_deleg = Some(d_commit);
             }
-            let object_refs = vec![
-                commit_res.object_ref.clone(),
-                commit_res.object_id.clone(),
-            ];
+            let object_refs = vec![commit_res.object_ref.clone(), commit_res.object_id.clone()];
             let staged_completion = self
                 .completions
                 .stage_mark_approved(
@@ -7498,6 +8043,29 @@ impl PdpService {
             has_approval,
             deleg_permit.as_deref(),
             move |approver, submitter, ws, ts_ns| {
+                if let Some(target_task_id) = parse_task_endorse_target(&req.object_id) {
+                    let mut proven_ws = self.taint.task_workspaces(&target_task_id);
+                    if let Some(dm) = &self.delegation {
+                        proven_ws.extend(dm.task_workspaces(&target_task_id));
+                    }
+                    if !is_admin_caller {
+                        if proven_ws.is_empty() || proven_ws.iter().any(|w| w != ws) {
+                            return Err(ApiError::new(
+                                error_code::DECLASSIFY_FORBIDDEN,
+                                format!(
+                                    "task-level endorse denied: cannot prove task `{target_task_id}` belongs exclusively to workspace `{ws}`"
+                                ),
+                            ));
+                        }
+                    } else if !proven_ws.is_empty() && !proven_ws.contains(ws) {
+                        return Err(ApiError::new(
+                            error_code::DECLASSIFY_FORBIDDEN,
+                            format!(
+                                "task-level endorse denied: task `{target_task_id}` does not belong to workspace `{ws}`"
+                            ),
+                        ));
+                    }
+                }
                 self.taint
                     .prepare_endorse(approver, submitter, ws, req, ts_ns)
             },
@@ -7580,11 +8148,12 @@ impl PdpService {
         let eval_ts_ns = now_ns().max(self.high_water());
         if let Some(ws) = enforced_workspace {
             let admin_q = self.quarantine.is_quarantined(reviewer_id);
-            let (deleg_risk, deleg_q) = self
-                .delegation
-                .as_ref()
-                .map_or((0, false), |dm| dm.agent_risk_and_quarantine(reviewer_id, eval_ts_ns));
-            let taint_q = self.taint.is_agent_task_ttl_quarantined(reviewer_id, eval_ts_ns);
+            let (deleg_risk, deleg_q) = self.delegation.as_ref().map_or((0, false), |dm| {
+                dm.agent_risk_and_quarantine(reviewer_id, eval_ts_ns)
+            });
+            let taint_q = self
+                .taint
+                .is_agent_task_ttl_quarantined(reviewer_id, eval_ts_ns);
             if admin_q || deleg_q || taint_q {
                 return Err(ApiError::new(
                     error_code::FORBIDDEN,
@@ -7604,12 +8173,8 @@ impl PdpService {
                 ));
             }
             let classifier = self.world.classifier();
-            let resolved = resolved_roles_from_classifier(
-                &classifier,
-                reviewer_id,
-                ws,
-                caller_key_roles,
-            );
+            let resolved =
+                resolved_roles_from_classifier(&classifier, reviewer_id, ws, caller_key_roles);
             let direct_roles_set: BTreeSet<String> =
                 resolved.direct_roles.iter().cloned().collect();
             let res_tags = if existing.path.is_empty() {
@@ -7620,7 +8185,11 @@ impl PdpService {
             let res_conf: BTreeSet<String> = existing.effective_conf.iter().cloned().collect();
             let res_integ: BTreeSet<String> = existing.effective_integ.iter().cloned().collect();
             let principal_label = self.taint.principal_active_union_label(reviewer_id);
-            let taint_risk: u32 = if !principal_label.integ.is_empty() { 2 } else { 0 };
+            let taint_risk: u32 = if !principal_label.integ.is_empty() {
+                2
+            } else {
+                0
+            };
             let combined_risk = deleg_risk.max(taint_risk);
             let dbox_val = build_dbox_context_value(&DboxContextInput {
                 delegation: None,
@@ -7632,6 +8201,9 @@ impl PdpService {
                 res_conf: Some(&res_conf),
                 res_integ: Some(&res_integ),
                 res_tags: Some(&res_tags),
+                scoped_targets: None,
+                scoped_channels: None,
+                scoped_pair_matched: false,
                 transition: None,
                 risk: i64::from(combined_risk),
             });
@@ -7673,12 +8245,7 @@ impl PdpService {
                     self.rollback_shard_or_poison(&mut shard, &policy, Some(&err))?;
                     return Err(err);
                 };
-                let pdp_decision = if auth_resp.decision() == Decision::Allow {
-                    DecisionKind::Allow
-                } else {
-                    DecisionKind::Deny
-                };
-                let determining_policies: Vec<String> = auth_resp
+                let mut determining_policies: Vec<String> = auth_resp
                     .diagnostics()
                     .determining()
                     .map(|r| r.id().to_string())
@@ -7688,9 +8255,23 @@ impl PdpService {
                     .errors()
                     .map(ToString::to_string)
                     .collect();
+                let cedar_eval_error = !diag_errors.is_empty();
+                let pdp_decision = if auth_resp.decision() == Decision::Allow && !cedar_eval_error {
+                    DecisionKind::Allow
+                } else {
+                    if auth_resp.decision() == Decision::Allow && cedar_eval_error {
+                        determining_policies.clear();
+                        determining_policies.push("cedar_evaluation_error".to_string());
+                    }
+                    DecisionKind::Deny
+                };
                 if let Some(d_rev) = deferred
-                    && let Err(api_err) =
-                        shard.commit_deferred_with_meta(&self.batch_log, self.retention, d_rev, Vec::new())
+                    && let Err(api_err) = shard.commit_deferred_with_meta(
+                        &self.batch_log,
+                        self.retention,
+                        d_rev,
+                        Vec::new(),
+                    )
                 {
                     self.rollback_shard_or_poison(&mut shard, &policy, Some(&api_err))?;
                     return Err(api_err);
@@ -8074,8 +8655,9 @@ impl PdpService {
             {
                 restrictions.push(AgentRestriction {
                     source: AgentRestrictionSource::TaskTtl,
-                    reason: "agent is quarantined due to expired task TTL (close expired task to lift)"
-                        .to_string(),
+                    reason:
+                        "agent is quarantined due to expired task TTL (close expired task to lift)"
+                            .to_string(),
                     scope: None,
                     expires_at_ns: None,
                 });
@@ -8317,9 +8899,10 @@ impl PdpService {
 
     /// Exports the active augmented `.cedarschema` and pinned `.dwschema`.
     pub fn export_schema(&self) -> SchemaResponse {
+        let schemas = self.current_schemas();
         SchemaResponse {
-            action_schema: self.schemas.action_schema.clone(),
-            event_schema: self.schemas.event_schema.clone(),
+            action_schema: schemas.action_schema.clone(),
+            event_schema: schemas.event_schema.clone(),
         }
     }
 }
@@ -8497,6 +9080,57 @@ fn extract_event_input_json(event: &Event) -> serde_json::Value {
         .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()))
 }
 
+fn validate_mcp_server_name(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(ApiError::new(
+            error_code::INVALID_EVENT_PAYLOAD,
+            format!(
+                "invalid MCP server name `{trimmed}`: expected 1..=128 ASCII alphanumeric, `-`, `_`, or `.` characters"
+            ),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn event_scope_keys(
+    action: &str,
+    event: &Event,
+    mcp_ns_to_server: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut keys = Vec::with_capacity(6);
+    keys.push(action.to_string());
+    if action == ACTION_MCP_CALL {
+        if let Some(server) = event_input_str(event, "server")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            keys.push(format!("mcp:{server}"));
+            if let Some(tool) = event_input_str(event, "tool")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                keys.push(format!("mcp:{server}/{tool}"));
+            }
+        }
+    } else if let Some((server_ns, tool)) = extract_namespaced_mcp_action(event) {
+        keys.push(format!("{server_ns}::Action::{tool}"));
+        keys.push(format!("mcp:{server_ns}/{tool}"));
+        keys.push(format!("mcp:{server_ns}"));
+        if let Some(server) = mcp_ns_to_server.get(server_ns) {
+            keys.push(format!("mcp:{server}/{tool}"));
+            keys.push(format!("mcp:{server}"));
+        }
+    }
+    keys
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_security_event(
     event: Event,
     attach_dbox: bool,
@@ -8504,6 +9138,7 @@ fn build_security_event(
     taint_outcome: Option<&TaintInspectOutcome>,
     deleg_outcome: Option<&DelegationEvalOutcome>,
     res_tags: Option<&BTreeSet<String>>,
+    scoped_projection: Option<&ScopedSetProjection>,
     admin_quarantined: bool,
 ) -> Event {
     if !attach_dbox {
@@ -8540,6 +9175,9 @@ fn build_security_event(
         res_conf,
         res_integ,
         res_tags,
+        scoped_targets: scoped_projection.map(|p| &p.targets),
+        scoped_channels: scoped_projection.map(|p| &p.channels),
+        scoped_pair_matched: scoped_projection.is_some_and(|p| p.pair_matched),
         transition: None,
         risk: i64::from(combined_risk),
     });
@@ -8573,26 +9211,26 @@ fn resolve_authorizer_decision(
         .errors()
         .map(ToString::to_string)
         .collect();
+    let cedar_eval_error = !errors.is_empty();
     let hit_risk_rule = resp.decision() == Decision::Deny
         && determining_policies
             .iter()
             .any(|rule| risk_rules.contains(&rule.id));
 
-    let decision = if deleg_hard_deny {
-        if let Some(o) = deleg_outcome
-            && (resp.decision() == Decision::Allow || !o.chain_policies_ok || !o.clearance_ok)
-        {
+    let decision = if deleg_hard_deny || taint_hard_deny {
+        if resp.decision() == Decision::Allow {
+            determining_policies.clear();
+        }
+        if deleg_hard_deny {
             determining_policies.push(PolicyRuleInfo {
                 id: "delegation_enforcement".into(),
                 revision: "builtin".into(),
             });
-            if let Some(ref reason) = o.deny_reason {
+            if let Some(reason) = deleg_outcome.and_then(|o| o.deny_reason.as_ref()) {
                 errors.push(reason.clone());
             }
         }
-        DecisionKind::Deny
-    } else if taint_hard_deny {
-        if resp.decision() == Decision::Allow {
+        if taint_hard_deny {
             determining_policies.push(PolicyRuleInfo {
                 id: "task_ttl_quarantine".into(),
                 revision: "builtin".into(),
@@ -8606,11 +9244,21 @@ fn resolve_authorizer_decision(
         }
         DecisionKind::Deny
     } else if has_budget && !has_reservation {
+        if resp.decision() == Decision::Allow {
+            determining_policies.clear();
+        }
         determining_policies.push(PolicyRuleInfo {
             id: "egress_budget_reservation".into(),
             revision: "builtin".into(),
         });
         errors.push("group egress budget exceeded".into());
+        DecisionKind::Deny
+    } else if resp.decision() == Decision::Allow && cedar_eval_error {
+        determining_policies.clear();
+        determining_policies.push(PolicyRuleInfo {
+            id: "cedar_evaluation_error".into(),
+            revision: "builtin".into(),
+        });
         DecisionKind::Deny
     } else if resp.decision() == Decision::Allow {
         DecisionKind::Allow
@@ -8761,10 +9409,7 @@ fn fs_completion_path(
     }
 }
 
-fn fs_move_source_path(
-    event: &Event,
-    envelope: Option<&RequestEnvelope>,
-) -> Option<String> {
+fn fs_move_source_path(event: &Event, envelope: Option<&RequestEnvelope>) -> Option<String> {
     envelope
         .and_then(|e| e.move_src.as_deref())
         .or_else(|| event_input_str(event, "src_path"))
@@ -9135,7 +9780,7 @@ fn cedar_est_action_can_match_fs_read(est: &serde_json::Value) -> bool {
 }
 
 fn is_dynamic_context_attr(attr: &str) -> bool {
-    const DYNAMIC_ATTRS: [&str; 18] = [
+    const DYNAMIC_ATTRS: [&str; 21] = [
         "dbox",
         "direct_roles",
         "conf",
@@ -9149,6 +9794,9 @@ fn is_dynamic_context_attr(attr: &str) -> bool {
         "res_conf",
         "res_integ",
         "res_tags",
+        "scoped_targets",
+        "scoped_channels",
+        "scoped_pair_matched",
         "provenance_clean",
         "approval_verified",
         "delegation",
@@ -9277,10 +9925,8 @@ fn build_initial_policy_documents(
                 "duplicate policy document id `{id}`"
             )));
         }
-        let doc_compiled =
-            compile_and_shadow_validate(&item.source, schemas, retention_ns).map_err(|err| {
-                PdpError::Policy(format!("document `{id}`: {}", err.error.message))
-            })?;
+        let doc_compiled = compile_and_shadow_validate(&item.source, schemas, retention_ns)
+            .map_err(|err| PdpError::Policy(format!("document `{id}`: {}", err.error.message)))?;
         let policy_hash = dbox_proto::sha256_hex(item.source.as_bytes());
         docs.push(PersistedPolicyDocument {
             id,
@@ -11083,7 +11729,10 @@ max_bits = 8.0
         let compiled = reg_cfg.compile().expect("compile example registry");
         assert!(compiled.find_peer("agent-b.internal", Some(8443)).is_some());
         assert_eq!(
-            compiled.find_peer("agent-b.internal", Some(8443)).unwrap().agent_id,
+            compiled
+                .find_peer("agent-b.internal", Some(8443))
+                .unwrap()
+                .agent_id,
             "agent-b"
         );
         assert_eq!(
@@ -11111,6 +11760,7 @@ max_bits = 8.0
                 origin: "user-alice".to_string(),
                 origin_group: None,
                 task_id: "task-ex".to_string(),
+                parent_task_id: None,
                 to_agent: "agent-a".to_string(),
                 to_group: "g1".to_string(),
                 scopes: vec![
@@ -11257,6 +11907,9 @@ max_bits = 8.0
             res_conf: None,
             res_integ: None,
             res_tags: None,
+            scoped_targets: None,
+            scoped_channels: None,
+            scoped_pair_matched: false,
             transition: None,
             risk: 0,
         });
@@ -11367,10 +12020,8 @@ max_bits = 8.0
             egress_budget: Some(EgressBudgetConfig::new(100, 60)),
             ..PdpConfig::default()
         };
-        let sec_cfg = example_security_config(
-            Some(deleg_cfg),
-            Some(b"approval-secret-key".to_vec()),
-        );
+        let sec_cfg =
+            example_security_config(Some(deleg_cfg), Some(b"approval-secret-key".to_vec()));
 
         let service = PdpService::open_with_security(
             pdp_cfg.clone(),
@@ -11384,6 +12035,7 @@ max_bits = 8.0
                 origin: "user-alice".to_string(),
                 origin_group: None,
                 task_id: "t-persist".to_string(),
+                parent_task_id: None,
                 to_agent: "agent-a".to_string(),
                 to_group: "g1".to_string(),
                 scopes: vec![
@@ -11563,10 +12215,7 @@ max_bits = 8.0
                 ..PdpConfig::default()
             },
             RuntimeOptions::default(),
-            example_security_config(
-                Some(deleg_cfg),
-                Some(b"audit-approval-secret-key".to_vec()),
-            ),
+            example_security_config(Some(deleg_cfg), Some(b"audit-approval-secret-key".to_vec())),
         )
         .expect("open example security service")
     }
@@ -11653,6 +12302,7 @@ max_bits = 8.0
                 origin: "user-alice".to_string(),
                 origin_group: None,
                 task_id: "task-1".to_string(),
+                parent_task_id: None,
                 to_agent: "agent-a".to_string(),
                 to_group: "g1".to_string(),
                 scopes: vec![
@@ -11673,6 +12323,7 @@ max_bits = 8.0
                 origin: "user-alice".to_string(),
                 origin_group: None,
                 task_id: "task-2".to_string(),
+                parent_task_id: None,
                 to_agent: "agent-a".to_string(),
                 to_group: "g1".to_string(),
                 scopes: vec![
@@ -12005,6 +12656,7 @@ max_bits = 8.0
                 origin: "user-alice".to_string(),
                 origin_group: None,
                 task_id: "task-f05-pdp".to_string(),
+                parent_task_id: None,
                 to_agent: "agent-a".to_string(),
                 to_group: "g1".to_string(),
                 scopes: vec![
@@ -12190,6 +12842,7 @@ max_bits = 8.0
                 origin: "user-alice".to_string(),
                 origin_group: None,
                 task_id: "task-ttl-mirror".to_string(),
+                parent_task_id: None,
                 to_agent: "agent-a".to_string(),
                 to_group: "g1".to_string(),
                 scopes: vec![
@@ -12241,6 +12894,7 @@ max_bits = 8.0
                 origin: "user-alice".to_string(),
                 origin_group: None,
                 task_id: "task-after-quarantine".to_string(),
+                parent_task_id: None,
                 to_agent: "agent-a".to_string(),
                 to_group: "g1".to_string(),
                 scopes: vec!["fs:read:path=~/proj/*".to_string()],
@@ -12769,6 +13423,7 @@ max_bits = 8.0
                     origin: "user-alice".to_string(),
                     origin_group: None,
                     task_id: tid.to_string(),
+                    parent_task_id: None,
                     to_agent: "agent-a".to_string(),
                     to_group: "g1".to_string(),
                     scopes: vec![
@@ -13200,9 +13855,7 @@ max_bits = 8.0
         assert_eq!(err_429.status_code(), 429);
         // Confirm IFC did NOT attach `untrusted:web` (in memory OR on disk)!
         assert!(
-            !svc_cap
-                .taint
-                .has_any_active_integrity_defect("agent-clean"),
+            !svc_cap.taint.has_any_active_integrity_defect("agent-clean"),
             "429 record rejection must leave IFC state completely unchanged"
         );
         assert!(
@@ -13330,6 +13983,7 @@ max_bits = 8.0
                 origin: "u".to_string(),
                 origin_group: None,
                 task_id: "t-p".to_string(),
+                parent_task_id: None,
                 to_agent: "a".to_string(),
                 to_group: "g1".to_string(),
                 scopes: vec!["fs:read".to_string()],
@@ -13452,6 +14106,7 @@ max_bits = 8.0
                     origin: "user-alice".to_string(),
                     origin_group: None,
                     task_id: "t-close-atomic".to_string(),
+                    parent_task_id: None,
                     to_agent: "agent-a".to_string(),
                     to_group: "g1".to_string(),
                     scopes: vec!["fs:read:path=~/proj/*".to_string()],
@@ -13489,9 +14144,7 @@ max_bits = 8.0
                 "failed close_task batch must not close delegation task"
             );
             assert!(
-                svc.taint
-                    .ensure_tasks_not_closed("t-close-atomic")
-                    .is_ok(),
+                svc.taint.ensure_tasks_not_closed("t-close-atomic").is_ok(),
                 "failed close_task batch must not close taint task"
             );
 
@@ -13503,11 +14156,7 @@ max_bits = 8.0
                     .unwrap()
                     .is_task_open("t-close-atomic", now_ns().max(svc.high_water()))
             );
-            assert!(
-                svc.taint
-                    .ensure_tasks_not_closed("t-close-atomic")
-                    .is_err()
-            );
+            assert!(svc.taint.ensure_tasks_not_closed("t-close-atomic").is_err());
 
             // 2. Atomic TTL quarantine: failed `set_meta_batch` leaves BOTH taint & delegation unquarantined.
             let root_q = svc
@@ -13515,6 +14164,7 @@ max_bits = 8.0
                     origin: "user-alice".to_string(),
                     origin_group: None,
                     task_id: "t-ttl-atomic".to_string(),
+                    parent_task_id: None,
                     to_agent: "agent-q".to_string(),
                     to_group: "g1".to_string(),
                     scopes: vec!["fs:read:path=~/proj/*".to_string()],
@@ -13662,6 +14312,7 @@ max_bits = 8.0
                 origin: "user-alice".to_string(),
                 origin_group: None,
                 task_id: "t-ho-1".to_string(),
+                parent_task_id: None,
                 to_agent: "agent-ob".to_string(),
                 to_group: "g1".to_string(),
                 scopes: vec!["fs:read:path=~/proj/**".to_string()],
@@ -13686,6 +14337,7 @@ max_bits = 8.0
             origin: "user-alice".to_string(),
             origin_group: None,
             task_id: "t-ho-strict".to_string(),
+            parent_task_id: None,
             to_agent: "agent-ob".to_string(),
             to_group: "g1".to_string(),
             scopes: vec!["fs:read:path=~/proj/public/*".to_string()],
@@ -13817,6 +14469,7 @@ agent_id = "peer-v6-bare"
             origin: "user-alice".to_string(),
             origin_group: None,
             task_id: task_id.to_string(),
+            parent_task_id: None,
             to_agent: "agent-a".to_string(),
             to_group: "g1".to_string(),
             scopes: vec![
@@ -13949,6 +14602,7 @@ agent_id = "peer-v6-bare"
             origin: "user-alice".to_string(),
             origin_group: None,
             task_id: task_id.to_string(),
+            parent_task_id: None,
             to_agent: "agent-a".to_string(),
             to_group: "g1".to_string(),
             scopes: vec![
@@ -14476,9 +15130,9 @@ agent_id = "peer-v6-bare"
             SecurityConfig {
                 delegation: Some(deleg_cfg),
                 registry: Some(ifc_cfg),
-                    ifc_enabled: true,
-                    legacy_sources: Vec::new(),
-                    runtime_controls: None,
+                ifc_enabled: true,
+                legacy_sources: Vec::new(),
+                runtime_controls: None,
                 approval_key: Some(b"approval-secret-key".to_vec()),
             },
         )
@@ -14489,6 +15143,7 @@ agent_id = "peer-v6-bare"
                 origin: "user-alice".to_string(),
                 origin_group: None,
                 task_id: "t-fanout-merge".to_string(),
+                parent_task_id: None,
                 to_agent: "agent-a".to_string(),
                 to_group: "g1".to_string(),
                 scopes: vec![
@@ -14646,6 +15301,7 @@ agent_id = "peer-v6-bare"
                     origin: "user-alice".to_string(),
                     origin_group: None,
                     task_id: "t-ob".to_string(),
+                    parent_task_id: None,
                     to_agent: "agent-a".to_string(),
                     to_group: "g1".to_string(),
                     scopes: vec!["fs:read:path=~/proj/*".to_string()],
@@ -14718,6 +15374,7 @@ agent_id = "peer-v6-bare"
                     origin: "user-alice".to_string(),
                     origin_group: None,
                     task_id: "t-nt".to_string(),
+                    parent_task_id: None,
                     to_agent: "agent-a".to_string(),
                     to_group: "g1".to_string(),
                     scopes: vec!["http:request".to_string()],
@@ -15369,6 +16026,7 @@ agent_id = "peer-v6-bare"
             origin: "user-alice".to_string(),
             origin_group: None,
             task_id: task_id.to_string(),
+            parent_task_id: None,
             to_agent: "agent-a".to_string(),
             to_group: "g1".to_string(),
             scopes: vec!["fs:read:path=~/proj/*".to_string()],
@@ -15615,6 +16273,7 @@ agent_id = "peer-v6-bare"
                     origin: "user-alice".to_string(),
                     origin_group: Some("org-root".to_string()),
                     task_id: "t-open".to_string(),
+                    parent_task_id: None,
                     to_agent: "agent-b".to_string(),
                     to_group: "g2".to_string(),
                     scopes: vec!["fs:read:path=~/proj/*".to_string()],
@@ -15636,6 +16295,7 @@ agent_id = "peer-v6-bare"
                     origin: "user-alice".to_string(),
                     origin_group: None,
                     task_id: "t-closed".to_string(),
+                    parent_task_id: None,
                     to_agent: "agent-c".to_string(),
                     to_group: "g2".to_string(),
                     scopes: vec!["fs:read:path=~/proj/*".to_string()],
@@ -15900,9 +16560,9 @@ agent_id = "peer-v6-bare"
                     SecurityConfig {
                         delegation: None,
                         registry: Some(ifc_cfg.clone()),
-                    ifc_enabled: true,
-                    legacy_sources: Vec::new(),
-                    runtime_controls: None,
+                        ifc_enabled: true,
+                        legacy_sources: Vec::new(),
+                        runtime_controls: None,
                         approval_key: None,
                     },
                 ) {
@@ -16267,9 +16927,9 @@ agent_id = "peer-v6-bare"
             SecurityConfig {
                 delegation: None,
                 registry: Some(ifc_cfg),
-                    ifc_enabled: true,
-                    legacy_sources: Vec::new(),
-                    runtime_controls: None,
+                ifc_enabled: true,
+                legacy_sources: Vec::new(),
+                runtime_controls: None,
                 approval_key: Some(b"f01-approval-secret-key".to_vec()),
             },
         )
@@ -16362,6 +17022,7 @@ agent_id = "peer-v6-bare"
                 origin: "user-alice".to_string(),
                 origin_group: None,
                 task_id: "task-f12".to_string(),
+                parent_task_id: None,
                 to_agent: "agent-a".to_string(),
                 to_group: "g1".to_string(),
                 scopes: vec!["http:request".to_string()],
@@ -16627,9 +17288,9 @@ when { context.input.path == "~/proj/risky.txt" };
                     b"secret-k1-0123456789".to_vec(),
                 )),
                 registry: None,
-                    ifc_enabled: false,
-                    legacy_sources: Vec::new(),
-                    runtime_controls: None,
+                ifc_enabled: false,
+                legacy_sources: Vec::new(),
+                runtime_controls: None,
                 approval_key: None,
             },
         )
@@ -16726,6 +17387,7 @@ permit (principal, action == Box::Action::"http:request", resource);
                     origin: "user-alice".to_string(),
                     origin_group: None,
                     task_id: "task-p104".to_string(),
+                    parent_task_id: None,
                     to_agent: "agent-a".to_string(),
                     to_group: "g1".to_string(),
                     scopes: vec!["http:request".to_string()],
@@ -16820,6 +17482,7 @@ permit (principal, action == Box::Action::"http:request", resource);
                 origin: "user-alice".to_string(),
                 origin_group: None,
                 task_id: task_id.to_string(),
+                parent_task_id: None,
                 to_agent: "agent-a".to_string(),
                 to_group: "g1".to_string(),
                 scopes: vec!["http:request".to_string()],
@@ -17260,9 +17923,9 @@ when { context.input.path == "~/proj/risky.txt" };
                             b"secret-k1-0123456789".to_vec(),
                         )),
                         registry: None,
-                    ifc_enabled: false,
-                    legacy_sources: Vec::new(),
-                    runtime_controls: None,
+                        ifc_enabled: false,
+                        legacy_sources: Vec::new(),
+                        runtime_controls: None,
                         approval_key: None,
                     },
                 )
@@ -18204,9 +18867,9 @@ when { context.input.path == "~/proj/risky.txt" };
             SecurityConfig {
                 delegation: None,
                 registry: Some(ifc_cfg),
-                    ifc_enabled: true,
-                    legacy_sources: Vec::new(),
-                    runtime_controls: None,
+                ifc_enabled: true,
+                legacy_sources: Vec::new(),
+                runtime_controls: None,
                 approval_key: None,
             },
         )
@@ -18318,9 +18981,9 @@ when { context.input.path == "~/proj/risky.txt" };
             SecurityConfig {
                 delegation: None,
                 registry: Some(ifc_cfg),
-                    ifc_enabled: true,
-                    legacy_sources: Vec::new(),
-                    runtime_controls: None,
+                ifc_enabled: true,
+                legacy_sources: Vec::new(),
+                runtime_controls: None,
                 approval_key: None,
             },
         )
@@ -18881,6 +19544,7 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
             LayeredBootstrapConfig {
                 initial_documents: Some(initial_documents),
                 roles_config: None,
+                initial_mcp_schemas: None,
             },
         )
         .unwrap();
@@ -19161,9 +19825,7 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
         // In `ws-code`, `agent-1` has `coder` -> allows shell:exec.
         let shell_code = svc
             .decide(DecideRequest::new(shell_exec_event_json(
-                "agent-1",
-                "ws-code",
-                "s-code-1",
+                "agent-1", "ws-code", "s-code-1",
             )))
             .unwrap();
         assert_eq!(shell_code.decision, DecisionKind::Allow);
@@ -19173,11 +19835,7 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
         let token_roles = vec!["readonly".to_string()];
         let narrowed = svc
             .decide_as_with_caller_options(
-                DecideRequest::new(shell_exec_event_json(
-                    "agent-1",
-                    "ws-code",
-                    "s-code-narrow",
-                )),
+                DecideRequest::new(shell_exec_event_json("agent-1", "ws-code", "s-code-narrow")),
                 Some(&NodeIdentity::new("agent-1", "ws-code")),
                 true,
                 false,
@@ -19188,15 +19846,18 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
 
         // Anti-spoofing: caller-supplied `event.entities` or `event.parents` must be rejected on BOTH decide and record.
         let spoofed_parents = event_to_json(
-            &event_from_json(&shell_exec_event_json("agent-unpriv", "ws-other", "spoof-1"), 0)
-                .unwrap()
-                .into_builder()
-                .parents_for(
-                    dbox_proto::PRINCIPAL_TYPE,
-                    "agent-unpriv",
-                    [(dbox_proto::ROLE_TYPE, "coder")],
-                )
-                .build(),
+            &event_from_json(
+                &shell_exec_event_json("agent-unpriv", "ws-other", "spoof-1"),
+                0,
+            )
+            .unwrap()
+            .into_builder()
+            .parents_for(
+                dbox_proto::PRINCIPAL_TYPE,
+                "agent-unpriv",
+                [(dbox_proto::ROLE_TYPE, "coder")],
+            )
+            .build(),
         );
         let spoof_err = svc
             .decide(DecideRequest::new(spoofed_parents))
@@ -19239,7 +19900,11 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
             .expect("audit record present");
         assert_eq!(
             full_rec.roles,
-            vec!["coder".to_string(), "readonly".to_string(), "reviewer".to_string()]
+            vec![
+                "coder".to_string(),
+                "readonly".to_string(),
+                "reviewer".to_string()
+            ]
         );
 
         let agents = svc
@@ -19255,7 +19920,11 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
             .expect("agent-1 registered");
         assert_eq!(
             a1.roles,
-            vec!["coder".to_string(), "readonly".to_string(), "reviewer".to_string()]
+            vec![
+                "coder".to_string(),
+                "readonly".to_string(),
+                "reviewer".to_string()
+            ]
         );
     }
 
@@ -19579,7 +20248,7 @@ when { context has dbox && context.dbox has res_tags && context.dbox.res_tags.co
 
     #[test]
     fn ro_runtime_cacheable_disabled_for_quoted_res_tags_and_invalidated_by_ifc_resource_group_bump()
-    {
+     {
         let ro_cfg = RoRuntimeCacheConfig {
             prefixes: vec!["/usr/lib/".to_string()],
         };
@@ -19627,9 +20296,13 @@ when { context has dbox && context.dbox has "res_tags" && context.dbox["res_tags
 permit (principal, action == Box::Action::"fs:read", resource);
 "#;
         let schemas = load_box_schemas().unwrap();
-        let comment_compiled = compile_and_shadow_validate(comment_only_policy, &schemas, 3600).unwrap();
-        let quoted_compiled = compile_and_shadow_validate(quoted_has_policy, &schemas, 3600).unwrap();
-        assert!(!policy_references_dynamic_context(&comment_compiled.lowered));
+        let comment_compiled =
+            compile_and_shadow_validate(comment_only_policy, &schemas, 3600).unwrap();
+        let quoted_compiled =
+            compile_and_shadow_validate(quoted_has_policy, &schemas, 3600).unwrap();
+        assert!(!policy_references_dynamic_context(
+            &comment_compiled.lowered
+        ));
         assert!(policy_references_dynamic_context(&quoted_compiled.lowered));
 
         // 2. Under IFC, adding/deleting ANY dynamic resource group / Registry resource
@@ -19774,7 +20447,10 @@ when temporal {
 };
 "#;
         let mut keys = BTreeMap::new();
-        keys.insert("k1".to_string(), b"test-delegation-secret-key-0123456789".to_vec());
+        keys.insert(
+            "k1".to_string(),
+            b"test-delegation-secret-key-0123456789".to_vec(),
+        );
         let deleg_cfg = DelegationConfig {
             active_kid: "k1".to_string(),
             keys,
@@ -19789,9 +20465,9 @@ when temporal {
             SecurityConfig {
                 delegation: Some(deleg_cfg),
                 registry: None,
-                    ifc_enabled: false,
-                    legacy_sources: Vec::new(),
-                    runtime_controls: None,
+                ifc_enabled: false,
+                legacy_sources: Vec::new(),
+                runtime_controls: None,
                 approval_key: None,
             },
         )
@@ -19835,6 +20511,7 @@ when temporal {
                 origin: "user-origin".to_string(),
                 origin_group: Some("g1".to_string()),
                 task_id: "task-up-roles".to_string(),
+                parent_task_id: None,
                 to_agent: "agent-a".to_string(),
                 to_group: "g1".to_string(),
                 scopes: vec!["agent:handoff".to_string(), "fs:read".to_string()],
@@ -19975,6 +20652,7 @@ when temporal {
             LayeredBootstrapConfig {
                 initial_documents: None,
                 roles_config: Some(bad_bootstrap),
+                initial_mcp_schemas: None,
             },
         );
         assert!(
@@ -19999,7 +20677,8 @@ when temporal {
     #[test]
     fn deploy_policy_pack_and_registry_validate_and_enforce_positive_contains_all() {
         const DEPLOY_REGISTRY: &str = include_str!("../../../deploy/dbox-server/registry.toml");
-        const STANDALONE_POLICY_SINGLE: &str = include_str!("../../../examples/standalone-policy.dw");
+        const STANDALONE_POLICY_SINGLE: &str =
+            include_str!("../../../examples/standalone-policy.dw");
         const DEPLOY_DOCS: &[(&str, dbox_proto::PolicyLayer, &str)] = &[
             (
                 "00-global-guardrails",
@@ -20097,6 +20776,7 @@ when temporal {
             LayeredBootstrapConfig {
                 initial_documents: Some(initial_documents),
                 roles_config: None,
+                initial_mcp_schemas: None,
             },
         )
         .expect("layered deploy policy pack must compile and validate cleanly");
@@ -20199,7 +20879,7 @@ when temporal {
 
     #[test]
     fn internal_pdp_declassify_and_endorse_enforce_direct_roles_key_attenuation_invariants_and_approval_bindings()
-    {
+     {
         let reg = parse_registry_config_toml(
             r#"
 [roles]
@@ -20461,7 +21141,10 @@ when {
                 },
             )
             .expect_err("endorse approval must not work for declassify");
-        assert_eq!(err_wrong_action.error.code, error_code::DECLASSIFY_FORBIDDEN);
+        assert_eq!(
+            err_wrong_action.error.code,
+            error_code::DECLASSIFY_FORBIDDEN
+        );
 
         let ws2_appr = svc
             .issue_approval(IssueApprovalRequest {
@@ -20882,7 +21565,11 @@ when {
         let t_msg = rec_msg.taints.as_ref().unwrap();
         assert!(t_msg.payload_conf_classes.is_empty());
         assert!(t_msg.conf_classes.contains(&"secret:env".to_string()));
-        assert!(t_msg.payload_integ_classes.contains(&"untrusted:mcp".to_string()));
+        assert!(
+            t_msg
+                .payload_integ_classes
+                .contains(&"untrusted:mcp".to_string())
+        );
 
         // Same digest on `http:request` MUST STILL DENY (payload_* defaults to principal taint on HTTP).
         let http_with_sha = svc
@@ -21006,6 +21693,7 @@ when {
             LayeredBootstrapConfig {
                 initial_documents: Some(vec![doc_v0]),
                 roles_config: None,
+                initial_mcp_schemas: None,
             },
         )
         .unwrap();
@@ -21193,7 +21881,11 @@ when { context has dbox && context.dbox has res_tags && context.dbox.res_tags.co
         assert_eq!(b_after.policy_hash, b0.policy_hash);
         assert_eq!(b_after.documents.len(), 1);
         assert!(
-            !b_after.registry.resources.iter().any(|r| r.id == "temp-res"),
+            !b_after
+                .registry
+                .resources
+                .iter()
+                .any(|r| r.id == "temp-res"),
             "rollback must restore historical Registry"
         );
 
@@ -21277,7 +21969,7 @@ when { context has dbox && context.dbox has res_tags && context.dbox.res_tags.co
 
     #[test]
     fn multi_workspace_agent_registry_structured_restrictions_and_separate_quarantine_vs_risk_reset()
-    {
+     {
         let policy = r#"
 @id("allow_fs")
 permit (principal, action == Box::Action::"fs:read", resource);
@@ -21559,10 +22251,19 @@ when {
             KIND_RESPONSE,
             "w-untrusted",
             &[
-                ("path", Value::String("/workspace/untrusted-out/a.txt".to_string())),
-                ("operation", entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content")),
+                (
+                    "path",
+                    Value::String("/workspace/untrusted-out/a.txt".to_string()),
+                ),
+                (
+                    "operation",
+                    entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content"),
+                ),
             ],
-            Some(&[("result", entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"))]),
+            Some(&[(
+                "result",
+                entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"),
+            )]),
         );
         svc.record_with_envelope(
             write_ev,
@@ -21606,7 +22307,10 @@ when {
                     object_version: Some(obj_ver),
                     workspace_id: Some("ws-1".to_string()),
                     content_sha256: out_sha.clone(),
-                    from_label: TaintLabel::from_tags(["secret:env:prod"], std::iter::empty::<&str>()),
+                    from_label: TaintLabel::from_tags(
+                        ["secret:env:prod"],
+                        std::iter::empty::<&str>(),
+                    ),
                     to_label: TaintLabel::empty(),
                     requester: "coder".to_string(),
                     reason: "try-strip-integ".to_string(),
@@ -21656,7 +22360,13 @@ when {
 
         // Deliverer reading the declassified file stays clean of secret:env BUT inherits untrusted:web!
         svc.decide(DecideRequest::with_envelope(
-            fs_read_event_json("deliverer", "ws-1", KIND_REQUEST, "d-read-1", "/workspace/untrusted-out/a.txt"),
+            fs_read_event_json(
+                "deliverer",
+                "ws-1",
+                KIND_REQUEST,
+                "d-read-1",
+                "/workspace/untrusted-out/a.txt",
+            ),
             RequestEnvelope {
                 file_meta: Some(meta),
                 file_content_sha256: Some(out_sha.clone()),
@@ -21704,7 +22414,10 @@ when {
                     object_version: Some(0),
                     workspace_id: Some("ws-1".to_string()),
                     content_sha256: untracked_sha.clone(),
-                    from_label: TaintLabel::from_tags(["secret:env:prod"], std::iter::empty::<&str>()),
+                    from_label: TaintLabel::from_tags(
+                        ["secret:env:prod"],
+                        std::iter::empty::<&str>(),
+                    ),
                     to_label: TaintLabel::empty(),
                     requester: "coder".to_string(),
                     reason: "fabricated-from".to_string(),
@@ -21959,10 +22672,19 @@ when temporal {
             KIND_RESPONSE,
             "w-mig",
             &[
-                ("path", Value::String("/workspace/migrations/001.sql".to_string())),
-                ("operation", entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content")),
+                (
+                    "path",
+                    Value::String("/workspace/migrations/001.sql".to_string()),
+                ),
+                (
+                    "operation",
+                    entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content"),
+                ),
             ],
-            Some(&[("result", entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"))]),
+            Some(&[(
+                "result",
+                entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"),
+            )]),
         );
         svc_tx
             .record_with_envelope(
@@ -22009,10 +22731,19 @@ when temporal {
             KIND_RESPONSE,
             "w-out",
             &[
-                ("path", Value::String("/workspace/outbox/ok.txt".to_string())),
-                ("operation", entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content")),
+                (
+                    "path",
+                    Value::String("/workspace/outbox/ok.txt".to_string()),
+                ),
+                (
+                    "operation",
+                    entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content"),
+                ),
             ],
-            Some(&[("result", entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"))]),
+            Some(&[(
+                "result",
+                entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"),
+            )]),
         );
         svc_tx
             .record_with_envelope(
@@ -22126,10 +22857,19 @@ permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", B
             KIND_RESPONSE,
             "req-two-phase",
             &[
-                ("path", Value::String("/workspace/outbox/two.txt".to_string())),
-                ("operation", entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content")),
+                (
+                    "path",
+                    Value::String("/workspace/outbox/two.txt".to_string()),
+                ),
+                (
+                    "operation",
+                    entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content"),
+                ),
             ],
-            Some(&[("result", entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "descriptor_issued"))]),
+            Some(&[(
+                "result",
+                entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "descriptor_issued"),
+            )]),
         );
         svc.record_with_envelope(
             phase1,
@@ -22150,10 +22890,19 @@ permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", B
             KIND_RESPONSE,
             "req-bad-sha",
             &[
-                ("path", Value::String("/workspace/outbox/badsha.txt".to_string())),
-                ("operation", entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content")),
+                (
+                    "path",
+                    Value::String("/workspace/outbox/badsha.txt".to_string()),
+                ),
+                (
+                    "operation",
+                    entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content"),
+                ),
             ],
-            Some(&[("result", entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"))]),
+            Some(&[(
+                "result",
+                entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"),
+            )]),
         );
         svc.record_with_envelope(
             phase_bad_sha,
@@ -22191,10 +22940,19 @@ permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", B
             KIND_RESPONSE,
             "req-two-phase",
             &[
-                ("path", Value::String("/workspace/outbox/two.txt".to_string())),
-                ("operation", entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content")),
+                (
+                    "path",
+                    Value::String("/workspace/outbox/two.txt".to_string()),
+                ),
+                (
+                    "operation",
+                    entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content"),
+                ),
             ],
-            Some(&[("result", entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"))]),
+            Some(&[(
+                "result",
+                entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"),
+            )]),
         );
         svc.record_with_envelope(
             phase2,
@@ -22224,8 +22982,14 @@ permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", B
                 KIND_REQUEST,
                 "req-del-two",
                 &[
-                    ("path", Value::String("/workspace/outbox/two.txt".to_string())),
-                    ("operation", entity_value(dbox_proto::FS_DELETE_OPERATION_TYPE, "remove_file")),
+                    (
+                        "path",
+                        Value::String("/workspace/outbox/two.txt".to_string()),
+                    ),
+                    (
+                        "operation",
+                        entity_value(dbox_proto::FS_DELETE_OPERATION_TYPE, "remove_file"),
+                    ),
                 ],
                 None,
             )),
@@ -22242,10 +23006,19 @@ permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", B
                 KIND_RESPONSE,
                 "req-del-two",
                 &[
-                    ("path", Value::String("/workspace/outbox/two.txt".to_string())),
-                    ("operation", entity_value(dbox_proto::FS_DELETE_OPERATION_TYPE, "remove_file")),
+                    (
+                        "path",
+                        Value::String("/workspace/outbox/two.txt".to_string()),
+                    ),
+                    (
+                        "operation",
+                        entity_value(dbox_proto::FS_DELETE_OPERATION_TYPE, "remove_file"),
+                    ),
                 ],
-                Some(&[("result", entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"))]),
+                Some(&[(
+                    "result",
+                    entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"),
+                )]),
             ),
             Some(&RequestEnvelope {
                 file_meta: Some(meta),
@@ -22407,7 +23180,10 @@ permit (principal, action == Box::Action::"fs:write", resource);
                 roles: Vec::new(),
             })
             .unwrap();
-        assert!(!tok_resp.ambient, "ambient=false must force require_delegation even if require_delegation=Some(false)");
+        assert!(
+            !tok_resp.ambient,
+            "ambient=false must force require_delegation even if require_delegation=Some(false)"
+        );
 
         // 2. Uniform require_delegation even after active obligation exists + permitless /v1/record rejected!
         let root = svc
@@ -22415,6 +23191,7 @@ permit (principal, action == Box::Action::"fs:write", resource);
                 origin: "user-root".to_string(),
                 origin_group: None,
                 task_id: "task-strict-1".to_string(),
+                parent_task_id: None,
                 to_agent: "agent-strict".to_string(),
                 to_group: "ws-1".to_string(),
                 scopes: vec!["fs:read".to_string(), "fs:write".to_string()],
@@ -22429,7 +23206,13 @@ permit (principal, action == Box::Action::"fs:write", resource);
             .unwrap();
         let ok_dec = svc
             .decide(DecideRequest::with_envelope(
-                fs_read_event_json("agent-strict", "ws-1", KIND_REQUEST, "s1", "/workspace/ok.txt"),
+                fs_read_event_json(
+                    "agent-strict",
+                    "ws-1",
+                    KIND_REQUEST,
+                    "s1",
+                    "/workspace/ok.txt",
+                ),
                 RequestEnvelope {
                     delegation_permit: Some(root.token.clone()),
                     ..Default::default()
@@ -22446,7 +23229,9 @@ permit (principal, action == Box::Action::"fs:write", resource);
                 "s2",
                 "/workspace/ok.txt",
             )))
-            .expect_err("require_delegation agent with active obligation must still present permit");
+            .expect_err(
+                "require_delegation agent with active obligation must still present permit",
+            );
         assert_eq!(no_tok_dec.error.code, error_code::DELEGATION_INVALID);
         let no_tok_rec = svc
             .record(RecordRequest::new(event_to_json(&build_event(
@@ -22466,7 +23251,13 @@ permit (principal, action == Box::Action::"fs:write", resource);
             .fetch_add(10 * NANOS_PER_SEC, Ordering::Relaxed);
         let ttl_deny = svc
             .decide(DecideRequest::with_envelope(
-                fs_read_event_json("agent-strict", "ws-1", KIND_REQUEST, "s4", "/workspace/ok.txt"),
+                fs_read_event_json(
+                    "agent-strict",
+                    "ws-1",
+                    KIND_REQUEST,
+                    "s4",
+                    "/workspace/ok.txt",
+                ),
                 RequestEnvelope {
                     delegation_permit: Some(root.token),
                     ..Default::default()
@@ -22819,7 +23610,9 @@ when {
                     delegation_permit: None,
                 },
             )
-            .expect("tracked clean outbox env inode must expose both secret:env:prod and res:outbox");
+            .expect(
+                "tracked clean outbox env inode must expose both secret:env:prod and res:outbox",
+            );
         assert!(declass_ok.version > outbox_comp.object_version);
 
         // Subsequent fs:read of the declassified digest must leave reader clean.
@@ -22923,7 +23716,9 @@ when {
                     delegation_permit: None,
                 },
             )
-            .expect_err("tracked migration inode must enforce res:migrations and static multi-label bounds");
+            .expect_err(
+                "tracked migration inode must enforce res:migrations and static multi-label bounds",
+            );
         assert_eq!(mig_err.error.code, error_code::DECLASSIFY_FORBIDDEN);
     }
 
@@ -23070,7 +23865,9 @@ when {
                 "worker-pool-1",
                 None,
             )
-            .expect_err("wildcard fallback agent must not gain direct_roles on operation:review_status");
+            .expect_err(
+                "wildcard fallback agent must not gain direct_roles on operation:review_status",
+            );
         assert_eq!(wildcard_err.error.code, error_code::FORBIDDEN);
 
         // 2. Exact agent `integrity-auditor` (no "redactor"/"reviewer" substring!) succeeds via `.dw`.
@@ -23205,7 +24002,10 @@ permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", B
                 KIND_RESPONSE,
                 "w-keep",
                 &[
-                    ("path", Value::String("/workspace/outbox/keep.txt".to_string())),
+                    (
+                        "path",
+                        Value::String("/workspace/outbox/keep.txt".to_string()),
+                    ),
                     (
                         "operation",
                         entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content"),
@@ -23230,7 +24030,12 @@ permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", B
         for (req_id, kind, op, result) in [
             ("w-err", dbox_proto::KIND_ERROR, "write_content", None),
             ("w-dir", KIND_RESPONSE, "create_dir", Some("completed")),
-            ("w-chmod", KIND_RESPONSE, "set_permissions", Some("completed")),
+            (
+                "w-chmod",
+                KIND_RESPONSE,
+                "set_permissions",
+                Some("completed"),
+            ),
             ("w-sym", KIND_RESPONSE, "symlink", Some("completed")),
         ] {
             let out_fields: Option<Vec<(&str, Value)>> = result.map(|r| {
@@ -23246,7 +24051,10 @@ permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", B
                     kind,
                     req_id,
                     &[
-                        ("path", Value::String("/workspace/outbox/keep.txt".to_string())),
+                        (
+                            "path",
+                            Value::String("/workspace/outbox/keep.txt".to_string()),
+                        ),
                         (
                             "operation",
                             entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, op),
@@ -23285,7 +24093,10 @@ permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", B
                     KIND_REQUEST,
                     req_id,
                     &[
-                        ("path", Value::String("/workspace/outbox/keep.txt".to_string())),
+                        (
+                            "path",
+                            Value::String("/workspace/outbox/keep.txt".to_string()),
+                        ),
                         (
                             "operation",
                             entity_value(dbox_proto::FS_DELETE_OPERATION_TYPE, "remove_file"),
@@ -23312,7 +24123,10 @@ permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", B
                     kind,
                     req_id,
                     &[
-                        ("path", Value::String("/workspace/outbox/keep.txt".to_string())),
+                        (
+                            "path",
+                            Value::String("/workspace/outbox/keep.txt".to_string()),
+                        ),
                         (
                             "operation",
                             entity_value(dbox_proto::FS_DELETE_OPERATION_TYPE, "remove_file"),
@@ -23418,7 +24232,10 @@ when {
                 ttl_secs: 60,
             })
             .expect_err("missing approval key must fail with APPROVAL_KEY_NOT_CONFIGURED");
-        assert_eq!(nokey_err.error.code, error_code::APPROVAL_KEY_NOT_CONFIGURED);
+        assert_eq!(
+            nokey_err.error.code,
+            error_code::APPROVAL_KEY_NOT_CONFIGURED
+        );
         assert_eq!(nokey_err.status_code(), 503);
         assert!(nokey_err.error.message.contains("GRIMSEL_APPROVAL_KEY"));
 
@@ -23840,6 +24657,7 @@ when {
                     origin: "origin-bad".to_string(),
                     origin_group: None,
                     task_id: "t-qsync".to_string(),
+                    parent_task_id: None,
                     to_agent: "worker-clean".to_string(),
                     to_group: "ws-1".to_string(),
                     scopes: vec!["fs:read:path=/workspace/*".to_string()],
@@ -23963,7 +24781,10 @@ tags = ["secret:env:prod"]
                         KIND_RESPONSE,
                         req_id,
                         &[
-                            ("path", Value::String("/workspace/outbox/report.md".to_string())),
+                            (
+                                "path",
+                                Value::String("/workspace/outbox/report.md".to_string()),
+                            ),
                             (
                                 "operation",
                                 entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content"),
@@ -24087,6 +24908,7 @@ when {
                 origin: "origin-a".to_string(),
                 origin_group: None,
                 task_id: "t-clr-ok".to_string(),
+                parent_task_id: None,
                 to_agent: "coder".to_string(),
                 to_group: "ws-1".to_string(),
                 scopes: vec!["fs:read:path=/workspace/*".to_string()],
@@ -24104,6 +24926,7 @@ when {
                 origin: "origin-a".to_string(),
                 origin_group: None,
                 task_id: "t-clr-no".to_string(),
+                parent_task_id: None,
                 to_agent: "coder-no-clr".to_string(),
                 to_group: "ws-1".to_string(),
                 scopes: vec!["fs:read:path=/workspace/*".to_string()],
@@ -24190,7 +25013,9 @@ when {
                     delegation_permit: None,
                 },
             )
-            .expect_err("second declassify must see prior taint:declassify::request in temporal history");
+            .expect_err(
+                "second declassify must see prior taint:declassify::request in temporal history",
+            );
         assert_eq!(second_err.error.code, error_code::DECLASSIFY_FORBIDDEN);
 
         // replay_diff covers historical taint:declassify::request events cleanly.
@@ -24340,7 +25165,10 @@ when {
             )
             .unwrap();
         assert_eq!(q_clean.completions.len(), 1);
-        assert_eq!(q_clean.completions[0].review_status, FileReviewStatus::Clean);
+        assert_eq!(
+            q_clean.completions[0].review_status,
+            FileReviewStatus::Clean
+        );
         assert_eq!(q_clean.ready_count, Some(0));
 
         // 2. Integrity-only tainted write (empty conf, non-empty integ) MUST stay `Ready`
@@ -24709,6 +25537,7 @@ when {
                 origin: "origin-lead".to_string(),
                 origin_group: Some("ws-1".to_string()),
                 task_id: "t-parity-empty".to_string(),
+                parent_task_id: None,
                 to_agent: "worker-a".to_string(),
                 to_group: "ws-1".to_string(),
                 scopes: vec!["fs:read:path=/workspace/**".to_string()],
@@ -24754,6 +25583,7 @@ when {
                 origin: "origin-lead".to_string(),
                 origin_group: Some("ws-1".to_string()),
                 task_id: "t-parity-staging".to_string(),
+                parent_task_id: None,
                 to_agent: "worker-a".to_string(),
                 to_group: "ws-1".to_string(),
                 scopes: vec!["fs:read:path=/workspace/**".to_string()],
@@ -24809,6 +25639,7 @@ when {
                 origin: "origin-lead".to_string(),
                 origin_group: Some("ws-1".to_string()),
                 task_id: "t-parity-wild".to_string(),
+                parent_task_id: None,
                 to_agent: "worker-a".to_string(),
                 to_group: "ws-1".to_string(),
                 scopes: vec!["fs:read:path=/workspace/**".to_string()],
@@ -24866,5 +25697,2050 @@ when {
             .decision,
             DecisionKind::Deny
         );
+    }
+
+    #[test]
+    fn dynamic_mcp_schema_hot_reload_persistence_and_per_tool_taint_delegation_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mcp_schema_hot_reload.redb");
+        let reg = RegistryConfig::from_toml_str(
+            r#"
+[[resources]]
+id = "orders-create"
+match = ["mcp:orders-mcp/create_order"]
+tags = ["secret:orders:tier1", "untrusted:external"]
+"#,
+        )
+        .expect("parse registry");
+
+        let orders_schema = r#"
+namespace orders_mcp {
+  type CreateOrderInput = {
+    order_id: String,
+    amount: Long
+  };
+  action "create_order" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: {
+      input: CreateOrderInput
+    }
+  };
+}
+"#;
+        let notify_schema = r#"
+namespace notify_mcp {
+  type SendAlertInput = {
+    target: String,
+    channel: String
+  };
+  action "send_alert" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: {
+      input: SendAlertInput
+    }
+  };
+}
+"#;
+
+        let open_svc = || {
+            PdpService::open_with_security(
+                PdpConfig {
+                    db_path: Some(db_path.clone()),
+                    initial_policy: Some(
+                        r#"@id("base_allow_read") permit (principal, action == Box::Action::"fs:read", resource);"#
+                            .to_string(),
+                    ),
+                    ..PdpConfig::default()
+                },
+                RuntimeOptions::default(),
+                SecurityConfig {
+                    delegation: Some(DelegationConfig::with_key(
+                        "k1",
+                        b"mcp-schema-test-key-0123456789".to_vec(),
+                    )),
+                    registry: Some(reg.clone()),
+                    ifc_enabled: true,
+                    ..SecurityConfig::default()
+                },
+            )
+            .expect("open service")
+        };
+
+        let svc = open_svc();
+        let base_bundle = svc.verification_bundle();
+        let put_orders = svc
+            .put_mcp_schema(
+                "orders-mcp",
+                PutMcpSchemaRequest {
+                    namespace: None,
+                    schema_cedar: orders_schema.to_string(),
+                    expected_generation: Some(0),
+                },
+            )
+            .expect("register orders-mcp schema");
+        assert_eq!(put_orders.server, "orders-mcp");
+        assert_eq!(put_orders.namespace, "orders_mcp");
+        assert_ne!(put_orders.schema_hash, base_bundle.schema_hash);
+        assert_ne!(put_orders.model_hash, base_bundle.model_hash);
+
+        let put_notify = svc
+            .put_mcp_schema(
+                "notify-mcp",
+                PutMcpSchemaRequest {
+                    namespace: None,
+                    schema_cedar: notify_schema.to_string(),
+                    expected_generation: Some(put_orders.generation),
+                },
+            )
+            .expect("register notify-mcp schema");
+        assert_eq!(put_notify.namespace, "notify_mcp");
+
+        let listed = svc.list_mcp_schemas();
+        assert_eq!(listed.schemas.len(), 2);
+        let bundle = svc.verification_bundle();
+        assert_eq!(bundle.schema_hash, put_notify.schema_hash);
+        assert!(bundle.schema_cedar.contains("namespace orders_mcp"));
+        assert!(bundle.schema_cedar.contains("namespace notify_mcp"));
+        assert!(bundle.schema_cedar.contains("output?: Box::McpCallOutput"));
+
+        // Install a policy using typed per-tool MCP actions and temporal McpCallOutput.
+        let policy = r#"
+@id("allow_small_orders")
+permit (principal, action == orders_mcp::Action::"create_order", resource)
+when {
+    context.input.amount <= 1000
+};
+
+@id("allow_notify")
+permit (principal, action == notify_mcp::Action::"send_alert", resource);
+
+@id("require_order_ok_before_notify")
+forbid (principal, action == notify_mcp::Action::"send_alert", resource)
+when temporal {
+    !(formerly within 60s orders_mcp::Action::"create_order"::response{ output.outcome: "ok" })
+};
+"#;
+        svc.put_policies(policy.to_string())
+            .expect("install per-tool MCP policy");
+
+        let root = svc
+            .issue_delegation_root(IssueDelegationRequest {
+                origin: "alice".to_string(),
+                origin_group: None,
+                task_id: "task-orders-1".to_string(),
+                parent_task_id: None,
+                to_agent: "agent-orders".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![
+                    "mcp:call:server=orders-mcp,method=tools/call,tool=create_order".to_string(),
+                    "mcp:call:server=notify-mcp,method=tools/call,tool=send_alert".to_string(),
+                ],
+                max_hops: 2,
+                max_fanout: 2,
+                max_total: 4,
+                ttl_secs: 600,
+                redelegate: false,
+                cross_group_allowed: false,
+                clearance: vec!["secret:orders:*".to_string()],
+            })
+            .expect("issue delegation root");
+
+        let env = RequestEnvelope {
+            delegation_permit: Some(root.delegation_permit.clone()),
+            task_id: Some("task-orders-1".to_string()),
+            ..Default::default()
+        };
+
+        let mut small_input = BTreeMap::new();
+        small_input.insert("order_id".to_string(), Value::String("ord-1".to_string()));
+        small_input.insert("amount".to_string(), Value::Int(500));
+        let small_ev = dbox_proto::build_namespaced_event(
+            &NodeIdentity::new("agent-orders", "acme"),
+            &["orders_mcp", "Action"],
+            "create_order",
+            KIND_REQUEST,
+            "req-ord-1",
+            Value::Object(small_input.clone()),
+            None,
+        );
+        let allow_small = svc
+            .decide_with_envelope(small_ev, Some(&env), None)
+            .expect("decide small order");
+        assert_eq!(allow_small.decision, DecisionKind::Allow);
+
+        let mut large_input = BTreeMap::new();
+        large_input.insert("order_id".to_string(), Value::String("ord-2".to_string()));
+        large_input.insert("amount".to_string(), Value::Int(5000));
+        let large_ev = dbox_proto::build_namespaced_event(
+            &NodeIdentity::new("agent-orders", "acme"),
+            &["orders_mcp", "Action"],
+            "create_order",
+            KIND_REQUEST,
+            "req-ord-2",
+            Value::Object(large_input),
+            None,
+        );
+        let deny_large = svc
+            .decide_with_envelope(large_ev, Some(&env), None)
+            .expect("decide large order");
+        assert_eq!(deny_large.decision, DecisionKind::Deny);
+
+        // Record response with McpCallOutput { outcome: "ok" } -> propagates registry taint AND
+        // satisfies temporal rule for notify_mcp::Action::"send_alert".
+        let mut out_fields = BTreeMap::new();
+        out_fields.insert("outcome".to_string(), Value::String("ok".to_string()));
+        out_fields.insert(
+            "content_sha256".to_string(),
+            Value::String(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            ),
+        );
+        let resp_ev = dbox_proto::build_namespaced_event(
+            &NodeIdentity::new("agent-orders", "acme"),
+            &["orders_mcp", "Action"],
+            "create_order",
+            KIND_RESPONSE,
+            "req-ord-1",
+            Value::Object(small_input),
+            Some(Value::Object(out_fields)),
+        );
+        svc.record_with_envelope(resp_ev, Some(&env), None)
+            .expect("record order response");
+
+        let taint_state = svc
+            .taint_state(Some("agent-orders"), Some("task-orders-1"))
+            .unwrap();
+        assert!(
+            taint_state.principals.iter().any(|p| {
+                p.label.conf.contains("secret:orders:tier1")
+                    && p.label.integ.contains("untrusted:external")
+            }),
+            "namespaced MCP response must propagate registry conf & integ labels"
+        );
+
+        let mut alert_input = BTreeMap::new();
+        alert_input.insert(
+            "target".to_string(),
+            Value::String("alice@acme.example".to_string()),
+        );
+        alert_input.insert("channel".to_string(), Value::String("email".to_string()));
+        let alert_ev = dbox_proto::build_namespaced_event(
+            &NodeIdentity::new("agent-orders", "acme"),
+            &["notify_mcp", "Action"],
+            "send_alert",
+            KIND_REQUEST,
+            "req-alert-1",
+            Value::Object(alert_input),
+            None,
+        );
+        let allow_alert = svc
+            .decide_with_envelope(alert_ev, Some(&env), None)
+            .expect("decide alert after order ok");
+        assert_eq!(
+            allow_alert.decision,
+            DecisionKind::Allow,
+            "alert_ev denied: policies={:?} errors={:?}",
+            allow_alert.determining_policies,
+            allow_alert.errors
+        );
+
+        // Deleting notify-mcp while active policy references it must fail cleanly.
+        assert!(svc.delete_mcp_schema("notify-mcp", None).is_err());
+
+        // Drop reference from policy, then delete notify-mcp cleanly.
+        svc.put_policies(
+            r#"@id("allow_small_orders") permit (principal, action == orders_mcp::Action::"create_order", resource) when { context.input.amount <= 1000 };"#
+                .to_string(),
+        )
+        .expect("update policy without notify_mcp");
+        let del = svc
+            .delete_mcp_schema("notify-mcp", None)
+            .expect("delete notify-mcp schema");
+        assert!(del.deleted);
+        assert_eq!(svc.list_mcp_schemas().schemas.len(), 1);
+
+        // Restart service from redb and confirm META_MCP_SCHEMAS persisted orders-mcp.
+        drop(svc);
+        let reopened = open_svc();
+        let reopened_list = reopened.list_mcp_schemas();
+        assert_eq!(reopened_list.schemas.len(), 1);
+        assert_eq!(reopened_list.schemas[0].server, "orders-mcp");
+        assert!(
+            reopened
+                .verification_bundle()
+                .schema_cedar
+                .contains("namespace orders_mcp")
+        );
+    }
+
+    #[test]
+    fn group_scoped_sets_enforce_fail_closed_allowlists_in_direct_and_upstream_cedar_nt() {
+        let reg = RegistryConfig::from_toml_str(
+            r#"
+[roles]
+notifier = []
+
+[[agents]]
+id = "agent-a"
+roles = ["notifier"]
+
+[[agents]]
+id = "agent-b"
+roles = ["notifier"]
+"#,
+        )
+        .expect("parse registry");
+
+        let notify_schema = r#"
+namespace notify_mcp {
+  type SendAlertInput = {
+    target: String,
+    channel: String
+  };
+  action "send_alert" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: { input: SendAlertInput }
+  };
+}
+"#;
+        let svc = PdpService::open_with_security(
+            PdpConfig {
+                db_path: None,
+                initial_policy: Some(String::new()),
+                ..PdpConfig::default()
+            },
+            RuntimeOptions::default(),
+            SecurityConfig {
+                delegation: Some(DelegationConfig::with_key(
+                    "k1",
+                    b"scoped-sets-test-key-0123456789".to_vec(),
+                )),
+                registry: Some(reg),
+                ifc_enabled: true,
+                ..SecurityConfig::default()
+            },
+        )
+        .expect("open service");
+
+        svc.put_mcp_schema(
+            "notify-mcp",
+            PutMcpSchemaRequest {
+                namespace: None,
+                schema_cedar: notify_schema.to_string(),
+                expected_generation: None,
+            },
+        )
+        .expect("put notify-mcp schema");
+
+        let policy = r#"
+@id("allow_scoped_notify")
+permit (principal in Box::Role::"notifier", action == notify_mcp::Action::"send_alert", resource)
+when {
+    context has dbox &&
+    context.dbox.scoped_targets.contains(context.input.target) &&
+    context.dbox.scoped_channels.contains(context.input.channel)
+};
+"#;
+        svc.put_policies(policy.to_string())
+            .expect("put scoped-set policy");
+
+        let make_alert = |agent: &str, group: &str, req_id: &str, target: &str, channel: &str| {
+            let mut input = BTreeMap::new();
+            input.insert("target".to_string(), Value::String(target.to_string()));
+            input.insert("channel".to_string(), Value::String(channel.to_string()));
+            dbox_proto::build_namespaced_event(
+                &NodeIdentity::new(agent, group),
+                &["notify_mcp", "Action"],
+                "send_alert",
+                KIND_REQUEST,
+                req_id,
+                Value::Object(input),
+                None,
+            )
+        };
+
+        // 1. No scoped sets registered -> fail-closed Deny.
+        let r0 = svc
+            .decide_with_envelope(
+                make_alert(
+                    "agent-a",
+                    "acme-alpha",
+                    "req-0",
+                    "alice@acme.example",
+                    "email",
+                ),
+                None,
+                None,
+            )
+            .expect("decide unregistered group");
+        assert_eq!(r0.decision, DecisionKind::Deny);
+
+        // 2. Register group scoped sets for acme-alpha + role notifier.
+        let put_resp = svc
+            .put_group_scoped_sets(
+                "acme-alpha",
+                PutGroupScopedSetsRequest {
+                    rules: vec![dbox_proto::ScopedSetRule {
+                        scope_key: "mcp:notify-mcp/send_alert".to_string(),
+                        role: Some("notifier".to_string()),
+                        targets: vec!["alice@acme.example".to_string()],
+                        channels: vec!["email".to_string()],
+                        pairs: Vec::new(),
+                        case_insensitive: false,
+                    }],
+                },
+            )
+            .expect("put group scoped sets");
+        assert_eq!(put_resp.rules.len(), 1);
+
+        // Matching target + channel -> Allow.
+        assert_eq!(
+            svc.decide_with_envelope(
+                make_alert(
+                    "agent-a",
+                    "acme-alpha",
+                    "req-1",
+                    "alice@acme.example",
+                    "email",
+                ),
+                None,
+                None,
+            )
+            .unwrap()
+            .decision,
+            DecisionKind::Allow
+        );
+        // Wrong target -> Deny.
+        assert_eq!(
+            svc.decide_with_envelope(
+                make_alert(
+                    "agent-a",
+                    "acme-alpha",
+                    "req-2",
+                    "bob@acme.example",
+                    "email",
+                ),
+                None,
+                None,
+            )
+            .unwrap()
+            .decision,
+            DecisionKind::Deny
+        );
+        // Wrong channel -> Deny.
+        assert_eq!(
+            svc.decide_with_envelope(
+                make_alert(
+                    "agent-a",
+                    "acme-alpha",
+                    "req-3",
+                    "alice@acme.example",
+                    "sms",
+                ),
+                None,
+                None,
+            )
+            .unwrap()
+            .decision,
+            DecisionKind::Deny
+        );
+        // Different group acme-beta -> isolated fail-closed Deny.
+        assert_eq!(
+            svc.decide_with_envelope(
+                make_alert(
+                    "agent-a",
+                    "acme-beta",
+                    "req-4",
+                    "alice@acme.example",
+                    "email",
+                ),
+                None,
+                None,
+            )
+            .unwrap()
+            .decision,
+            DecisionKind::Deny
+        );
+
+        // 3. Upstream Cedar_nt receives projected scoped_targets/scoped_channels.
+        let root = svc
+            .issue_delegation_root(IssueDelegationRequest {
+                origin: "agent-a".to_string(),
+                origin_group: Some("acme-alpha".to_string()),
+                task_id: "task-notify-chain".to_string(),
+                parent_task_id: None,
+                to_agent: "agent-b".to_string(),
+                to_group: "acme-alpha".to_string(),
+                scopes: vec![
+                    "mcp:call:server=notify-mcp,method=tools/call,tool=send_alert".to_string(),
+                ],
+                max_hops: 2,
+                max_fanout: 2,
+                max_total: 4,
+                ttl_secs: 600,
+                redelegate: false,
+                cross_group_allowed: false,
+                clearance: vec![],
+            })
+            .expect("issue root");
+        let env = RequestEnvelope {
+            delegation_permit: Some(root.delegation_permit),
+            task_id: Some("task-notify-chain".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.decide_with_envelope(
+                make_alert(
+                    "agent-b",
+                    "acme-alpha",
+                    "req-5",
+                    "alice@acme.example",
+                    "email",
+                ),
+                Some(&env),
+                None,
+            )
+            .unwrap()
+            .decision,
+            DecisionKind::Allow
+        );
+
+        // 4. Delete group scoped sets -> returns to fail-closed Deny.
+        let del = svc
+            .delete_group_scoped_sets("acme-alpha")
+            .expect("delete scoped sets");
+        assert!(del.deleted);
+        assert_eq!(
+            svc.decide_with_envelope(
+                make_alert(
+                    "agent-a",
+                    "acme-alpha",
+                    "req-6",
+                    "alice@acme.example",
+                    "email",
+                ),
+                None,
+                None,
+            )
+            .unwrap()
+            .decision,
+            DecisionKind::Deny
+        );
+    }
+
+    #[test]
+    fn subtask_close_merges_taint_isolates_parallel_subtasks_and_blocks_reverse_peer_obligation() {
+        let reg = RegistryConfig::from_toml_str(
+            r#"
+[[resources]]
+id = "sub-a-secret"
+match = ["fs:~/proj/a/secret.txt"]
+tags = ["secret:alpha", "untrusted:external"]
+"#,
+        )
+        .expect("parse registry");
+
+        let policy = r#"
+@id("allow_read")
+permit (principal, action == Box::Action::"fs:read", resource);
+@id("allow_msg")
+permit (principal, action == Box::Action::"agent:message", resource);
+@id("allow_http")
+permit (principal, action == Box::Action::"http:request", resource);
+"#;
+
+        let svc = PdpService::open_with_security(
+            PdpConfig {
+                db_path: None,
+                initial_policy: Some(policy.to_string()),
+                ..PdpConfig::default()
+            },
+            RuntimeOptions::default(),
+            SecurityConfig {
+                delegation: Some(DelegationConfig::with_key(
+                    "k1",
+                    b"subtask-merge-test-key-01234567".to_vec(),
+                )),
+                registry: Some(reg),
+                ifc_enabled: true,
+                ..SecurityConfig::default()
+            },
+        )
+        .expect("open service");
+
+        // Parent workflow task for coordinator + worker.
+        let parent_root = svc
+            .issue_delegation_root(IssueDelegationRequest {
+                origin: "alice".to_string(),
+                origin_group: None,
+                task_id: "task-parent".to_string(),
+                parent_task_id: None,
+                to_agent: "agent-coord".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![
+                    "fs:read:path=~/proj/**".to_string(),
+                    "http:request".to_string(),
+                    "agent:message".to_string(),
+                ],
+                max_hops: 3,
+                max_fanout: 4,
+                max_total: 8,
+                ttl_secs: 600,
+                redelegate: true,
+                cross_group_allowed: false,
+                clearance: vec!["secret:alpha".to_string()],
+            })
+            .expect("issue parent root");
+
+        // Two parallel child subtasks on agent-worker with disjoint scopes.
+        let sub_a = svc
+            .issue_delegation_root(IssueDelegationRequest {
+                origin: "agent-coord".to_string(),
+                origin_group: Some("acme".to_string()),
+                task_id: "task-sub-a".to_string(),
+                parent_task_id: Some("task-parent".to_string()),
+                to_agent: "agent-worker".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![
+                    "fs:read:path=~/proj/a/**".to_string(),
+                    "agent:message".to_string(),
+                ],
+                max_hops: 2,
+                max_fanout: 2,
+                max_total: 4,
+                ttl_secs: 600,
+                redelegate: false,
+                cross_group_allowed: false,
+                clearance: vec!["secret:alpha".to_string()],
+            })
+            .expect("issue sub-a");
+        let sub_b = svc
+            .issue_delegation_root(IssueDelegationRequest {
+                origin: "agent-coord".to_string(),
+                origin_group: Some("acme".to_string()),
+                task_id: "task-sub-b".to_string(),
+                parent_task_id: Some("task-parent".to_string()),
+                to_agent: "agent-worker".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec!["fs:read:path=~/proj/b/**".to_string()],
+                max_hops: 2,
+                max_fanout: 2,
+                max_total: 4,
+                ttl_secs: 600,
+                redelegate: false,
+                cross_group_allowed: false,
+                clearance: vec!["secret:alpha".to_string()],
+            })
+            .expect("issue sub-b");
+
+        let read_ev = |agent: &str, req_id: &str, path: &str| {
+            build_event(
+                &NodeIdentity::new(agent, "acme"),
+                ACTION_FS_READ,
+                KIND_REQUEST,
+                req_id,
+                &[
+                    ("path", Value::String(path.to_string())),
+                    (
+                        "operation",
+                        dbox_proto::entity_value(
+                            dbox_proto::FS_READ_OPERATION_TYPE,
+                            "read_content",
+                        ),
+                    ),
+                ],
+                None,
+            )
+        };
+
+        // 1. Parallel child subtasks do NOT conflict with each other when scoped by task_id.
+        let env_a = RequestEnvelope {
+            delegation_permit: Some(sub_a.delegation_permit.clone()),
+            task_id: Some("task-sub-a".to_string()),
+            ..Default::default()
+        };
+        let env_b = RequestEnvelope {
+            delegation_permit: Some(sub_b.delegation_permit.clone()),
+            task_id: Some("task-sub-b".to_string()),
+            ..Default::default()
+        };
+        let r_a = svc
+            .decide_with_envelope(
+                read_ev("agent-worker", "r-sub-a", "~/proj/a/secret.txt"),
+                Some(&env_a),
+                None,
+            )
+            .expect("read in sub-a");
+        assert_eq!(r_a.decision, DecisionKind::Allow);
+        let r_b = svc
+            .decide_with_envelope(
+                read_ev("agent-worker", "r-sub-b", "~/proj/b/public.txt"),
+                Some(&env_b),
+                None,
+            )
+            .expect("read in sub-b");
+        assert_eq!(r_b.decision, DecisionKind::Allow);
+
+        // 2. Worker sends agent:message back to upstream coordinator (origin of task-sub-a):
+        // IFC taint MUST propagate to agent-coord, while worker's narrow redelegate=false
+        // obligation MUST NOT reverse-propagate onto agent-coord!
+        let msg_back = build_event(
+            &NodeIdentity::new("agent-worker", "acme"),
+            ACTION_AGENT_MESSAGE,
+            KIND_REQUEST,
+            "msg-back-1",
+            &[
+                ("from_agent", Value::String("agent-worker".to_string())),
+                ("to_agent", Value::String("agent-coord".to_string())),
+                ("to_group", Value::String("acme".to_string())),
+                ("task_id", Value::String("task-sub-a".to_string())),
+                ("message_id", Value::String("m-1".to_string())),
+            ],
+            None,
+        );
+        assert_eq!(
+            svc.decide_with_envelope(msg_back, Some(&env_a), None)
+                .expect("message back to coordinator")
+                .decision,
+            DecisionKind::Allow
+        );
+        let coord_taint = svc.taint_state(Some("agent-coord"), None).unwrap();
+        assert!(
+            coord_taint
+                .principals
+                .iter()
+                .any(|p| p.label.conf.contains("secret:alpha")),
+            "IFC taint must still propagate to coordinator on agent:message"
+        );
+        // Coordinator can still perform http:request under task-parent (not restricted by sub-a's narrow scope).
+        let coord_http = build_event(
+            &NodeIdentity::new("agent-coord", "acme"),
+            ACTION_HTTP_REQUEST,
+            KIND_REQUEST,
+            "http-coord-1",
+            &[
+                ("method", Value::String("GET".to_string())),
+                ("host", Value::String("api.acme.example".to_string())),
+                ("port", Value::Int(443)),
+                ("path", Value::String("/status".to_string())),
+                ("body_bytes", Value::Int(0)),
+                ("intercepted", Value::Bool(true)),
+            ],
+            None,
+        );
+        let coord_env = RequestEnvelope {
+            delegation_permit: Some(parent_root.delegation_permit),
+            task_id: Some("task-parent".to_string()),
+            ..Default::default()
+        };
+        let coord_http_resp = svc
+            .decide_with_envelope(coord_http, Some(&coord_env), None)
+            .expect("coordinator http under parent task");
+        assert_eq!(
+            coord_http_resp.decision,
+            DecisionKind::Allow,
+            "narrow downstream obligation must not reverse-propagate to upstream coordinator: policies={:?} errors={:?}",
+            coord_http_resp.determining_policies,
+            coord_http_resp.errors
+        );
+
+        // 3. Closing task-sub-a atomically merges agent-worker's taint into active task-parent
+        // and bumps version, while revoking task-sub-a delegation.
+        svc.close_task("task-sub-a").expect("close task-sub-a");
+        let worker_parent = svc
+            .taint_state(Some("agent-worker"), Some("task-parent"))
+            .unwrap();
+        assert!(
+            worker_parent.principals.iter().any(|p| {
+                p.label.conf.contains("secret:alpha")
+                    && p.label.integ.contains("untrusted:external")
+                    && p.version >= 1
+            }),
+            "closing child subtask must atomically merge taint into active parent task"
+        );
+        // Revoked task-sub-a permit is now rejected.
+        assert!(
+            svc.decide_with_envelope(
+                read_ev("agent-worker", "r-sub-a-closed", "~/proj/a/secret.txt"),
+                Some(&env_a),
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn workflow_role_delegation_allows_upstream_implicit_deny_and_enforces_explicit_forbids() {
+        let reg = RegistryConfig::from_toml_str(
+            r#"
+[roles]
+coordinator = []
+worker = []
+
+[[agents]]
+id = "agent-coord"
+roles = ["coordinator"]
+
+[[agents]]
+id = "agent-worker"
+roles = ["worker"]
+"#,
+        )
+        .expect("parse registry");
+
+        let orders_schema = r#"
+namespace orders_mcp {
+  type CreateOrderInput = {
+    order_id: String,
+    amount: Long
+  };
+  action "create_order" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: { input: CreateOrderInput }
+  };
+}
+"#;
+        let svc = PdpService::open_with_security(
+            PdpConfig {
+                db_path: None,
+                initial_policy: Some(String::new()),
+                ..PdpConfig::default()
+            },
+            RuntimeOptions::default(),
+            SecurityConfig {
+                delegation: Some(DelegationConfig::with_key(
+                    "k1",
+                    b"workflow-role-deleg-key-0123456".to_vec(),
+                )),
+                registry: Some(reg),
+                ifc_enabled: true,
+                ..SecurityConfig::default()
+            },
+        )
+        .expect("open service");
+
+        svc.put_mcp_schema(
+            "orders-mcp",
+            PutMcpSchemaRequest {
+                namespace: None,
+                schema_cedar: orders_schema.to_string(),
+                expected_generation: None,
+            },
+        )
+        .expect("put orders-mcp schema");
+
+        // Only `worker` role has a permit for `create_order` (`coordinator` gets implicit Deny).
+        // Explicit `agent:handoff` permits authorize `alice -> agent-coord -> agent-worker`.
+        // `agent-unauth` has NO `agent:handoff` permit and MUST be denied.
+        let policy = r#"
+@id("allow_worker_create_order")
+permit (principal in Box::Role::"worker", action == orders_mcp::Action::"create_order", resource);
+
+@id("allow_alice_handoff_coord")
+permit (principal == Box::Agent::"alice", action == Box::Action::"agent:handoff", resource)
+when {
+    context.input.to_agent == "agent-coord"
+};
+
+@id("allow_coord_handoff_worker")
+permit (principal in Box::Role::"coordinator", action == Box::Action::"agent:handoff", resource)
+when {
+    context.input.to_agent == "agent-worker"
+};
+
+@id("forbid_high_amount")
+forbid (principal, action == orders_mcp::Action::"create_order", resource)
+when {
+    context.input.amount > 1000
+};
+
+@id("delegation_max_depth")
+forbid (principal, action, resource)
+when {
+    context has dbox && context.dbox has delegation && context.dbox.delegation.hop_count > 2
+};
+"#;
+        svc.put_policies(policy.to_string())
+            .expect("install role workflow policy");
+
+        let root = svc
+            .issue_delegation_root(IssueDelegationRequest {
+                origin: "alice".to_string(),
+                origin_group: None,
+                task_id: "task-wf-1".to_string(),
+                parent_task_id: None,
+                to_agent: "agent-coord".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![
+                    "mcp:call:server=orders-mcp,method=tools/call,tool=create_order".to_string(),
+                ],
+                max_hops: 3,
+                max_fanout: 2,
+                max_total: 4,
+                ttl_secs: 600,
+                redelegate: true,
+                cross_group_allowed: false,
+                clearance: vec![],
+            })
+            .expect("issue root to coord");
+
+        let child_for_worker = dbox_proto::DelegationToken::decode(&root.delegation_permit)
+            .unwrap()
+            .attenuate(dbox_proto::DelegationCaveat {
+                to_agent: "agent-worker".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![
+                    "mcp:call:server=orders-mcp,method=tools/call,tool=create_order".to_string(),
+                ],
+                expires_at_ns: root.expires_at_ns - 10,
+                redelegate: false,
+                cross_group_allowed: false,
+            })
+            .unwrap()
+            .encode()
+            .unwrap();
+
+        let make_order = |req_id: &str, amount: i64| {
+            let mut input = BTreeMap::new();
+            input.insert("order_id".to_string(), Value::String(req_id.to_string()));
+            input.insert("amount".to_string(), Value::Int(amount));
+            dbox_proto::build_namespaced_event(
+                &NodeIdentity::new("agent-worker", "acme"),
+                &["orders_mcp", "Action"],
+                "create_order",
+                KIND_REQUEST,
+                req_id,
+                Value::Object(input),
+                None,
+            )
+        };
+
+        let env = RequestEnvelope {
+            delegation_permit: Some(child_for_worker),
+            task_id: Some("task-wf-1".to_string()),
+            ..Default::default()
+        };
+
+        // 1. Valid 2-hop workflow delegation with explicit attenuated scope -> Allow!
+        let ok = svc
+            .decide_with_envelope(make_order("ord-ok", 500), Some(&env), None)
+            .expect("workflow delegated order");
+        assert_eq!(ok.decision, DecisionKind::Allow);
+
+        // 2. Explicit forbid (`forbid_high_amount`) still denies across the chain!
+        let denied_forbid = svc
+            .decide_with_envelope(make_order("ord-too-big", 5000), Some(&env), None)
+            .expect("high amount order");
+        assert_eq!(denied_forbid.decision, DecisionKind::Deny);
+
+        // 3. Out-of-scope action (fs:read not in delegated scopes) still denies with builtin attribution!
+        let out_of_scope_ev = build_event(
+            &NodeIdentity::new("agent-worker", "acme"),
+            ACTION_FS_READ,
+            KIND_REQUEST,
+            "oos-1",
+            &[
+                ("path", Value::String("~/proj/a.txt".to_string())),
+                (
+                    "operation",
+                    dbox_proto::entity_value(dbox_proto::FS_READ_OPERATION_TYPE, "read_content"),
+                ),
+            ],
+            None,
+        );
+        let oos = svc
+            .decide_with_envelope(out_of_scope_ev, Some(&env), None)
+            .expect("out of scope read");
+        assert_eq!(oos.decision, DecisionKind::Deny);
+        assert!(
+            oos.determining_policies
+                .iter()
+                .any(|p| p.id == "delegation_enforcement"),
+            "delegation_enforcement must be attributed even when Cedar returns implicit Deny: {:?}",
+            oos.determining_policies
+        );
+        assert!(!oos.errors.is_empty());
+
+        // 4. Self-issued coordinator 2-hop (`origin = agent-coord`, `chain = [agent-coord, agent-worker]`)
+        // succeeds when `agent-coord` holds explicit `agent:handoff -> agent-worker` permit, while
+        // self-loop attenuation (`agent-coord -> agent-coord`) is rejected and cross-group self-origin
+        // (`origin_group != chain_groups[0]`) is denied.
+        let self_root = svc
+            .issue_delegation_root(IssueDelegationRequest {
+                origin: "agent-coord".to_string(),
+                origin_group: Some("acme".to_string()),
+                task_id: "task-wf-self".to_string(),
+                parent_task_id: None,
+                to_agent: "agent-coord".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![
+                    "mcp:call:server=orders-mcp,method=tools/call,tool=create_order".to_string(),
+                ],
+                max_hops: 3,
+                max_fanout: 2,
+                max_total: 4,
+                ttl_secs: 600,
+                redelegate: true,
+                cross_group_allowed: false,
+                clearance: vec![],
+            })
+            .expect("issue self root");
+        let self_cycle_err = dbox_proto::DelegationToken::decode(&self_root.delegation_permit)
+            .unwrap()
+            .attenuate(dbox_proto::DelegationCaveat {
+                to_agent: "agent-coord".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![
+                    "mcp:call:server=orders-mcp,method=tools/call,tool=create_order".to_string(),
+                ],
+                expires_at_ns: self_root.expires_at_ns - 10,
+                redelegate: false,
+                cross_group_allowed: false,
+            })
+            .expect_err("self-loop attenuation agent-coord -> agent-coord must fail");
+        assert!(self_cycle_err.contains("delegation cycle"));
+        let self_hop2 = dbox_proto::DelegationToken::decode(&self_root.delegation_permit)
+            .unwrap()
+            .attenuate(dbox_proto::DelegationCaveat {
+                to_agent: "agent-worker".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![
+                    "mcp:call:server=orders-mcp,method=tools/call,tool=create_order".to_string(),
+                ],
+                expires_at_ns: self_root.expires_at_ns - 10,
+                redelegate: false,
+                cross_group_allowed: false,
+            })
+            .unwrap()
+            .encode()
+            .unwrap();
+        let self_env = RequestEnvelope {
+            delegation_permit: Some(self_hop2),
+            task_id: Some("task-wf-self".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.decide_with_envelope(make_order("ord-self", 100), Some(&self_env), None)
+                .expect("self-issued coordinator workflow handoff")
+                .decision,
+            DecisionKind::Allow,
+            "self-issued coordinator -> worker handoff with explicit permit must be allowed"
+        );
+        let cross_group_self_root = svc
+            .issue_delegation_root(IssueDelegationRequest {
+                origin: "agent-coord".to_string(),
+                origin_group: Some("other-group".to_string()),
+                task_id: "task-wf-self-xgroup".to_string(),
+                parent_task_id: None,
+                to_agent: "agent-coord".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![
+                    "mcp:call:server=orders-mcp,method=tools/call,tool=create_order".to_string(),
+                ],
+                max_hops: 3,
+                max_fanout: 2,
+                max_total: 4,
+                ttl_secs: 600,
+                redelegate: true,
+                cross_group_allowed: false,
+                clearance: vec![],
+            })
+            .expect("issue cross-group self root");
+        let cross_group_hop2 =
+            dbox_proto::DelegationToken::decode(&cross_group_self_root.delegation_permit)
+                .unwrap()
+                .attenuate(dbox_proto::DelegationCaveat {
+                    to_agent: "agent-worker".to_string(),
+                    to_group: "acme".to_string(),
+                    scopes: vec![
+                        "mcp:call:server=orders-mcp,method=tools/call,tool=create_order"
+                            .to_string(),
+                    ],
+                    expires_at_ns: cross_group_self_root.expires_at_ns - 10,
+                    redelegate: false,
+                    cross_group_allowed: false,
+                })
+                .unwrap()
+                .encode()
+                .unwrap();
+        let cross_group_env = RequestEnvelope {
+            delegation_permit: Some(cross_group_hop2),
+            task_id: Some("task-wf-self-xgroup".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.decide_with_envelope(
+                make_order("ord-self-xgroup", 100),
+                Some(&cross_group_env),
+                None,
+            )
+            .expect("cross-group self-origin chain")
+            .decision,
+            DecisionKind::Deny,
+            "cross-group self-origin hop (agent-coord@other-group -> agent-coord@acme) must not receive workflow exemption"
+        );
+
+        // 5. Unauthorized delegator without `agent:handoff` permit MUST be denied!
+        let unauth_root = svc
+            .issue_delegation_root(IssueDelegationRequest {
+                origin: "alice".to_string(),
+                origin_group: None,
+                task_id: "task-wf-unauth".to_string(),
+                parent_task_id: None,
+                to_agent: "agent-unauth".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![
+                    "mcp:call:server=orders-mcp,method=tools/call,tool=create_order".to_string(),
+                ],
+                max_hops: 3,
+                max_fanout: 2,
+                max_total: 4,
+                ttl_secs: 600,
+                redelegate: true,
+                cross_group_allowed: false,
+                clearance: vec![],
+            })
+            .expect("issue unauth root");
+        let unauth_hop2 = dbox_proto::DelegationToken::decode(&unauth_root.delegation_permit)
+            .unwrap()
+            .attenuate(dbox_proto::DelegationCaveat {
+                to_agent: "agent-worker".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![
+                    "mcp:call:server=orders-mcp,method=tools/call,tool=create_order".to_string(),
+                ],
+                expires_at_ns: unauth_root.expires_at_ns - 10,
+                redelegate: false,
+                cross_group_allowed: false,
+            })
+            .unwrap()
+            .encode()
+            .unwrap();
+        let unauth_env = RequestEnvelope {
+            delegation_permit: Some(unauth_hop2),
+            task_id: Some("task-wf-unauth".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.decide_with_envelope(make_order("ord-unauth", 100), Some(&unauth_env), None)
+                .expect("unauthorized handoff chain")
+                .decision,
+            DecisionKind::Deny,
+            "upstream without explicit agent:handoff permit must be denied"
+        );
+
+        // 6. Wildcard `server=*` caveat scope MUST NOT qualify for workflow delegation exemption!
+        let wild_root = svc
+            .issue_delegation_root(IssueDelegationRequest {
+                origin: "alice".to_string(),
+                origin_group: None,
+                task_id: "task-wf-wild".to_string(),
+                parent_task_id: None,
+                to_agent: "agent-coord".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec!["mcp:call:server=*,method=tools/call,tool=create_order".to_string()],
+                max_hops: 3,
+                max_fanout: 2,
+                max_total: 4,
+                ttl_secs: 600,
+                redelegate: true,
+                cross_group_allowed: false,
+                clearance: vec![],
+            })
+            .expect("issue wildcard server root");
+        let wild_hop2 = dbox_proto::DelegationToken::decode(&wild_root.delegation_permit)
+            .unwrap()
+            .attenuate(dbox_proto::DelegationCaveat {
+                to_agent: "agent-worker".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![
+                    "mcp:call:server=orders-mcp,method=tools/call,tool=create_order".to_string(),
+                ],
+                expires_at_ns: wild_root.expires_at_ns - 10,
+                redelegate: false,
+                cross_group_allowed: false,
+            })
+            .unwrap()
+            .encode()
+            .unwrap();
+        let wild_env = RequestEnvelope {
+            delegation_permit: Some(wild_hop2),
+            task_id: Some("task-wf-wild".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.decide_with_envelope(make_order("ord-wild", 100), Some(&wild_env), None)
+                .expect("wildcard server chain")
+                .decision,
+            DecisionKind::Deny,
+            "wildcard server=* scope must not qualify for workflow role delegation exemption"
+        );
+    }
+
+    #[test]
+    fn task_level_endorse_removes_integrity_defect_and_preserves_invariants() {
+        let reg = RegistryConfig::from_toml_str(
+            r#"
+[roles]
+reviewer = []
+
+[[agents]]
+id = "agent-reviewer"
+roles = ["reviewer"]
+
+[[resources]]
+id = "mixed-file"
+match = ["fs:~/proj/mixed.txt"]
+tags = ["secret:internal", "untrusted:web"]
+"#,
+        )
+        .expect("parse registry");
+
+        let policy = r#"
+@id("allow_read")
+permit (principal, action == Box::Action::"fs:read", resource);
+
+@id("allow_reviewer_endorse")
+permit (principal in Box::Role::"reviewer", action == Box::Action::"taint:endorse", resource)
+when {
+    context has dbox && context.dbox has transition && context.dbox.transition.provenance_clean
+};
+"#;
+
+        let svc = PdpService::open_with_security(
+            PdpConfig {
+                db_path: None,
+                initial_policy: Some(policy.to_string()),
+                ..PdpConfig::default()
+            },
+            RuntimeOptions::default(),
+            SecurityConfig {
+                delegation: None,
+                registry: Some(reg),
+                ifc_enabled: true,
+                ..SecurityConfig::default()
+            },
+        )
+        .expect("open service");
+
+        let read_ev = build_event(
+            &NodeIdentity::new("agent-worker", "acme"),
+            ACTION_FS_READ,
+            KIND_REQUEST,
+            "r-mixed-1",
+            &[
+                ("path", Value::String("~/proj/mixed.txt".to_string())),
+                (
+                    "operation",
+                    dbox_proto::entity_value(dbox_proto::FS_READ_OPERATION_TYPE, "read_content"),
+                ),
+            ],
+            None,
+        );
+        let env = RequestEnvelope {
+            task_id: Some("task-review-1".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.decide_with_envelope(read_ev, Some(&env), None)
+                .expect("read mixed file")
+                .decision,
+            DecisionKind::Allow
+        );
+
+        let before = svc
+            .taint_state(Some("agent-worker"), Some("task-review-1"))
+            .unwrap();
+        assert!(before.principals.iter().any(|p| {
+            p.label.conf.contains("secret:internal") && p.label.integ.contains("untrusted:web")
+        }));
+
+        // Self-endorsement by tainted worker must fail (`provenance_clean == false`).
+        let self_err = svc.endorse(
+            Some("agent-worker"),
+            EndorseRequest {
+                object_id: "task:task-review-1".to_string(),
+                object_version: None,
+                workspace_id: Some("acme".to_string()),
+                content_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    .to_string(),
+                remove_defects: vec!["untrusted:web".to_string()],
+                requester: "agent-worker".to_string(),
+                reason: "self endorse attempt".to_string(),
+                release_approval: None,
+                delegation_permit: None,
+            },
+        );
+        assert!(self_err.is_err());
+
+        // Clean reviewer endorses task:task-review-1 -> removes untrusted:web, preserves secret:internal.
+        let endorsed = svc
+            .endorse(
+                Some("agent-reviewer"),
+                EndorseRequest {
+                    object_id: "task:task-review-1".to_string(),
+                    object_version: None,
+                    workspace_id: Some("acme".to_string()),
+                    content_sha256:
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                            .to_string(),
+                    remove_defects: vec!["untrusted:web".to_string()],
+                    requester: "agent-worker".to_string(),
+                    reason: "verified output".to_string(),
+                    release_approval: None,
+                    delegation_permit: None,
+                },
+            )
+            .expect("task-level endorse by clean reviewer");
+        assert_eq!(endorsed.object_id, "task:task-review-1");
+        assert!(endorsed.label.conf.contains("secret:internal"));
+        assert!(endorsed.label.integ.is_empty());
+
+        let after = svc
+            .taint_state(Some("agent-worker"), Some("task-review-1"))
+            .unwrap();
+        assert!(
+            after
+                .principals
+                .iter()
+                .any(|p| p.label.conf.contains("secret:internal") && p.label.integ.is_empty()),
+            "task-level endorse must remove defect while strictly preserving confidentiality"
+        );
+    }
+
+    #[test]
+    fn resolve_authorizer_decision_attributes_builtin_denies_on_implicit_cedar_deny() {
+        let schemas = load_box_schemas().unwrap();
+        let compiled = compile_and_shadow_validate(
+            r#"@id("only_read") permit (principal, action == Box::Action::"fs:read", resource);"#,
+            &schemas,
+            RetentionConfig::default().retention_ns,
+        )
+        .unwrap();
+        let mut auth = Authorizer::builder(compiled.lowered)
+            .mirror_rule(MirrorRule::Strict)
+            .build()
+            .unwrap();
+        // Submit an http:request with no matching permit -> implicit Decision::Deny.
+        let ev = build_event(
+            &NodeIdentity::new("agent-a", "acme"),
+            ACTION_HTTP_REQUEST,
+            KIND_REQUEST,
+            "imp-1",
+            &[
+                ("method", Value::String("GET".to_string())),
+                ("host", Value::String("api.acme.example".to_string())),
+                ("port", Value::Int(443)),
+                ("path", Value::String("/".to_string())),
+            ],
+            None,
+        );
+        let resp = auth.submit(&ev).unwrap().unwrap();
+        assert_eq!(resp.decision(), Decision::Deny);
+        assert_eq!(resp.diagnostics().determining().count(), 0);
+
+        let deleg_out = DelegationEvalOutcome {
+            in_scope: false,
+            chain_policies_ok: true,
+            clearance_ok: true,
+            risk: 0,
+            deny_reason: Some("action outside delegated scopes".to_string()),
+            delegation_ctx: None,
+            task_id: Some("t-1".to_string()),
+            task_ids: vec!["t-1".to_string()],
+            pending_fanout: PendingFanout::default(),
+        };
+        let (dec1, pols1, errs1, _) = resolve_authorizer_decision(
+            &resp,
+            &HashSet::new(),
+            true,
+            false,
+            Some(&deleg_out),
+            None,
+            false,
+            false,
+        );
+        assert_eq!(dec1, DecisionKind::Deny);
+        assert!(pols1.iter().any(|p| p.id == "delegation_enforcement"));
+        assert!(errs1.iter().any(|e| e.contains("outside delegated scopes")));
+
+        let taint_out = TaintInspectOutcome {
+            principal_conf: BTreeSet::new(),
+            principal_integ: BTreeSet::new(),
+            payload_conf: BTreeSet::new(),
+            payload_integ: BTreeSet::new(),
+            resource_conf: None,
+            resource_integ: None,
+            quarantined: true,
+            taint_version: 1,
+            newly_quarantined_agents: Vec::new(),
+        };
+        let (dec2, pols2, errs2, _) = resolve_authorizer_decision(
+            &resp,
+            &HashSet::new(),
+            false,
+            true,
+            None,
+            Some(&taint_out),
+            false,
+            false,
+        );
+        assert_eq!(dec2, DecisionKind::Deny);
+        assert!(pols2.iter().any(|p| p.id == "task_ttl_quarantine"));
+        assert!(errs2.iter().any(|e| e.contains("max_task_ttl")));
+    }
+
+    #[test]
+    fn forged_parent_task_id_unauthenticated_obligations_and_closed_ancestor_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("parent_isolation.redb");
+        let reg = RegistryConfig::from_toml_str(
+            r#"
+[[resources]]
+id = "secret-a"
+match = ["fs:~/proj/a/secret.txt"]
+tags = ["secret:alpha", "untrusted:external"]
+"#,
+        )
+        .expect("parse registry");
+        let policy = r#"
+@id("allow_read")
+permit (principal, action == Box::Action::"fs:read", resource);
+@id("allow_http")
+permit (principal, action == Box::Action::"http:request", resource);
+"#;
+        let open_svc = || {
+            PdpService::open_with_security(
+                PdpConfig {
+                    db_path: Some(db_path.clone()),
+                    initial_policy: Some(policy.to_string()),
+                    ..PdpConfig::default()
+                },
+                RuntimeOptions::default(),
+                SecurityConfig {
+                    delegation: Some(DelegationConfig::with_key(
+                        "k1",
+                        b"forged-parent-test-key-01234567".to_vec(),
+                    )),
+                    registry: Some(reg.clone()),
+                    ifc_enabled: true,
+                    ..SecurityConfig::default()
+                },
+            )
+            .expect("open service")
+        };
+
+        let svc = open_svc();
+        let root_parent = svc
+            .issue_delegation_root(IssueDelegationRequest {
+                origin: "alice".to_string(),
+                origin_group: None,
+                task_id: "task-root-p".to_string(),
+                parent_task_id: None,
+                to_agent: "agent-w".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec!["fs:read:path=~/proj/a/**".to_string()],
+                max_hops: 2,
+                max_fanout: 2,
+                max_total: 4,
+                ttl_secs: 600,
+                redelegate: false,
+                cross_group_allowed: false,
+                clearance: vec!["secret:alpha".to_string()],
+            })
+            .expect("issue parent");
+        let child = svc
+            .issue_delegation_root(IssueDelegationRequest {
+                origin: "alice".to_string(),
+                origin_group: None,
+                task_id: "task-child-1".to_string(),
+                parent_task_id: Some("task-root-p".to_string()),
+                to_agent: "agent-w".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec!["fs:read:path=~/proj/a/**".to_string()],
+                max_hops: 2,
+                max_fanout: 2,
+                max_total: 4,
+                ttl_secs: 600,
+                redelegate: false,
+                cross_group_allowed: false,
+                clearance: vec!["secret:alpha".to_string()],
+            })
+            .expect("issue child");
+
+        // Self-parent is rejected.
+        assert!(
+            svc.issue_delegation_root(IssueDelegationRequest {
+                origin: "alice".to_string(),
+                origin_group: None,
+                task_id: "task-self-loop".to_string(),
+                parent_task_id: Some("task-self-loop".to_string()),
+                to_agent: "agent-w".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec!["fs:read:path=~/proj/**".to_string()],
+                max_hops: 2,
+                max_fanout: 2,
+                max_total: 4,
+                ttl_secs: 600,
+                redelegate: false,
+                cross_group_allowed: false,
+                clearance: vec![],
+            })
+            .is_err()
+        );
+
+        let read_ev = |req_id: &str, path: &str| {
+            build_event(
+                &NodeIdentity::new("agent-w", "acme"),
+                ACTION_FS_READ,
+                KIND_REQUEST,
+                req_id,
+                &[
+                    ("path", Value::String(path.to_string())),
+                    (
+                        "operation",
+                        dbox_proto::entity_value(
+                            dbox_proto::FS_READ_OPERATION_TYPE,
+                            "read_content",
+                        ),
+                    ),
+                ],
+                None,
+            )
+        };
+
+        // 1. Forged `envelope.parent_task_id` on an unparented task MUST fail closed with DELEGATION_INVALID.
+        let forged_env = RequestEnvelope {
+            delegation_permit: Some(root_parent.delegation_permit.clone()),
+            task_id: Some("task-root-p".to_string()),
+            parent_task_id: Some("forged-parent".to_string()),
+            ..Default::default()
+        };
+        let err = svc
+            .decide_with_envelope(
+                read_ev("r-forged", "~/proj/a/secret.txt"),
+                Some(&forged_env),
+                None,
+            )
+            .expect_err("forged parent_task_id must be rejected");
+        assert_eq!(err.error.code, error_code::DELEGATION_INVALID);
+
+        // 2. Unauthenticated request with forged `{"task_id": "default", "parent_task_id": "x"}`
+        // MUST fail closed, and unauthenticated request with `{"task_id": "default"}` MUST still
+        // intersect all active obligations (blocking http:request outside narrow fs:read obligation).
+        let unauth_forged = RequestEnvelope {
+            task_id: Some("default".to_string()),
+            parent_task_id: Some("x".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.decide_with_envelope(
+                read_ev("r-unauth-forged", "~/proj/a/secret.txt"),
+                Some(&unauth_forged),
+                None,
+            )
+            .expect_err("unauthenticated forged parent must fail")
+            .error
+            .code,
+            error_code::DELEGATION_INVALID
+        );
+        let http_ev = build_event(
+            &NodeIdentity::new("agent-w", "acme"),
+            ACTION_HTTP_REQUEST,
+            KIND_REQUEST,
+            "h-unauth-bypass",
+            &[
+                ("method", Value::String("GET".to_string())),
+                ("host", Value::String("api.acme.example".to_string())),
+                ("port", Value::Int(443)),
+                ("path", Value::String("/".to_string())),
+                ("body_bytes", Value::Int(0)),
+                ("intercepted", Value::Bool(true)),
+            ],
+            None,
+        );
+        let unauth_default = RequestEnvelope {
+            task_id: Some("default".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.decide_with_envelope(http_ev, Some(&unauth_default), None)
+                .expect("unauth http eval")
+                .decision,
+            DecisionKind::Deny,
+            "unauthenticated request must intersect all active obligations"
+        );
+
+        // 3. Taint agent-w inside task-child-1, restart server (verifying single-txn atomic
+        // persistence of delegation + task_parents), close task-root-p FIRST, then close
+        // task-child-1 -> taint MUST fall back to DEFAULT_TASK_ID ("default") instead of washing!
+        let child_env = RequestEnvelope {
+            delegation_permit: Some(child.delegation_permit),
+            task_id: Some("task-child-1".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.decide_with_envelope(
+                read_ev("r-child-secret", "~/proj/a/secret.txt"),
+                Some(&child_env),
+                None,
+            )
+            .expect("child secret read")
+            .decision,
+            DecisionKind::Allow
+        );
+
+        drop(svc);
+        let reopened = open_svc();
+        assert_eq!(
+            reopened
+                .taint
+                .registered_task_parent("task-child-1")
+                .as_deref(),
+            Some("task-root-p")
+        );
+
+        // Close parent first, then child -> child taint MUST fallback-merge into "default"!
+        reopened.close_task("task-root-p").expect("close parent");
+        reopened.close_task("task-child-1").expect("close child");
+        let default_state = reopened
+            .taint_state(Some("agent-w"), Some(DEFAULT_TASK_ID))
+            .unwrap();
+        assert!(
+            default_state.principals.iter().any(|p| {
+                p.label.conf.contains("secret:alpha")
+                    && p.label.integ.contains("untrusted:external")
+            }),
+            "closing child subtask whose ancestors are all closed must preserve taint in default bucket"
+        );
+    }
+
+    #[test]
+    fn task_level_endorse_rejects_default_enforces_workspace_isolation_and_per_principal_occ() {
+        let reg = RegistryConfig::from_toml_str(
+            r#"
+[roles]
+reviewer = []
+
+[[agents]]
+id = "agent-reviewer"
+roles = ["reviewer"]
+
+[[resources]]
+id = "mixed-a"
+match = ["fs:~/proj/a.txt"]
+tags = ["secret:internal", "untrusted:web"]
+
+[[resources]]
+id = "mixed-b"
+match = ["fs:~/proj/b.txt"]
+tags = ["untrusted:tool"]
+"#,
+        )
+        .expect("parse registry");
+
+        let policy = r#"
+@id("allow_read")
+permit (principal, action == Box::Action::"fs:read", resource);
+
+@id("allow_reviewer_endorse")
+permit (principal in Box::Role::"reviewer", action == Box::Action::"taint:endorse", resource)
+when {
+    context has dbox && context.dbox has transition && context.dbox.transition.provenance_clean
+};
+"#;
+        let svc = PdpService::open_with_security(
+            PdpConfig {
+                db_path: None,
+                initial_policy: Some(policy.to_string()),
+                ..PdpConfig::default()
+            },
+            RuntimeOptions::default(),
+            SecurityConfig {
+                delegation: None,
+                registry: Some(reg),
+                ifc_enabled: true,
+                ..SecurityConfig::default()
+            },
+        )
+        .expect("open service");
+
+        let read_as = |agent: &str, ws: &str, req_id: &str, path: &str, tid: &str| {
+            let ev = build_event(
+                &NodeIdentity::new(agent, ws),
+                ACTION_FS_READ,
+                KIND_REQUEST,
+                req_id,
+                &[
+                    ("path", Value::String(path.to_string())),
+                    (
+                        "operation",
+                        dbox_proto::entity_value(
+                            dbox_proto::FS_READ_OPERATION_TYPE,
+                            "read_content",
+                        ),
+                    ),
+                ],
+                None,
+            );
+            let env = RequestEnvelope {
+                task_id: Some(tid.to_string()),
+                ..Default::default()
+            };
+            svc.decide_with_envelope(ev, Some(&env), None)
+                .expect("decide read")
+        };
+
+        // 1. "task:default" MUST be rejected with DECLASSIFY_FORBIDDEN.
+        let def_err = svc
+            .endorse_with_caller_options(
+                Some("agent-reviewer"),
+                Some("acme"),
+                None,
+                false,
+                false,
+                EndorseRequest {
+                    object_id: "task:default".to_string(),
+                    object_version: None,
+                    workspace_id: Some("acme".to_string()),
+                    content_sha256:
+                        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                            .to_string(),
+                    remove_defects: vec!["untrusted:*".to_string()],
+                    requester: "agent-w1".to_string(),
+                    reason: "bulk clear attempt".to_string(),
+                    release_approval: None,
+                    delegation_permit: None,
+                },
+            )
+            .expect_err("task:default must be rejected");
+        assert_eq!(def_err.error.code, error_code::DECLASSIFY_FORBIDDEN);
+
+        // 2. Taint agent-w1 (ver 1) and agent-w2 (ver 2 via two distinct reads) in task-occ in ws "acme".
+        assert_eq!(
+            read_as("agent-w1", "acme", "r1", "~/proj/a.txt", "task-occ").decision,
+            DecisionKind::Allow
+        );
+        assert_eq!(
+            read_as("agent-w2", "acme", "r2", "~/proj/a.txt", "task-occ").decision,
+            DecisionKind::Allow
+        );
+        assert_eq!(
+            read_as("agent-w2", "acme", "r3", "~/proj/b.txt", "task-occ").decision,
+            DecisionKind::Allow
+        );
+
+        // 3. Scoped caller in another workspace ("beta") MUST be denied (403 DECLASSIFY_FORBIDDEN).
+        let cross_ws_err = svc
+            .endorse_with_caller_options(
+                Some("agent-reviewer"),
+                Some("beta"),
+                None,
+                false,
+                false,
+                EndorseRequest {
+                    object_id: "task:task-occ".to_string(),
+                    object_version: None,
+                    workspace_id: Some("beta".to_string()),
+                    content_sha256:
+                        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                            .to_string(),
+                    remove_defects: vec!["untrusted:web".to_string()],
+                    requester: "agent-w1".to_string(),
+                    reason: "cross-workspace attempt".to_string(),
+                    release_approval: None,
+                    delegation_permit: None,
+                },
+            )
+            .expect_err("cross-workspace task endorse must be rejected");
+        assert_eq!(cross_ws_err.error.code, error_code::DECLASSIFY_FORBIDDEN);
+
+        // 4. Scoped caller on an unknown/unproven task MUST fail closed.
+        let unknown_ws_err = svc
+            .endorse_with_caller_options(
+                Some("agent-reviewer"),
+                Some("acme"),
+                None,
+                false,
+                false,
+                EndorseRequest {
+                    object_id: "task:task-unproven".to_string(),
+                    object_version: None,
+                    workspace_id: Some("acme".to_string()),
+                    content_sha256:
+                        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                            .to_string(),
+                    remove_defects: vec!["untrusted:web".to_string()],
+                    requester: "agent-w1".to_string(),
+                    reason: "unknown task".to_string(),
+                    release_approval: None,
+                    delegation_permit: None,
+                },
+            )
+            .expect_err("unproven task endorse by scoped caller must fail closed");
+        assert_eq!(unknown_ws_err.error.code, error_code::DECLASSIFY_FORBIDDEN);
+
+        // 5. Per-principal exact version snapshot OCC: prepare when w1=1, w2=2 (max=2); then
+        // mutate w1 -> 2 (max is STILL 2!). Committing the stale prepared snapshot MUST fail
+        // with 409 OBJECT_VERSION_CONFLICT!
+        let prepared = svc
+            .taint
+            .prepare_endorse(
+                "agent-reviewer",
+                None,
+                "acme",
+                EndorseRequest {
+                    object_id: "task:task-occ".to_string(),
+                    object_version: None,
+                    workspace_id: Some("acme".to_string()),
+                    content_sha256:
+                        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                            .to_string(),
+                    remove_defects: vec!["untrusted:web".to_string()],
+                    requester: "agent-w1".to_string(),
+                    reason: "occ test".to_string(),
+                    release_approval: None,
+                    delegation_permit: None,
+                },
+                now_ns(),
+            )
+            .expect("prepare endorse");
+        assert_eq!(
+            read_as("agent-w1", "acme", "r4", "~/proj/b.txt", "task-occ").decision,
+            DecisionKind::Allow
+        );
+        let occ_err = svc
+            .taint
+            .stage_commit_transition(prepared, "mh".to_string(), now_ns())
+            .err()
+            .expect("per-principal version drift must trigger 409 conflict even when max version is unchanged");
+        assert_eq!(occ_err.error.code, error_code::OBJECT_VERSION_CONFLICT);
+    }
+
+    #[test]
+    fn scoped_sets_row_level_pairs_case_folding_and_restart_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("scoped_sets_persist.redb");
+        let notify_schema = r#"
+namespace notify_mcp {
+  type SendAlertInput = {
+    target: String,
+    channel: String
+  };
+  action "send_alert" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: { input: SendAlertInput }
+  };
+}
+"#;
+        let policy = r#"
+@id("allow_exact_scoped_pair")
+permit (principal, action == notify_mcp::Action::"send_alert", resource)
+when {
+    context has dbox &&
+    context.dbox.scoped_pair_matched &&
+    context.dbox.scoped_targets.contains(context.input.target) &&
+    context.dbox.scoped_channels.contains(context.input.channel)
+};
+"#;
+
+        let open_svc = || {
+            PdpService::open_with_security(
+                PdpConfig {
+                    db_path: Some(db_path.clone()),
+                    initial_policy: Some(String::new()),
+                    ..PdpConfig::default()
+                },
+                RuntimeOptions::default(),
+                SecurityConfig::default(),
+            )
+            .expect("open service")
+        };
+
+        let make_alert = |req_id: &str, target: &str, channel: &str| {
+            let mut input = BTreeMap::new();
+            input.insert("target".to_string(), Value::String(target.to_string()));
+            input.insert("channel".to_string(), Value::String(channel.to_string()));
+            dbox_proto::build_namespaced_event(
+                &NodeIdentity::new("agent-a", "acme"),
+                &["notify_mcp", "Action"],
+                "send_alert",
+                KIND_REQUEST,
+                req_id,
+                Value::Object(input),
+                None,
+            )
+        };
+
+        let svc = open_svc();
+        svc.put_mcp_schema(
+            "notify-mcp",
+            PutMcpSchemaRequest {
+                namespace: None,
+                schema_cedar: notify_schema.to_string(),
+                expected_generation: None,
+            },
+        )
+        .expect("put notify schema");
+        svc.put_policies(policy.to_string())
+            .expect("put pair policy");
+
+        svc.put_group_scoped_sets(
+            "acme",
+            PutGroupScopedSetsRequest {
+                rules: vec![dbox_proto::ScopedSetRule {
+                    scope_key: "mcp:notify-mcp/send_alert".to_string(),
+                    role: None,
+                    targets: Vec::new(),
+                    channels: Vec::new(),
+                    pairs: vec![
+                        dbox_proto::ScopedPair {
+                            target: "s1@acme.example".to_string(),
+                            channel: Some("email".to_string()),
+                            target_field: Some("target".to_string()),
+                            channel_field: Some("channel".to_string()),
+                        },
+                        dbox_proto::ScopedPair {
+                            target: "s2@acme.example".to_string(),
+                            channel: Some("sms".to_string()),
+                            target_field: Some("target".to_string()),
+                            channel_field: Some("channel".to_string()),
+                        },
+                    ],
+                    case_insensitive: true,
+                }],
+            },
+        )
+        .expect("put row-level pairs");
+
+        // Cross-row (s1, sms) -> Deny!
+        assert_eq!(
+            svc.decide_with_envelope(make_alert("p-cross", "s1@acme.example", "sms"), None, None)
+                .unwrap()
+                .decision,
+            DecisionKind::Deny
+        );
+        // Same-row case-folded (S2, SMS) -> Allow!
+        assert_eq!(
+            svc.decide_with_envelope(make_alert("p-match", "S2@ACME.EXAMPLE", "SMS"), None, None)
+                .unwrap()
+                .decision,
+            DecisionKind::Allow
+        );
+
+        // Restart service from redb and verify persisted scoped sets still enforce identically.
+        drop(svc);
+        let reopened = open_svc();
+        assert_eq!(
+            reopened
+                .decide_with_envelope(
+                    make_alert("p-after-cross", "s1@acme.example", "sms"),
+                    None,
+                    None,
+                )
+                .unwrap()
+                .decision,
+            DecisionKind::Deny
+        );
+        assert_eq!(
+            reopened
+                .decide_with_envelope(
+                    make_alert("p-after-match", "S2@ACME.EXAMPLE", "SMS"),
+                    None,
+                    None,
+                )
+                .unwrap()
+                .decision,
+            DecisionKind::Allow
+        );
+    }
+
+    #[test]
+    fn cedar_allow_with_eval_error_fails_closed_and_hard_deny_clears_permit_attribution() {
+        let schemas = load_box_schemas().unwrap();
+        // Rule 1 permits; Rule 2 is a statically valid forbid that triggers a runtime Cedar
+        // evaluation error (64-bit integer overflow), causing raw Cedar to return Allow + error.
+        let policy = r#"
+@id("allow_read")
+permit (principal, action == Box::Action::"fs:read", resource);
+
+@id("overflow_eval_err")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when {
+    9223372036854775807 + 1 > 0
+};
+"#;
+        let compiled =
+            compile_and_shadow_validate(policy, &schemas, RetentionConfig::default().retention_ns)
+                .unwrap();
+        let mut auth = Authorizer::builder(compiled.lowered)
+            .mirror_rule(MirrorRule::Strict)
+            .build()
+            .unwrap();
+        let ev = build_event(
+            &NodeIdentity::new("agent-a", "acme"),
+            ACTION_FS_READ,
+            KIND_REQUEST,
+            "err-1",
+            &[
+                ("path", Value::String("~/proj/a.txt".to_string())),
+                (
+                    "operation",
+                    dbox_proto::entity_value(dbox_proto::FS_READ_OPERATION_TYPE, "read_content"),
+                ),
+            ],
+            None,
+        );
+        let resp = auth.submit(&ev).unwrap().unwrap();
+        assert_eq!(resp.decision(), Decision::Allow);
+        assert!(resp.diagnostics().errors().next().is_some());
+
+        // 1. Cedar Allow + eval error MUST fail closed to Deny with `cedar_evaluation_error`
+        // and NO misleading `allow_read` permit in determining_policies.
+        let (dec_err, pols_err, errs_err, _) = resolve_authorizer_decision(
+            &resp,
+            &HashSet::new(),
+            false,
+            false,
+            None,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(dec_err, DecisionKind::Deny);
+        assert_eq!(pols_err.len(), 1);
+        assert_eq!(pols_err[0].id, "cedar_evaluation_error");
+        assert!(!errs_err.is_empty());
+
+        // 2. When `deleg_hard_deny` flips Cedar Allow to Deny, original permit IDs are cleared.
+        let deleg_out = DelegationEvalOutcome {
+            in_scope: false,
+            chain_policies_ok: true,
+            clearance_ok: true,
+            risk: 0,
+            deny_reason: Some("scope violation".to_string()),
+            delegation_ctx: None,
+            task_id: Some("t-1".to_string()),
+            task_ids: vec!["t-1".to_string()],
+            pending_fanout: PendingFanout::default(),
+        };
+        let (dec_deleg, pols_deleg, _, _) = resolve_authorizer_decision(
+            &resp,
+            &HashSet::new(),
+            true,
+            false,
+            Some(&deleg_out),
+            None,
+            false,
+            false,
+        );
+        assert_eq!(dec_deleg, DecisionKind::Deny);
+        assert!(pols_deleg.iter().all(|p| p.id != "allow_read"));
+        assert!(pols_deleg.iter().any(|p| p.id == "delegation_enforcement"));
     }
 }

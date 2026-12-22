@@ -16,28 +16,30 @@ use axum::{Json, Router};
 use dbox_proto::{
     AdvanceEpochRequest, AdvanceEpochResponse, AgentRegistryEntry, AgentRolesResponse, AgentsQuery,
     AgentsResponse, ApiError, AuditDecisionsQuery, AuditDecisionsResponse, AuditStreamQuery,
-    CloseTaskResponse, CompletionsQuery, CompletionsResponse, CompletionsStreamQuery,
-    CreateKeyRequest, CreateKeyResponse, CreateTokenRequest, CreateTokenResponse, DecideRequest,
-    DecideResponse, DecisionKind, DeclassifyRequest, DeclassifyResponse,
+    CloseTaskRequest, CloseTaskResponse, CompletionsQuery, CompletionsResponse,
+    CompletionsStreamQuery, CreateKeyRequest, CreateKeyResponse, CreateTokenRequest,
+    CreateTokenResponse, DecideRequest, DecideResponse, DecisionKind, DeclassifyRequest,
+    DeclassifyResponse, DeleteGroupScopedSetsResponse, DeleteMcpSchemaResponse,
     DeletePolicyDocumentResponse, DeleteRegistryItemResponse, DeleteResourceGroupResponse,
     DeleteRoleResponse, ERR_FORBIDDEN, ERR_PAYLOAD_TOO_LARGE, ERR_UNAUTHORIZED,
     ERR_UNSUPPORTED_MEDIA_TYPE, EndorseRequest, EndorseResponse, EventsQuery, EventsResponse,
-    FileCompletionRecord, GetPoliciesResponse, GetRegistryResponse, GroupsResponse, HealthResponse,
-    HeartbeatRequest, HeartbeatResponse, IssueApprovalRequest, IssueApprovalResponse,
-    IssueDelegationRequest, IssueDelegationResponse, LaggedEvent, ListKeysResponse,
-    ListPolicyDocumentsResponse, ListResourceGroupsResponse, ListRolesResponse, ListTokensResponse,
-    MetricsResponse, NodeIdentity, OperationTraceResponse, PatchCompletionStatusRequest,
-    PolicyDocumentDetail, PolicyHistoryResponse, PolicyHistoryVersionResponse, PutPoliciesRequest,
-    PutPoliciesResponse, PutPolicyDocumentResponse, PutRegistryRequest, PutRegistryResponse,
-    PutRegistryRoleResponse, QuarantineAgentRequest,
-    QuarantineAgentResponse, RecordRequest, RecordResponse, RegistryDeleteQuery,
-    ResetAgentRiskResponse, ResourceGroup, ResourceRegistryEntry, RevokeKeyResponse,
-    RevokeTokenResponse, RoleSummary, RollbackPolicyRequest, RollbackPolicyResponse,
-    SchemaResponse, SetAgentRolesRequest, TaintStateQuery, TaintStateResponse,
-    TogglePolicyDocumentRequest, UpsertPolicyDocumentRequest, UpsertRegistryAgentRequest,
-    UpsertRegistryResourceRequest, UpsertRegistryRoleRequest, UpsertResourceGroupRequest,
-    UpsertRoleRequest, ValidatePolicyDocumentRequest, ValidatePolicyRequest,
-    ValidatePolicyResponse, VerificationBundleResponse, error_code,
+    FileCompletionRecord, GetPoliciesResponse, GetRegistryResponse, GroupScopedSetsResponse,
+    GroupsResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse, IssueApprovalRequest,
+    IssueApprovalResponse, IssueDelegationRequest, IssueDelegationResponse, LaggedEvent,
+    ListKeysResponse, ListMcpSchemasResponse, ListPolicyDocumentsResponse,
+    ListResourceGroupsResponse, ListRolesResponse, ListTokensResponse, MetricsResponse,
+    NodeIdentity, OperationTraceResponse, PatchCompletionStatusRequest, PolicyDocumentDetail,
+    PolicyHistoryResponse, PolicyHistoryVersionResponse, PutGroupScopedSetsRequest,
+    PutMcpSchemaRequest, PutMcpSchemaResponse, PutPoliciesRequest, PutPoliciesResponse,
+    PutPolicyDocumentResponse, PutRegistryRequest, PutRegistryResponse, PutRegistryRoleResponse,
+    QuarantineAgentRequest, QuarantineAgentResponse, RecordRequest, RecordResponse,
+    RegistryDeleteQuery, ResetAgentRiskResponse, ResourceGroup, ResourceRegistryEntry,
+    RevokeKeyResponse, RevokeTokenResponse, RoleSummary, RollbackPolicyRequest,
+    RollbackPolicyResponse, SchemaResponse, SetAgentRolesRequest, TaintStateQuery,
+    TaintStateResponse, TogglePolicyDocumentRequest, UpsertPolicyDocumentRequest,
+    UpsertRegistryAgentRequest, UpsertRegistryResourceRequest, UpsertRegistryRoleRequest,
+    UpsertResourceGroupRequest, UpsertRoleRequest, ValidatePolicyDocumentRequest,
+    ValidatePolicyRequest, ValidatePolicyResponse, VerificationBundleResponse, error_code,
 };
 use futures_util::stream::{self, Stream};
 use tokio::sync::broadcast;
@@ -207,6 +209,11 @@ impl AuthConfig {
                     "admin endpoint disabled: agent keys are configured without an admin key",
                 )));
             }
+            if headers.contains_key(AUTHORIZATION) {
+                eprintln!(
+                    "dbox-server: warning: received Authorization header on admin endpoint while authentication is disabled"
+                );
+            }
             return Ok(());
         };
         let token = extract_bearer_token(headers).ok_or_else(|| {
@@ -218,10 +225,7 @@ impl AuthConfig {
         if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
             Ok(())
         } else {
-            Err(HttpError(ApiError::new(
-                ERR_FORBIDDEN,
-                "invalid admin key",
-            )))
+            Err(HttpError(ApiError::new(ERR_FORBIDDEN, "invalid admin key")))
         }
     }
 
@@ -366,10 +370,14 @@ pub fn build_router_with_options(
         .route("/v1/health", get(health_handler))
         .route("/v1/metrics", get(metrics_handler))
         .route("/v1/schema", get(schema_handler))
+        .route("/v1/schema/mcp", get(list_mcp_schemas_handler))
         .route(
-            "/v1/verification/bundle",
-            get(verification_bundle_handler),
+            "/v1/schema/mcp/{server}",
+            put(put_mcp_schema_handler)
+                .delete(delete_mcp_schema_handler)
+                .layer(DefaultBodyLimit::max(POLICY_BODY_LIMIT)),
         )
+        .route("/v1/verification/bundle", get(verification_bundle_handler))
         .route(
             "/v1/registry",
             get(get_registry_handler)
@@ -411,10 +419,7 @@ pub fn build_router_with_options(
             "/v1/registry/rollback",
             post(rollback_registry_handler).layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
         )
-        .route(
-            "/v1/operations/completions",
-            get(list_completions_handler),
-        )
+        .route("/v1/operations/completions", get(list_completions_handler))
         .route(
             "/v1/operations/completions/stream",
             get(completions_stream_handler),
@@ -423,10 +428,7 @@ pub fn build_router_with_options(
             "/v1/operations/completions/{completion_id}/status",
             patch(patch_completion_status_handler).layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
         )
-        .route(
-            "/v1/operations/{request_id}",
-            get(operation_trace_handler),
-        )
+        .route("/v1/operations/{request_id}", get(operation_trace_handler))
         .route(
             "/v1/policies",
             get(get_policies_handler)
@@ -500,6 +502,13 @@ pub fn build_router_with_options(
         )
         .route("/v1/agents", get(list_agents_handler))
         .route("/v1/groups", get(list_groups_handler))
+        .route(
+            "/v1/groups/{group_id}/scoped-sets",
+            get(get_group_scoped_sets_handler)
+                .put(put_group_scoped_sets_handler)
+                .delete(delete_group_scoped_sets_handler)
+                .layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
         .route(
             "/v1/keys",
             get(list_keys_handler)
@@ -924,7 +933,11 @@ async fn upsert_role_handler(
 ) -> Result<Json<RoleSummary>, HttpError> {
     let role_id = extract_path_string(path, "role_id")?;
     let Json(req) = payload.map_err(|err| {
-        map_json_rejection(err, error_code::INVALID_EVENT_PAYLOAD, "role upsert request")
+        map_json_rejection(
+            err,
+            error_code::INVALID_EVENT_PAYLOAD,
+            "role upsert request",
+        )
     })?;
     let service = Arc::clone(&state.service);
     let resp = run_blocking(move || service.upsert_role(&role_id, req)).await?;
@@ -1415,11 +1428,7 @@ async fn create_key_handler(
         )));
     }
     let Json(req) = payload.map_err(|err| {
-        map_json_rejection(
-            err,
-            error_code::INVALID_EVENT_PAYLOAD,
-            "create key request",
-        )
+        map_json_rejection(err, error_code::INVALID_EVENT_PAYLOAD, "create key request")
     })?;
     let service = Arc::clone(&state.service);
     let resp = run_blocking(move || service.create_key(req)).await?;
@@ -1507,6 +1516,94 @@ async fn schema_handler(
     Ok(Json(resp))
 }
 
+async fn list_mcp_schemas_handler(
+    _auth: NodeAuth,
+    State(state): State<AppState>,
+) -> Result<Json<ListMcpSchemasResponse>, HttpError> {
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || Ok(service.list_mcp_schemas())).await?;
+    Ok(Json(resp))
+}
+
+async fn put_mcp_schema_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<PutMcpSchemaRequest>, JsonRejection>,
+) -> Result<Json<PutMcpSchemaResponse>, HttpError> {
+    let server = extract_path_string(path, "server")?;
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::INVALID_EVENT_PAYLOAD,
+            "put MCP schema request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.put_mcp_schema(&server, req)).await?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct DeleteMcpSchemaQuery {
+    #[serde(default)]
+    expected_generation: Option<u64>,
+}
+
+async fn delete_mcp_schema_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    Query(query): Query<DeleteMcpSchemaQuery>,
+) -> Result<Json<DeleteMcpSchemaResponse>, HttpError> {
+    let server = extract_path_string(path, "server")?;
+    let service = Arc::clone(&state.service);
+    let resp =
+        run_blocking(move || service.delete_mcp_schema(&server, query.expected_generation)).await?;
+    Ok(Json(resp))
+}
+
+async fn get_group_scoped_sets_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<GroupScopedSetsResponse>, HttpError> {
+    let group_id = extract_path_string(path, "group_id")?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.get_group_scoped_sets(&group_id)).await?;
+    Ok(Json(resp))
+}
+
+async fn put_group_scoped_sets_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<PutGroupScopedSetsRequest>, JsonRejection>,
+) -> Result<Json<GroupScopedSetsResponse>, HttpError> {
+    let group_id = extract_path_string(path, "group_id")?;
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::INVALID_EVENT_PAYLOAD,
+            "put group scoped-sets request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.put_group_scoped_sets(&group_id, req)).await?;
+    Ok(Json(resp))
+}
+
+async fn delete_group_scoped_sets_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<DeleteGroupScopedSetsResponse>, HttpError> {
+    let group_id = extract_path_string(path, "group_id")?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.delete_group_scoped_sets(&group_id)).await?;
+    Ok(Json(resp))
+}
+
 async fn issue_delegation_root_handler(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -1528,10 +1625,34 @@ async fn close_task_handler(
     _auth: AdminAuth,
     State(state): State<AppState>,
     path: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<CloseTaskResponse>, HttpError> {
     let task_id = extract_path_string(path, "task_id")?;
+    let bytes = body.map_err(|err| match err.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => HttpError(ApiError::new(
+            ERR_PAYLOAD_TOO_LARGE,
+            format!("close task request exceeds body size limit: {err}"),
+        )),
+        _ => HttpError(ApiError::new(
+            error_code::INVALID_EVENT_PAYLOAD,
+            format!("invalid close task request body: {err}"),
+        )),
+    })?;
+    let req: CloseTaskRequest = if bytes.is_empty() {
+        CloseTaskRequest::default()
+    } else {
+        serde_json::from_slice(&bytes).map_err(|err| {
+            HttpError(ApiError::new(
+                error_code::INVALID_EVENT_PAYLOAD,
+                format!("invalid close task request JSON: {err}"),
+            ))
+        })?
+    };
     let service = Arc::clone(&state.service);
-    let resp = run_blocking(move || service.close_task(&task_id)).await?;
+    let resp = run_blocking(move || {
+        service.close_task_with_parent(&task_id, req.parent_task_id.as_deref())
+    })
+    .await?;
     Ok(Json(resp))
 }
 
@@ -2008,7 +2129,10 @@ async fn completions_stream_handler(
                             if rec.updated_seq <= last_sent_seq {
                                 continue;
                             }
-                            if ws_filter.as_deref().is_some_and(|ws| rec.workspace_id != ws) {
+                            if ws_filter
+                                .as_deref()
+                                .is_some_and(|ws| rec.workspace_id != ws)
+                            {
                                 continue;
                             }
                             last_sent_seq = rec.updated_seq;
@@ -2112,10 +2236,9 @@ async fn operation_trace_handler(
     let request_id = extract_path_string(path, "request_id")?;
     let enforced_ws = caller.into_bound().map(|b| b.group_id);
     let service = Arc::clone(&state.service);
-    let resp = run_blocking(move || {
-        service.get_operation_trace(&request_id, enforced_ws.as_deref())
-    })
-    .await?;
+    let resp =
+        run_blocking(move || service.get_operation_trace(&request_id, enforced_ws.as_deref()))
+            .await?;
     Ok(Json(resp))
 }
 
@@ -2819,8 +2942,7 @@ permit (principal, action == Box::Action::"fs:read", resource);
             }],
         };
         assert!(auth.validate().is_err());
-        let (addr, handle) =
-            spawn_router(build_router_with_auth(open_test_service(), auth)).await;
+        let (addr, handle) = spawn_router(build_router_with_auth(open_test_service(), auth)).await;
 
         let (status, body) = send_http(
             addr,
@@ -3154,6 +3276,7 @@ permit (principal, action == Box::Action::"fs:read", resource);
             origin: "user-alice".to_string(),
             origin_group: None,
             task_id: "task-http-1".to_string(),
+            parent_task_id: None,
             to_agent: "agent-a".to_string(),
             to_group: "g1".to_string(),
             scopes: vec!["fs:read:path=~/proj/*".to_string()],
@@ -3193,10 +3316,7 @@ permit (principal, action == Box::Action::"fs:read", resource);
         )
         .await;
         assert_eq!(status, 200);
-        let root_token = root_json["delegation_permit"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let root_token = root_json["delegation_permit"].as_str().unwrap().to_string();
 
         // Decide with envelope over HTTP returns taint_version & delegation_task_id.
         let decide_body = serde_json::to_vec(&DecideRequest::with_envelope(
@@ -3299,6 +3419,7 @@ permit (principal, action == Box::Action::"fs:read", resource);
             origin: "redactor".to_string(),
             origin_group: Some("sys".to_string()),
             task_id: "task-red-declass".to_string(),
+            parent_task_id: None,
             to_agent: "redactor".to_string(),
             to_group: "sys".to_string(),
             scopes: vec!["taint:declassify".to_string()],
@@ -3404,12 +3525,7 @@ permit (principal, action == Box::Action::"fs:read", resource);
             remove_defects: vec!["untrusted:web".to_string()],
             requester: "agent-b".to_string(),
             reason: "human verified".to_string(),
-            release_approval: Some(
-                appr_json["release_approval"]
-                    .as_str()
-                    .unwrap()
-                    .to_string(),
-            ),
+            release_approval: Some(appr_json["release_approval"].as_str().unwrap().to_string()),
             delegation_permit: None,
         })
         .unwrap();
@@ -3680,7 +3796,14 @@ tags = ["secret:env:prod"]
             },
         ))
         .unwrap();
-        let (st, _) = send_http(addr, "POST", "/v1/record", &unauth_hdrs, &rec_approved_admin).await;
+        let (st, _) = send_http(
+            addr,
+            "POST",
+            "/v1/record",
+            &unauth_hdrs,
+            &rec_approved_admin,
+        )
+        .await;
         assert_eq!(st, 401);
 
         // 2. Admin Key applies approved digest override on BOTH /v1/decide and /v1/record,
@@ -3852,7 +3975,8 @@ tags = ["secret:env:prod"]
         };
         let (rec_addr, rec_handle) =
             spawn_router(build_router_with_auth(Arc::clone(&rec_svc), rec_auth)).await;
-        let (rec_open_addr, rec_open_handle) = spawn_router(build_router(Arc::clone(&rec_svc))).await;
+        let (rec_open_addr, rec_open_handle) =
+            spawn_router(build_router(Arc::clone(&rec_svc))).await;
 
         let read_resp = serde_json::to_vec(&RecordRequest::new(fs_read_event_json(
             "agent-a",
@@ -3904,7 +4028,12 @@ tags = ["secret:env:prod"]
 
         for (target_addr, hdrs, req_id, recipient) in [
             (rec_addr, admin_hdrs.as_slice(), "rm-admin", "rec-admin"),
-            (rec_addr, scoped_a_hdrs.as_slice(), "rm-scoped", "rec-scoped"),
+            (
+                rec_addr,
+                scoped_a_hdrs.as_slice(),
+                "rm-scoped",
+                "rec-scoped",
+            ),
             (rec_open_addr, unauth_hdrs.as_slice(), "rm-open", "rec-open"),
         ] {
             let body = serde_json::to_vec(&RecordRequest::with_envelope(
@@ -3950,9 +4079,15 @@ tags = ["secret:env:prod"]
         ))
         .unwrap();
         assert_eq!(
-            send_http(rec_addr, "POST", "/v1/record", &scoped_a_hdrs, &unapproved_rec)
-                .await
-                .0,
+            send_http(
+                rec_addr,
+                "POST",
+                "/v1/record",
+                &scoped_a_hdrs,
+                &unapproved_rec
+            )
+            .await
+            .0,
             200
         );
         let state_unappr = rec_svc.taint_state(Some("rec-unappr"), None).unwrap();
@@ -4342,8 +4477,7 @@ when {
             }],
         };
         let service = open_test_service();
-        let (addr, handle) =
-            spawn_router(build_router_with_auth(Arc::clone(&service), auth)).await;
+        let (addr, handle) = spawn_router(build_router_with_auth(Arc::clone(&service), auth)).await;
 
         // Every admin endpoint must reject unauthenticated (401) and agent-key (403) callers.
         for (method, path) in [
@@ -4833,12 +4967,9 @@ when {
         let mut tmp = [0u8; 4096];
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         while tokio::time::Instant::now() < deadline {
-            if tokio::time::timeout(
-                std::time::Duration::from_millis(250),
-                sse_stream.readable(),
-            )
-            .await
-            .is_err()
+            if tokio::time::timeout(std::time::Duration::from_millis(250), sse_stream.readable())
+                .await
+                .is_err()
             {
                 continue;
             }
@@ -4876,7 +5007,10 @@ when {
         assert_eq!(comps[0]["review_status"], "Ready");
         assert_eq!(comps[1]["review_status"], "Superseded");
         assert_eq!(comps[0]["content_sha256"], sha1);
-        assert_eq!(comps[0]["effective_conf_classes"], serde_json::json!(["secret:env"]));
+        assert_eq!(
+            comps[0]["effective_conf_classes"],
+            serde_json::json!(["secret:env"])
+        );
         let comp_id = comps[0]["completion_id"].as_u64().unwrap();
         let obj_ver = comps[0]["object_version"].as_u64().unwrap();
 
@@ -4956,17 +5090,13 @@ when {
         .await;
         assert_eq!(st, 200);
         assert_eq!(approved_list["completions"].as_array().unwrap().len(), 1);
-        assert_eq!(approved_list["completions"][0]["reviewer_id"], "env-redactor");
+        assert_eq!(
+            approved_list["completions"][0]["reviewer_id"],
+            "env-redactor"
+        );
 
         // 5. GET /v1/operations/{request_id} returns unified operation trace with model_hash.
-        let (st, trace) = send_http(
-            addr,
-            "GET",
-            "/v1/operations/comp-w1",
-            &admin_hdrs,
-            b"",
-        )
-        .await;
+        let (st, trace) = send_http(addr, "GET", "/v1/operations/comp-w1", &admin_hdrs, b"").await;
         assert_eq!(st, 200);
         assert_eq!(trace["request_id"], "comp-w1");
         assert!(trace["model_hash"].as_str().is_some_and(|s| !s.is_empty()));
@@ -5004,7 +5134,8 @@ permit (principal, action == Box::Action::"fs:read", resource);
 forbid (principal, action == Box::Action::"fs:read", resource)
 when { context.input.path == "/workspace/risky.txt" };
 "#;
-        let mut deleg = crate::DelegationConfig::with_key("k1", b"http-deleg-key-0123456789".to_vec());
+        let mut deleg =
+            crate::DelegationConfig::with_key("k1", b"http-deleg-key-0123456789".to_vec());
         deleg.risk_threshold = 1;
         let service = Arc::new(
             PdpService::open_with_security(
@@ -5048,13 +5179,26 @@ when { context.input.path == "/workspace/risky.txt" };
         // 1. GET /v1/verification/bundle: Admin 200, Agent 403.
         let (st, _) = send_http(addr, "GET", "/v1/verification/bundle", &agent_hdrs, b"").await;
         assert_eq!(st, 403);
-        let (st, bundle) = send_http(addr, "GET", "/v1/verification/bundle", &admin_hdrs, b"").await;
+        let (st, bundle) =
+            send_http(addr, "GET", "/v1/verification/bundle", &admin_hdrs, b"").await;
         assert_eq!(st, 200);
         assert_eq!(bundle["generation"], 0);
         assert!(bundle["model_hash"].as_str().is_some_and(|s| !s.is_empty()));
-        assert!(bundle["registry_hash"].as_str().is_some_and(|s| !s.is_empty()));
-        assert!(bundle["policy_hash"].as_str().is_some_and(|s| !s.is_empty()));
-        assert!(bundle["schema_hash"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            bundle["registry_hash"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(
+            bundle["policy_hash"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(
+            bundle["schema_hash"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
         assert!(bundle["document_spans"].is_array());
         assert!(!bundle["schema_cedar"].as_str().unwrap().contains("flow_ok"));
         assert!(bundle["runtime_controls"].is_object());
@@ -5131,7 +5275,10 @@ when { context.input.path == "/workspace/risky.txt" };
             &req_no_deleg,
         )
         .await;
-        assert_eq!(st, 403, "require_delegation key must reject missing permit: {err_no_deleg}");
+        assert_eq!(
+            st, 403,
+            "require_delegation key must reject missing permit: {err_no_deleg}"
+        );
 
         // Issue delegation permit and verify `delegation` serde alias works in Envelope!
         let root_req = serde_json::to_vec(&serde_json::json!({
@@ -5206,7 +5353,11 @@ when { context.input.path == "/workspace/risky.txt" };
         .unwrap();
         let (st, appr1) = send_http(addr, "POST", "/v1/approvals", &admin_hdrs, &appr_body).await;
         assert_eq!(st, 200);
-        assert!(appr1["release_approval"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            appr1["release_approval"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
         let (st, appr2) =
             send_http(addr, "POST", "/v1/taint/approval", &admin_hdrs, &appr_body).await;
         assert_eq!(st, 200);
@@ -5404,20 +5555,32 @@ when {
             "/workspace/.env",
         )))
         .unwrap();
-        assert_eq!(send_http(addr, "POST", "/v1/decide", &coder_a_hdrs, &read_env).await.0, 200);
+        assert_eq!(
+            send_http(addr, "POST", "/v1/decide", &coder_a_hdrs, &read_env)
+                .await
+                .0,
+            200
+        );
 
-        let victim_write_req = serde_json::to_vec(&DecideRequest::new(
-            event_to_json(&build_event(
+        let victim_write_req =
+            serde_json::to_vec(&DecideRequest::new(event_to_json(&build_event(
                 &NodeIdentity::new("coder-a", "ws-victim"),
                 dbox_proto::ACTION_FS_WRITE,
                 KIND_REQUEST,
                 "shared-req-id",
-                &[("path", Value::String("/workspace/outbox/report.md".to_string()))],
+                &[(
+                    "path",
+                    Value::String("/workspace/outbox/report.md".to_string()),
+                )],
                 None,
-            )),
-        ))
-        .unwrap();
-        assert_eq!(send_http(addr, "POST", "/v1/decide", &coder_a_hdrs, &victim_write_req).await.0, 200);
+            ))))
+            .unwrap();
+        assert_eq!(
+            send_http(addr, "POST", "/v1/decide", &coder_a_hdrs, &victim_write_req)
+                .await
+                .0,
+            200
+        );
 
         // Open SSE stream for ws-victim BEFORE write + Scanning + Approved + Superseded!
         let sse_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -5444,10 +5607,22 @@ when {
                 KIND_RESPONSE,
                 "shared-req-id",
                 &[
-                    ("path", Value::String("/workspace/outbox/report.md".to_string())),
-                    ("operation", dbox_proto::entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content")),
+                    (
+                        "path",
+                        Value::String("/workspace/outbox/report.md".to_string()),
+                    ),
+                    (
+                        "operation",
+                        dbox_proto::entity_value(
+                            dbox_proto::FS_WRITE_OPERATION_TYPE,
+                            "write_content",
+                        ),
+                    ),
                 ],
-                Some(&[("result", dbox_proto::entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"))]),
+                Some(&[(
+                    "result",
+                    dbox_proto::entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"),
+                )]),
             )),
             dbox_proto::RequestEnvelope {
                 file_meta: Some(meta_shared),
@@ -5456,28 +5631,63 @@ when {
             },
         ))
         .unwrap();
-        assert_eq!(send_http(addr, "POST", "/v1/record", &coder_a_hdrs, &victim_write_resp).await.0, 200);
+        assert_eq!(
+            send_http(
+                addr,
+                "POST",
+                "/v1/record",
+                &coder_a_hdrs,
+                &victim_write_resp
+            )
+            .await
+            .0,
+            200
+        );
 
         // 1. Cross-workspace GET /v1/operations/{request_id}:
         //    Event-only record in ws-victim MUST NOT be visible to ws-attacker (403, no workspace leak).
-        let victim_ev_only = serde_json::to_vec(&dbox_proto::RecordRequest::new(
-            event_to_json(&build_event(
+        let victim_ev_only = serde_json::to_vec(&dbox_proto::RecordRequest::new(event_to_json(
+            &build_event(
                 &NodeIdentity::new("coder-a", "ws-victim"),
                 dbox_proto::ACTION_FS_READ,
                 KIND_RESPONSE,
                 "victim-event-only",
                 &[
                     ("path", Value::String("/workspace/secret.txt".to_string())),
-                    ("operation", dbox_proto::entity_value(dbox_proto::FS_READ_OPERATION_TYPE, "read_content")),
+                    (
+                        "operation",
+                        dbox_proto::entity_value(
+                            dbox_proto::FS_READ_OPERATION_TYPE,
+                            "read_content",
+                        ),
+                    ),
                 ],
-                Some(&[("result", dbox_proto::entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"))]),
-            )),
-        ))
+                Some(&[(
+                    "result",
+                    dbox_proto::entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"),
+                )]),
+            ),
+        )))
         .unwrap();
-        assert_eq!(send_http(addr, "POST", "/v1/record", &coder_a_hdrs, &victim_ev_only).await.0, 200);
-        let (st, err_ev) = send_http(addr, "GET", "/v1/operations/victim-event-only", &coder_b_hdrs, b"").await;
+        assert_eq!(
+            send_http(addr, "POST", "/v1/record", &coder_a_hdrs, &victim_ev_only)
+                .await
+                .0,
+            200
+        );
+        let (st, err_ev) = send_http(
+            addr,
+            "GET",
+            "/v1/operations/victim-event-only",
+            &coder_b_hdrs,
+            b"",
+        )
+        .await;
         assert_eq!(st, 403);
-        assert!(!err_ev.to_string().contains("ws-victim"), "must not leak foreign workspace name: {err_ev}");
+        assert!(
+            !err_ev.to_string().contains("ws-victim"),
+            "must not leak foreign workspace name: {err_ev}"
+        );
 
         // Attacker submits same `shared-req-id` in ws-attacker -> trace MUST ONLY show ws-attacker's data!
         let attacker_dec = serde_json::to_vec(&DecideRequest::new(fs_read_event_json(
@@ -5488,8 +5698,20 @@ when {
             "/workspace/readme.md",
         )))
         .unwrap();
-        assert_eq!(send_http(addr, "POST", "/v1/decide", &coder_b_hdrs, &attacker_dec).await.0, 200);
-        let (st, attacker_trace) = send_http(addr, "GET", "/v1/operations/shared-req-id", &coder_b_hdrs, b"").await;
+        assert_eq!(
+            send_http(addr, "POST", "/v1/decide", &coder_b_hdrs, &attacker_dec)
+                .await
+                .0,
+            200
+        );
+        let (st, attacker_trace) = send_http(
+            addr,
+            "GET",
+            "/v1/operations/shared-req-id",
+            &coder_b_hdrs,
+            b"",
+        )
+        .await;
         assert_eq!(st, 200);
         assert_eq!(attacker_trace["workspace_id"], "ws-attacker");
         assert!(
@@ -5509,10 +5731,22 @@ when {
                 KIND_RESPONSE,
                 "attacker-w1",
                 &[
-                    ("path", Value::String("/workspace/outbox/report.md".to_string())),
-                    ("operation", dbox_proto::entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content")),
+                    (
+                        "path",
+                        Value::String("/workspace/outbox/report.md".to_string()),
+                    ),
+                    (
+                        "operation",
+                        dbox_proto::entity_value(
+                            dbox_proto::FS_WRITE_OPERATION_TYPE,
+                            "write_content",
+                        ),
+                    ),
                 ],
-                Some(&[("result", dbox_proto::entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"))]),
+                Some(&[(
+                    "result",
+                    dbox_proto::entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"),
+                )]),
             )),
             dbox_proto::RequestEnvelope {
                 file_meta: Some(meta_shared),
@@ -5521,13 +5755,34 @@ when {
             },
         ))
         .unwrap();
-        assert_eq!(send_http(addr, "POST", "/v1/record", &coder_b_hdrs, &attacker_write_resp).await.0, 200);
+        assert_eq!(
+            send_http(
+                addr,
+                "POST",
+                "/v1/record",
+                &coder_b_hdrs,
+                &attacker_write_resp
+            )
+            .await
+            .0,
+            200
+        );
 
-        let (st, victim_comps) = send_http(addr, "GET", "/v1/operations/completions?workspace_id=ws-victim", &redactor_a_hdrs, b"").await;
+        let (st, victim_comps) = send_http(
+            addr,
+            "GET",
+            "/v1/operations/completions?workspace_id=ws-victim",
+            &redactor_a_hdrs,
+            b"",
+        )
+        .await;
         assert_eq!(st, 200);
         let v_arr = victim_comps["completions"].as_array().unwrap();
         assert_eq!(v_arr.len(), 1);
-        assert_eq!(v_arr[0]["review_status"], "Ready", "attacker write must not supersede victim completion");
+        assert_eq!(
+            v_arr[0]["review_status"], "Ready",
+            "attacker write must not supersede victim completion"
+        );
         let victim_comp_id = v_arr[0]["completion_id"].as_u64().unwrap();
         assert_eq!(
             victim_comps["latest_completion_id"].as_u64().unwrap(),
@@ -5544,7 +5799,10 @@ when {
             br#"{"status":"Rejected","reason":"unauthorized"}"#,
         )
         .await;
-        assert_eq!(st, 403, "coder with inherited reviewer role must not PATCH completion status");
+        assert_eq!(
+            st, 403,
+            "coder with inherited reviewer role must not PATCH completion status"
+        );
 
         // Cross-workspace redactor-b MUST be rejected on PATCH without leaking ws-victim!
         let (st, cross_patch_err) = send_http(
@@ -5583,11 +5841,25 @@ when {
             "reason": "clean-outbox"
         }))
         .unwrap();
-        let (st, _) = send_http(addr, "POST", "/v1/taint/declassify", &redactor_a_hdrs, &decl_body).await;
+        let (st, _) = send_http(
+            addr,
+            "POST",
+            "/v1/taint/declassify",
+            &redactor_a_hdrs,
+            &decl_body,
+        )
+        .await;
         assert_eq!(st, 200);
 
         // Attacker's completion in ws-attacker MUST NOT have been marked Approved by ws-victim's declassify!
-        let (st, att_comps) = send_http(addr, "GET", "/v1/operations/completions?workspace_id=ws-attacker", &redactor_b_hdrs, b"").await;
+        let (st, att_comps) = send_http(
+            addr,
+            "GET",
+            "/v1/operations/completions?workspace_id=ws-attacker",
+            &redactor_b_hdrs,
+            b"",
+        )
+        .await;
         assert_eq!(st, 200);
         assert_eq!(att_comps["completions"][0]["review_status"], "Ready");
 
@@ -5600,10 +5872,22 @@ when {
                 KIND_RESPONSE,
                 "victim-w2",
                 &[
-                    ("path", Value::String("/workspace/outbox/report.md".to_string())),
-                    ("operation", dbox_proto::entity_value(dbox_proto::FS_WRITE_OPERATION_TYPE, "write_content")),
+                    (
+                        "path",
+                        Value::String("/workspace/outbox/report.md".to_string()),
+                    ),
+                    (
+                        "operation",
+                        dbox_proto::entity_value(
+                            dbox_proto::FS_WRITE_OPERATION_TYPE,
+                            "write_content",
+                        ),
+                    ),
                 ],
-                Some(&[("result", dbox_proto::entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"))]),
+                Some(&[(
+                    "result",
+                    dbox_proto::entity_value(dbox_proto::FS_RESPONSE_RESULT_TYPE, "completed"),
+                )]),
             )),
             dbox_proto::RequestEnvelope {
                 file_meta: Some(meta_shared),
@@ -5612,19 +5896,21 @@ when {
             },
         ))
         .unwrap();
-        assert_eq!(send_http(addr, "POST", "/v1/record", &coder_a_hdrs, &victim_w2).await.0, 200);
+        assert_eq!(
+            send_http(addr, "POST", "/v1/record", &coder_a_hdrs, &victim_w2)
+                .await
+                .0,
+            200
+        );
 
         // Read SSE stream and assert Ready, Scanning, Approved, AND Superseded all arrived live!
         let mut sse_buf = Vec::new();
         let mut tmp = [0u8; 8192];
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         while tokio::time::Instant::now() < deadline {
-            if tokio::time::timeout(
-                std::time::Duration::from_millis(200),
-                sse_stream.readable(),
-            )
-            .await
-            .is_err()
+            if tokio::time::timeout(std::time::Duration::from_millis(200), sse_stream.readable())
+                .await
+                .is_err()
             {
                 break;
             }
@@ -5647,7 +5933,13 @@ when {
             }
         }
         let sse_text = String::from_utf8_lossy(&sse_buf);
-        for expected in ["\"Ready\"", "\"Scanning\"", "\"Approved\"", "\"Superseded\"", "victim-w2"] {
+        for expected in [
+            "\"Ready\"",
+            "\"Scanning\"",
+            "\"Approved\"",
+            "\"Superseded\"",
+            "victim-w2",
+        ] {
             assert!(
                 sse_text.contains(expected),
                 "live completions SSE stream must emit {expected}, got:\n{sse_text}"
@@ -5701,7 +5993,10 @@ permit (principal, action == Box::Action::"fs:read", resource);
                 &body,
             )
             .await;
-            assert_eq!(st, 403, "POST /v1/keys must fail closed without admin_token: {resp}");
+            assert_eq!(
+                st, 403,
+                "POST /v1/keys must fail closed without admin_token: {resp}"
+            );
             handle.abort();
             let _ = handle.await;
             wait_close();
@@ -5906,7 +6201,12 @@ tags = ["secret:env:prod"]
             },
         ))
         .unwrap();
-        assert_eq!(send_http(addr, "POST", "/v1/decide", &a_hdrs, &req_a1).await.0, 200);
+        assert_eq!(
+            send_http(addr, "POST", "/v1/decide", &a_hdrs, &req_a1)
+                .await
+                .0,
+            200
+        );
 
         let req_b1 = serde_json::to_vec(&DecideRequest::with_envelope(
             fs_read_event_json("agent-b", "ws-2", KIND_REQUEST, "b-t1", "/work/plain.txt"),
@@ -5916,7 +6216,12 @@ tags = ["secret:env:prod"]
             },
         ))
         .unwrap();
-        assert_eq!(send_http(addr, "POST", "/v1/decide", &b_hdrs, &req_b1).await.0, 200);
+        assert_eq!(
+            send_http(addr, "POST", "/v1/decide", &b_hdrs, &req_b1)
+                .await
+                .0,
+            200
+        );
 
         // Wait past max_task_ttl_secs (1s) and trigger quarantine on agent-a@ws-1.
         tokio::time::sleep(Duration::from_millis(1_150)).await;
@@ -5928,7 +6233,12 @@ tags = ["secret:env:prod"]
             },
         ))
         .unwrap();
-        assert_eq!(send_http(addr, "POST", "/v1/decide", &a_hdrs, &req_a2).await.0, 200);
+        assert_eq!(
+            send_http(addr, "POST", "/v1/decide", &a_hdrs, &req_a2)
+                .await
+                .0,
+            200
+        );
 
         // Admin sees both the structured quarantine alert and global spread alert.
         let (st, admin_state) = send_http(addr, "GET", "/v1/taint/state", &adm_hdrs, b"").await;
@@ -6192,7 +6502,10 @@ tags = ["res:tmp"]
             "/v1/registry/roles/temp-role?expected_generation=0&updated_by=ops&note=stale",
         ] {
             let (st_conf, conf_body) = send_http(addr, "DELETE", path, &adm_hdrs, b"").await;
-            assert_eq!(st_conf, 409, "stale delete {path} must return 409: {conf_body}");
+            assert_eq!(
+                st_conf, 409,
+                "stale delete {path} must return 409: {conf_body}"
+            );
             assert_eq!(
                 conf_body["error"]["code"],
                 error_code::POLICY_GENERATION_CONFLICT
@@ -6268,6 +6581,270 @@ tags = ["res:tmp"]
         assert_eq!(entry_for(3).comment.as_deref(), Some("drop-tmp-res"));
         assert_eq!(entry_for(4).author.as_deref(), Some("ops-carol"));
         assert_eq!(entry_for(4).comment.as_deref(), Some("drop-temp-role"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn http_mcp_schema_group_scoped_sets_and_close_task_parent_routes_enforce_admin_auth() {
+        let reg = dbox_proto::RegistryConfig::from_toml_str(
+            r#"
+[[resources]]
+id = "sub-secret"
+match = ["fs:~/proj/sub.txt"]
+tags = ["secret:sub"]
+"#,
+        )
+        .expect("parse registry");
+        let service = Arc::new(
+            PdpService::open_with_security(
+                PdpConfig {
+                    db_path: None,
+                    initial_policy: Some(
+                        r#"@id("allow_read") permit (principal, action == Box::Action::"fs:read", resource);"#
+                            .to_string(),
+                    ),
+                    ..PdpConfig::default()
+                },
+                crate::RuntimeOptions::default(),
+                crate::SecurityConfig {
+                    delegation: Some(crate::DelegationConfig::with_key(
+                        "k1",
+                        b"http-routes-test-key-0123456789".to_vec(),
+                    )),
+                    registry: Some(reg),
+                    ifc_enabled: true,
+                    ..crate::SecurityConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let auth = AuthConfig {
+            admin_token: Some("adm-routes".to_string()),
+            scoped_tokens: vec![ScopedToken {
+                token: "agt-routes".to_string(),
+                agent_id: "agent-a".to_string(),
+                group_id: "acme".to_string(),
+            }],
+        };
+        let (addr, handle) = spawn_router(build_router_with_auth(Arc::clone(&service), auth)).await;
+        let adm_hdrs = [("Authorization", "Bearer adm-routes")];
+        let agt_hdrs = [("Authorization", "Bearer agt-routes")];
+        let adm_json_hdrs = [
+            ("Authorization", "Bearer adm-routes"),
+            ("Content-Type", "application/json"),
+        ];
+        let agt_json_hdrs = [
+            ("Authorization", "Bearer agt-routes"),
+            ("Content-Type", "application/json"),
+        ];
+
+        let schema_body = serde_json::to_vec(&serde_json::json!({
+            "schema_cedar": r#"
+namespace orders_mcp {
+  type PingInput = { message: String };
+  action "ping" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: { input: PingInput }
+  };
+}
+"#
+        }))
+        .unwrap();
+
+        // Auth boundaries: GET /v1/schema/mcp accepts NodeAuth (scoped agent or admin),
+        // while PUT/DELETE /v1/schema/mcp/{server} and /v1/groups/{id}/scoped-sets require AdminAuth.
+        let (st_unauth, _) = send_http(addr, "GET", "/v1/schema/mcp", &[], b"").await;
+        assert_eq!(st_unauth, 401);
+        let (st_agt_get_empty, agt_get_empty_val) =
+            send_http(addr, "GET", "/v1/schema/mcp", &agt_hdrs, b"").await;
+        assert_eq!(st_agt_get_empty, 200);
+        assert_eq!(agt_get_empty_val["schemas"].as_array().unwrap().len(), 0);
+        let (st_forbid, _) = send_http(
+            addr,
+            "PUT",
+            "/v1/schema/mcp/orders-mcp",
+            &agt_json_hdrs,
+            &schema_body,
+        )
+        .await;
+        assert_eq!(st_forbid, 403);
+
+        // PUT / GET / DELETE /v1/schema/mcp/orders-mcp
+        let (st_put, put_val) = send_http(
+            addr,
+            "PUT",
+            "/v1/schema/mcp/orders-mcp",
+            &adm_json_hdrs,
+            &schema_body,
+        )
+        .await;
+        assert_eq!(st_put, 200, "put mcp schema failed: {put_val}");
+        assert_eq!(put_val["server"], "orders-mcp");
+        assert_eq!(put_val["namespace"], "orders_mcp");
+
+        let (st_get, get_val) = send_http(addr, "GET", "/v1/schema/mcp", &adm_hdrs, b"").await;
+        assert_eq!(st_get, 200);
+        assert_eq!(get_val["schemas"].as_array().unwrap().len(), 1);
+
+        let (st_agt_get, agt_get_val) =
+            send_http(addr, "GET", "/v1/schema/mcp", &agt_hdrs, b"").await;
+        assert_eq!(st_agt_get, 200);
+        assert_eq!(agt_get_val["schemas"].as_array().unwrap().len(), 1);
+        assert_eq!(agt_get_val["schemas"][0]["server"], "orders-mcp");
+
+        let (st_agt_del, _) =
+            send_http(addr, "DELETE", "/v1/schema/mcp/orders-mcp", &agt_hdrs, b"").await;
+        assert_eq!(st_agt_del, 403);
+
+        // Stale CAS expected_generation on DELETE must return 409 Conflict.
+        let put_gen = put_val["generation"].as_u64().unwrap();
+        let (st_del_stale, _) = send_http(
+            addr,
+            "DELETE",
+            &format!(
+                "/v1/schema/mcp/orders-mcp?expected_generation={}",
+                put_gen + 99
+            ),
+            &adm_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st_del_stale, 409);
+
+        let (st_del, del_val) = send_http(
+            addr,
+            "DELETE",
+            &format!("/v1/schema/mcp/orders-mcp?expected_generation={put_gen}"),
+            &adm_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st_del, 200);
+        assert_eq!(del_val["deleted"], true);
+
+        // PUT / GET / DELETE /v1/groups/acme/scoped-sets
+        let sets_body = serde_json::to_vec(&serde_json::json!({
+            "rules": [{
+                "scope_key": "mcp:notify-mcp/send_alert",
+                "role": "notifier",
+                "targets": ["alice@acme.example"],
+                "channels": ["email"]
+            }]
+        }))
+        .unwrap();
+        let (st_sets_forbid, _) = send_http(
+            addr,
+            "PUT",
+            "/v1/groups/acme/scoped-sets",
+            &agt_json_hdrs,
+            &sets_body,
+        )
+        .await;
+        assert_eq!(st_sets_forbid, 403);
+
+        let (st_sets_put, sets_put_val) = send_http(
+            addr,
+            "PUT",
+            "/v1/groups/acme/scoped-sets",
+            &adm_json_hdrs,
+            &sets_body,
+        )
+        .await;
+        assert_eq!(st_sets_put, 200, "put scoped sets failed: {sets_put_val}");
+        assert_eq!(sets_put_val["rules"].as_array().unwrap().len(), 1);
+
+        let (st_sets_get, sets_get_val) =
+            send_http(addr, "GET", "/v1/groups/acme/scoped-sets", &adm_hdrs, b"").await;
+        assert_eq!(st_sets_get, 200);
+        assert_eq!(sets_get_val["group_id"], "acme");
+        assert_eq!(sets_get_val["rules"].as_array().unwrap().len(), 1);
+
+        let (st_sets_del, sets_del_val) = send_http(
+            addr,
+            "DELETE",
+            "/v1/groups/acme/scoped-sets",
+            &adm_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st_sets_del, 200);
+        assert_eq!(sets_del_val["deleted"], true);
+
+        // POST /v1/tasks/{task_id}/close with optional parent_task_id JSON body merges taint upward.
+        let sub_root = service
+            .issue_delegation_root(IssueDelegationRequest {
+                origin: "alice".to_string(),
+                origin_group: None,
+                task_id: "task-http-sub".to_string(),
+                parent_task_id: None,
+                to_agent: "agent-a".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec!["fs:read:path=~/proj/**".to_string()],
+                max_hops: 2,
+                max_fanout: 2,
+                max_total: 4,
+                ttl_secs: 600,
+                redelegate: false,
+                cross_group_allowed: false,
+                clearance: vec!["secret:sub".to_string()],
+            })
+            .unwrap();
+        let read_ev = dbox_proto::build_event(
+            &dbox_proto::NodeIdentity::new("agent-a", "acme"),
+            dbox_proto::ACTION_FS_READ,
+            dbox_proto::KIND_REQUEST,
+            "r-http-sub",
+            &[
+                (
+                    "path",
+                    dogwood_language::Value::String("~/proj/sub.txt".to_string()),
+                ),
+                (
+                    "operation",
+                    dbox_proto::entity_value(dbox_proto::FS_READ_OPERATION_TYPE, "read_content"),
+                ),
+            ],
+            None,
+        );
+        let env = dbox_proto::RequestEnvelope {
+            delegation_permit: Some(sub_root.delegation_permit),
+            task_id: Some("task-http-sub".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            service
+                .decide_with_envelope(read_ev, Some(&env), None)
+                .unwrap()
+                .decision,
+            dbox_proto::DecisionKind::Allow
+        );
+
+        let close_body = serde_json::to_vec(&serde_json::json!({
+            "parent_task_id": "task-http-parent"
+        }))
+        .unwrap();
+        let (st_close, close_val) = send_http(
+            addr,
+            "POST",
+            "/v1/task/task-http-sub/close",
+            &adm_json_hdrs,
+            &close_body,
+        )
+        .await;
+        assert_eq!(st_close, 200, "close task with parent failed: {close_val}");
+        assert_eq!(close_val["closed"], true);
+        let merged = service
+            .taint_state(Some("agent-a"), Some("task-http-parent"))
+            .unwrap();
+        assert!(
+            merged
+                .principals
+                .iter()
+                .any(|p| p.label.conf.contains("secret:sub")),
+            "POST /v1/tasks/{{id}}/close with parent_task_id must merge taint upward"
+        );
 
         handle.abort();
     }

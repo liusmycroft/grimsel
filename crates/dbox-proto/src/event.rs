@@ -360,6 +360,140 @@ pub fn build_event(
     builder.build()
 }
 
+/// Normalizes an MCP server name into its canonical Cedar namespace identifier.
+///
+/// Preserves ASCII alphanumeric characters and `_`, replacing all other characters with `_`.
+/// Prepends `_` if empty or starting with an ASCII digit, and appends `_` for Cedar keywords.
+pub fn mcp_action_namespace(server: &str) -> String {
+    let mut identifier = String::with_capacity(server.len() + 1);
+    for ch in server.chars() {
+        identifier.push(if ch.is_ascii_alphanumeric() || ch == '_' {
+            ch
+        } else {
+            '_'
+        });
+    }
+    if identifier.as_bytes().first().is_none_or(u8::is_ascii_digit) {
+        identifier.insert(0, '_');
+    }
+    if matches!(
+        identifier.as_str(),
+        "true" | "false" | "if" | "then" | "else" | "in" | "is" | "like" | "has" | "__cedar"
+    ) {
+        identifier.push('_');
+    }
+    identifier
+}
+
+/// Normalizes an MCP server glob pattern into a pattern suitable for matching Cedar namespaces,
+/// preserving `*` wildcard characters while mapping non-identifier literals to `_`.
+pub fn mcp_action_namespace_pattern(pattern: &str) -> String {
+    if pattern == "*" || pattern == "**" {
+        return pattern.to_string();
+    }
+    let mut out = String::with_capacity(pattern.len() + 1);
+    for ch in pattern.chars() {
+        out.push(if ch.is_ascii_alphanumeric() || ch == '_' || ch == '*' {
+            ch
+        } else {
+            '_'
+        });
+    }
+    if out.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        out.insert(0, '_');
+    }
+    if matches!(
+        out.as_str(),
+        "true" | "false" | "if" | "then" | "else" | "in" | "is" | "like" | "has" | "__cedar"
+    ) {
+        out.push('_');
+    }
+    out
+}
+
+/// Extracts `(server_namespace, tool_name)` when `event` is a per-tool namespaced MCP action
+/// (`<ServerNs>::Action::"<tool>"` with `<ServerNs> != "Box"`).
+pub fn extract_namespaced_mcp_action(event: &Event) -> Option<(&str, &str)> {
+    let ns = event.namespace();
+    if ns.len() == 2 && ns[1] == "Action" && !ns[0].is_empty() && ns[0] != "Box" {
+        Some((ns[0].as_str(), event.action()))
+    } else {
+        None
+    }
+}
+
+/// Constructs a Dogwood [`Event`] under a custom action `namespace` (for example
+/// `&["orders_mcp", "Action"]`) with structured [`Value`] inputs and optional outputs.
+///
+/// - `requestId` is written only to `logged` fields (never to `request_context`).
+/// - When `inputs` is [`Value::Object`], each entry is written to both `logged` (`input.<k>`)
+///   and `request_context` (`input.<k>`). Empty objects still populate `input = {}`.
+/// - When `kind == "response"` ([`KIND_RESPONSE`]) and `outputs` is `Some(Value::Object(_))`,
+///   each entry is written to both `logged` (`output.<k>`) and `request_context` (`output.<k>`).
+pub fn build_namespaced_event(
+    identity: &NodeIdentity,
+    namespace: &[&str],
+    action: &str,
+    kind: &str,
+    request_id: &str,
+    inputs: Value,
+    outputs: Option<Value>,
+) -> Event {
+    let mut builder = Event::builder_for(namespace, action, kind)
+        .principal_for(PRINCIPAL_TYPE, &identity.agent_id)
+        .resource_for(RESOURCE_TYPE, &identity.group_id)
+        .logged_field("requestId", Value::String(request_id.to_string()));
+
+    match inputs {
+        Value::Object(map) if map.is_empty() => {
+            builder = builder
+                .logged_field("input", Value::Object(std::collections::BTreeMap::new()))
+                .request_context_field("input", Value::Object(std::collections::BTreeMap::new()));
+        }
+        Value::Object(map) => {
+            for (name, value) in map {
+                builder = builder
+                    .field("input", &name, value.clone())
+                    .request_context("input", &name, value);
+            }
+        }
+        other => {
+            builder = builder
+                .logged_field("input", other.clone())
+                .request_context_field("input", other);
+        }
+    }
+
+    if kind == KIND_RESPONSE
+        && let Some(out_val) = outputs
+    {
+        match out_val {
+            Value::Object(map) if map.is_empty() => {
+                builder = builder
+                    .logged_field("output", Value::Object(std::collections::BTreeMap::new()))
+                    .request_context_field(
+                        "output",
+                        Value::Object(std::collections::BTreeMap::new()),
+                    );
+            }
+            Value::Object(map) => {
+                for (name, value) in map {
+                    builder = builder
+                        .field("output", &name, value.clone())
+                        .request_context("output", &name, value);
+                }
+            }
+            other => {
+                builder = builder
+                    .logged_field("output", other.clone())
+                    .request_context_field("output", other);
+            }
+        }
+    }
+
+    builder.build()
+}
+
 /// Extracts the entity ID from a top-level event scope attribute (e.g. `"principal"` or `"resource"`).
 pub fn extract_entity_id(event: &Event, scope_attr_name: &str) -> Option<String> {
     match event.scope_attr(scope_attr_name, &[]) {
@@ -737,5 +871,77 @@ mod tests {
         assert_eq!(clamp_len(0), 0);
         assert_eq!(clamp_len(42), 42);
         assert_eq!(clamp_len(usize::MAX), i64::MAX);
+    }
+
+    #[test]
+    fn build_namespaced_event_roundtrips_structured_inputs_and_outputs() {
+        assert_eq!(mcp_action_namespace("orders-mcp"), "orders_mcp");
+        assert_eq!(mcp_action_namespace("99-notify"), "_99_notify");
+        assert_eq!(mcp_action_namespace("if"), "if_");
+        assert_eq!(mcp_action_namespace_pattern("orders-*"), "orders_*");
+        assert_eq!(mcp_action_namespace_pattern("*"), "*");
+
+        let id = NodeIdentity::new("alice", "acme");
+        let mut inputs = std::collections::BTreeMap::new();
+        inputs.insert("order_id".to_string(), Value::String("ord-42".to_string()));
+        inputs.insert("amount".to_string(), Value::Int(150));
+
+        let mut outputs = std::collections::BTreeMap::new();
+        outputs.insert("outcome".to_string(), Value::String("approved".to_string()));
+        outputs.insert(
+            "content_sha256".to_string(),
+            Value::String("deadbeef".to_string()),
+        );
+
+        let req = build_namespaced_event(
+            &id,
+            &["orders_mcp", "Action"],
+            "create_order",
+            KIND_REQUEST,
+            "req-ns-1",
+            Value::Object(inputs.clone()),
+            Some(Value::Object(outputs.clone())),
+        );
+        assert_eq!(req.namespace(), &["orders_mcp", "Action"]);
+        assert_eq!(req.action(), "create_order");
+        assert_eq!(
+            extract_namespaced_mcp_action(&req),
+            Some(("orders_mcp", "create_order"))
+        );
+        assert_eq!(
+            req.field("input", "order_id"),
+            Some(&Value::String("ord-42".to_string()))
+        );
+        assert_eq!(req.field("output", "outcome"), None);
+
+        let req_rt = event_from_json(&event_to_json(&req), 1_000).unwrap();
+        assert_eq!(
+            extract_namespaced_mcp_action(&req_rt),
+            Some(("orders_mcp", "create_order"))
+        );
+        assert_eq!(req_rt.field("input", "amount"), Some(&Value::Int(150)));
+        assert_eq!(extract_request_id(&req_rt).as_deref(), Some("req-ns-1"));
+
+        let resp = build_namespaced_event(
+            &id,
+            &["orders_mcp", "Action"],
+            "create_order",
+            KIND_RESPONSE,
+            "req-ns-1",
+            Value::Object(inputs),
+            Some(Value::Object(outputs)),
+        );
+        let resp_rt = event_from_json(&event_to_json(&resp), 1_001).unwrap();
+        assert_eq!(
+            resp_rt.field("output", "outcome"),
+            Some(&Value::String("approved".to_string()))
+        );
+        assert_eq!(
+            resp_rt.request_context_path(&["output".into(), "content_sha256".into()]),
+            Some(&Value::String("deadbeef".to_string()))
+        );
+
+        let box_ev = build_event(&id, ACTION_MCP_CALL, KIND_REQUEST, "req-box", &[], None);
+        assert_eq!(extract_namespaced_mcp_action(&box_ev), None);
     }
 }

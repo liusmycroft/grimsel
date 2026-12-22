@@ -1105,8 +1105,8 @@ fn server_url_override_precedence_and_validation() {
         ])
         .output()
         .expect("spawn dbox-redactor status with GRIMSEL_SERVER_URL");
-    let env_json: serde_json::Value = serde_json::from_slice(&env_status.stdout)
-        .expect("status --json must emit valid JSON");
+    let env_json: serde_json::Value =
+        serde_json::from_slice(&env_status.stdout).expect("status --json must emit valid JSON");
     assert_eq!(env_json["server_url"], env_url);
 
     let cli_status = Command::new(bin)
@@ -1176,8 +1176,9 @@ fn env_url_precedence_prefers_grimsel_server_url_over_pdp_and_legacy() {
 
     // Legacy DBOX_PDP_URL fallback still resolves when primary env vars are unset.
     assert_eq!(
-        resolve_env_server_url_with(|k| (k == LEGACY_PDP_URL_ENV)
-            .then(|| "http://legacy.tertiary:8080".to_string()))
+        resolve_env_server_url_with(
+            |k| (k == LEGACY_PDP_URL_ENV).then(|| "http://legacy.tertiary:8080".to_string())
+        )
         .as_deref(),
         Some("http://legacy.tertiary:8080")
     );

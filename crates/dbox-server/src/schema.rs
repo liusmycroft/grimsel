@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
-use dbox_proto::{project_label_classes, sha256_hex};
+use dbox_proto::{McpSchemaEntry, mcp_action_namespace, project_label_classes, sha256_hex};
 use dogwood_language::{PolicySchema, ServiceSchema, Value};
 
 const ACTIONS_CEDARSCHEMA: &str =
@@ -14,6 +15,13 @@ pub(crate) const GRIMSEL_SCHEMA_VERSION: &str = "2.1.0";
 const EXPECTED_CALLER_RESOURCE_DECLS: usize = 3;
 const EXPECTED_CONTEXT_DECLS: usize = 11;
 const EXPECTED_AGENT_ENTITY_DECLS: usize = 1;
+
+const MCP_CALL_OUTPUT_EXTENSION: &str = r#"
+type McpCallOutput = {
+  outcome?: String,
+  content_sha256?: String
+};
+"#;
 
 // Note on schema stability: `AgentHandoffInput.to_group` and `AgentMessageInput.to_group`
 // carry the target workspace/group identifier and keep the field name `to_group` for
@@ -60,6 +68,9 @@ type DboxCtx = {
   res_conf?: Set<String>,
   res_integ?: Set<String>,
   res_tags?: Set<String>,
+  scoped_targets: Set<String>,
+  scoped_channels: Set<String>,
+  scoped_pair_matched: Bool,
   transition?: DboxTransition,
   risk: Long
 };
@@ -140,6 +151,8 @@ pub(crate) struct BoxSchemas {
     pub(crate) action_schema: String,
     pub(crate) event_schema: String,
     pub(crate) schema_hash: String,
+    pub(crate) mcp_fragments: Vec<McpSchemaEntry>,
+    pub(crate) mcp_namespace_to_server: BTreeMap<String, String>,
 }
 
 /// Verified delegation context injected into `context.dbox.delegation` during authorization.
@@ -186,6 +199,9 @@ pub(crate) struct DboxContextInput<'a> {
     pub(crate) res_conf: Option<&'a BTreeSet<String>>,
     pub(crate) res_integ: Option<&'a BTreeSet<String>>,
     pub(crate) res_tags: Option<&'a BTreeSet<String>>,
+    pub(crate) scoped_targets: Option<&'a BTreeSet<String>>,
+    pub(crate) scoped_channels: Option<&'a BTreeSet<String>>,
+    pub(crate) scoped_pair_matched: bool,
     pub(crate) transition: Option<&'a DboxTransitionCtx>,
     pub(crate) risk: i64,
 }
@@ -230,12 +246,18 @@ pub(crate) fn build_dbox_context_value(input: &DboxContextInput<'_>) -> Value {
     let payload_conf_classes = project_label_classes(input.payload_conf);
     let payload_integ_classes = project_label_classes(input.payload_integ);
 
-    ctx.insert("direct_roles".to_string(), str_set_value(input.direct_roles));
+    ctx.insert(
+        "direct_roles".to_string(),
+        str_set_value(input.direct_roles),
+    );
     ctx.insert("conf".to_string(), str_set_value(input.conf));
     ctx.insert("integ".to_string(), str_set_value(input.integ));
     ctx.insert("conf_classes".to_string(), str_set_value(&conf_classes));
     ctx.insert("integ_classes".to_string(), str_set_value(&integ_classes));
-    ctx.insert("payload_conf".to_string(), str_set_value(input.payload_conf));
+    ctx.insert(
+        "payload_conf".to_string(),
+        str_set_value(input.payload_conf),
+    );
     ctx.insert(
         "payload_integ".to_string(),
         str_set_value(input.payload_integ),
@@ -255,12 +277,24 @@ pub(crate) fn build_dbox_context_value(input: &DboxContextInput<'_>) -> Value {
     if let Some(ri) = input.res_integ {
         ctx.insert("res_integ".to_string(), str_set_value(ri));
     }
-    // Always populate `res_tags` (empty set when no tags matched) so `!context.dbox.res_tags.contains(...)`
-    // in `forbid` rules can never trigger a Cedar missing-attribute runtime error and fail open.
-    let empty_res_tags = BTreeSet::new();
+    // Always populate `res_tags`, `scoped_targets`, and `scoped_channels` (empty sets when
+    // unmatched) so policy checks never trigger missing-attribute runtime errors and fail closed.
+    let empty_set = BTreeSet::new();
     ctx.insert(
         "res_tags".to_string(),
-        str_set_value(input.res_tags.unwrap_or(&empty_res_tags)),
+        str_set_value(input.res_tags.unwrap_or(&empty_set)),
+    );
+    ctx.insert(
+        "scoped_targets".to_string(),
+        str_set_value(input.scoped_targets.unwrap_or(&empty_set)),
+    );
+    ctx.insert(
+        "scoped_channels".to_string(),
+        str_set_value(input.scoped_channels.unwrap_or(&empty_set)),
+    );
+    ctx.insert(
+        "scoped_pair_matched".to_string(),
+        Value::Bool(input.scoped_pair_matched),
     );
     if let Some(tx) = input.transition {
         let from_conf_classes = project_label_classes(&tx.from_conf);
@@ -311,27 +345,482 @@ pub(crate) fn build_dbox_context_value(input: &DboxContextInput<'_>) -> Value {
     Value::Object(ctx)
 }
 
+fn source_declares_type(source: &str, type_name: &str) -> bool {
+    source.lines().any(|line| {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("type") else {
+            return false;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let after_ws = rest.trim_start();
+        let Some(tail) = after_ws.strip_prefix(type_name) else {
+            return false;
+        };
+        tail.is_empty()
+            || tail.starts_with(char::is_whitespace)
+            || tail.starts_with('=')
+            || tail.starts_with('{')
+    })
+}
+
+/// Scans Cedar schema text respecting `//` line comments and `"..."` string literals,
+/// returning `(open_brace_byte_idx, close_brace_byte_idx)` for the matching `{ ... }` block
+/// starting at `open_idx`.
+fn find_matching_brace(source: &str, open_idx: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if bytes.get(open_idx) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Extracts all top-level `namespace <Name> { ... }` blocks from `source` as
+/// `(namespace_name, open_brace_idx, close_brace_idx)`.
+/// Finds all top-level `namespace <Name> { ... }` blocks, returning
+/// `(name, ns_keyword_start, open_brace_idx, close_brace_idx)`.
+fn find_namespace_blocks(source: &str) -> Result<Vec<(String, usize, usize, usize)>, String> {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut blocks = Vec::new();
+    while i < bytes.len() {
+        // Skip whitespace, line comments, and string literals.
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if source[i..].starts_with("namespace")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && bytes
+                .get(i + "namespace".len())
+                .is_some_and(|b| b.is_ascii_whitespace())
+        {
+            let ns_start = i;
+            let mut j = i + "namespace".len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let name_start = j;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b':')
+            {
+                j += 1;
+            }
+            let ns_name = source[name_start..j].trim().to_string();
+            if ns_name.is_empty() {
+                return Err("missing namespace name after `namespace` keyword".to_string());
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) != Some(&b'{') {
+                return Err(format!("expected '{{' after `namespace {ns_name}`"));
+            }
+            let close_idx = find_matching_brace(source, j)
+                .ok_or_else(|| format!("unclosed brace in `namespace {ns_name}`"))?;
+            blocks.push((ns_name, ns_start, j, close_idx));
+            i = close_idx + 1;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(blocks)
+}
+
+fn has_non_comment_tokens(slice: &str) -> bool {
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts the single non-`Box` Cedar namespace declared in an MCP schema fragment,
+/// rejecting any top-level declarations outside that single namespace block.
+pub(crate) fn extract_mcp_fragment_namespace(schema_cedar: &str) -> Result<String, String> {
+    let blocks = find_namespace_blocks(schema_cedar)?;
+    if blocks.len() != 1 {
+        return Err(format!(
+            "MCP schema fragment must declare exactly one `namespace <Name> {{ ... }}` block, found {}",
+            blocks.len()
+        ));
+    }
+    let (ref ns, ns_start, _, close_idx) = blocks[0];
+    if has_non_comment_tokens(&schema_cedar[..ns_start])
+        || has_non_comment_tokens(&schema_cedar[close_idx + 1..])
+    {
+        return Err(
+            "MCP schema fragment must not contain top-level declarations outside its single namespace block"
+                .to_string(),
+        );
+    }
+    if ns == "Box" || ns.starts_with("Box::") {
+        return Err("MCP schema fragment must not declare reserved namespace `Box`".to_string());
+    }
+    if ns.contains("::") || !is_valid_cedar_ident(ns) {
+        return Err(format!(
+            "MCP schema fragment namespace `{ns}` must be a single valid Cedar identifier"
+        ));
+    }
+    Ok(ns.clone())
+}
+
+fn is_valid_cedar_ident(ident: &str) -> bool {
+    let mut chars = ident.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Checks whether a Cedar record body `{ ... }` (excluding its outer braces) declares a
+/// top-level attribute named `attr` (at brace depth 0).
+fn record_body_has_top_level_field(body: &str, attr: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        let end = i;
+                        i += 1;
+                        if depth == 0 && &body[start..end] == attr {
+                            let rest = body[i..].trim_start();
+                            if rest.starts_with(':') || rest.starts_with("?:") {
+                                return true;
+                            }
+                        }
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b if depth == 0 && (b.is_ascii_alphabetic() || b == b'_') => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if &body[start..i] == attr {
+                    let rest = body[i..].trim_start();
+                    if rest.starts_with(':') || rest.starts_with("?:") {
+                        return true;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Finds the byte range `(open_brace, close_brace)` of a top-level `context: { ... }` record
+/// inside an `appliesTo { ... }` body (excluding outer braces).
+fn find_top_level_context_record(body: &str) -> Option<(usize, usize)> {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b if depth == 0 && (b.is_ascii_alphabetic() || b == b'_') => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if &body[start..i] == "context" {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b':') {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if bytes.get(j) == Some(&b'{')
+                            && let Some(close) = find_matching_brace(body, j)
+                        {
+                            return Some((j, close));
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Injects `output?: Box::McpCallOutput` (when absent) and `dbox?: Box::DboxCtx` (when absent)
+/// into every `action ... appliesTo { ... }` declaration inside an MCP server schema fragment.
+fn augment_mcp_fragment_actions(fragment: &str) -> Result<String, String> {
+    let bytes = fragment.as_bytes();
+    let mut insertions: Vec<(usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if &fragment[start..i] == "appliesTo" {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'{') {
+                        let close = find_matching_brace(fragment, j)
+                            .ok_or_else(|| "unclosed brace in `appliesTo` block".to_string())?;
+                        let inner = &fragment[j + 1..close];
+                        if let Some((ctx_open_rel, ctx_close_rel)) =
+                            find_top_level_context_record(inner)
+                        {
+                            let ctx_body = &inner[ctx_open_rel + 1..ctx_close_rel];
+                            let has_output = record_body_has_top_level_field(ctx_body, "output");
+                            let has_dbox = record_body_has_top_level_field(ctx_body, "dbox");
+                            if has_dbox {
+                                return Err(
+                                    "MCP schema fragment must not declare reserved context attribute `dbox`"
+                                        .to_string(),
+                                );
+                            }
+                            let mut parts = Vec::new();
+                            if !has_output {
+                                parts.push("output?: Box::McpCallOutput");
+                            }
+                            parts.push("dbox?: Box::DboxCtx");
+                            if !parts.is_empty() {
+                                let trimmed = ctx_body.trim();
+                                let prefix = if trimmed.is_empty() || trimmed.ends_with(',') {
+                                    " "
+                                } else {
+                                    ", "
+                                };
+                                let insert_pos = j + 1 + ctx_close_rel;
+                                insertions
+                                    .push((insert_pos, format!("{prefix}{} ", parts.join(", "))));
+                            }
+                        } else {
+                            let trimmed = inner.trim();
+                            let prefix = if trimmed.is_empty() || trimmed.ends_with(',') {
+                                " "
+                            } else {
+                                ", "
+                            };
+                            insertions.push((
+                                close,
+                                format!(
+                                    "{prefix}context: {{ output?: Box::McpCallOutput, dbox?: Box::DboxCtx }} "
+                                ),
+                            ));
+                        }
+                        i = close + 1;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    let mut out = fragment.to_string();
+    insertions.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (pos, text) in insertions {
+        out.insert_str(pos, &text);
+    }
+    Ok(out)
+}
+
 fn augment_actions_cedarschema(source: &str) -> Result<String, String> {
+    let blocks = find_namespace_blocks(source)?;
+    let (_, box_open, box_close) = blocks
+        .iter()
+        .find(|(ns, _, _, _)| ns == "Box")
+        .map(|(ns, _, open, close)| (ns.as_str(), *open, *close))
+        .ok_or_else(|| "missing `namespace Box { ... }` in actions.cedarschema".to_string())?;
+
+    let prefix = &source[..box_open + 1];
+    let box_body = &source[box_open + 1..box_close];
+    let suffix = &source[box_close..];
+
+    let has_mcp_call_output = source_declares_type(box_body, "McpCallOutput");
     let mut context_replaced = 0usize;
     let mut agent_entity_replaced = 0usize;
-    let mut augmented = String::with_capacity(source.len() + DBOX_SCHEMA_EXTENSION.len() + 256);
-    for line in source.lines() {
+    let mut in_mcp_call_action = false;
+    let mut augmented_body =
+        String::with_capacity(box_body.len() + DBOX_SCHEMA_EXTENSION.len() + 256);
+
+    for line in box_body.lines() {
         let trimmed = line.trim();
+        if trimmed.starts_with(r#"action "mcp:call""#) {
+            in_mcp_call_action = true;
+        }
         if trimmed == "entity Agent;" {
             let indent = &line[..line.len() - line.trim_start().len()];
-            augmented.push_str(indent);
-            augmented.push_str("entity Role in [Role];\n");
-            augmented.push_str(indent);
-            augmented.push_str("entity Agent in [Role];\n");
+            augmented_body.push_str(indent);
+            augmented_body.push_str("entity Role in [Role];\n");
+            augmented_body.push_str(indent);
+            augmented_body.push_str("entity Agent in [Role];\n");
             agent_entity_replaced += 1;
         } else if trimmed.starts_with("context: {") && trimmed.ends_with('}') {
             let close_idx = line.rfind('}').expect("trimmed line ends with '}'");
-            augmented.push_str(line[..close_idx].trim_end());
-            augmented.push_str(", dbox?: DboxCtx }\n");
+            let before_close = line[..close_idx].trim_end();
+            augmented_body.push_str(before_close);
+            if in_mcp_call_action
+                && !before_close.contains("output?:")
+                && !before_close.contains("output:")
+            {
+                augmented_body.push_str(", output?: McpCallOutput");
+            }
+            if !before_close.contains("dbox?:") && !before_close.contains("dbox:") {
+                augmented_body.push_str(", dbox?: DboxCtx");
+            }
+            augmented_body.push_str(" }\n");
             context_replaced += 1;
         } else {
-            augmented.push_str(line);
-            augmented.push('\n');
+            augmented_body.push_str(line);
+            augmented_body.push('\n');
+        }
+        if in_mcp_call_action && trimmed.ends_with(';') {
+            in_mcp_call_action = false;
         }
     }
     if context_replaced != EXPECTED_CONTEXT_DECLS {
@@ -344,15 +833,30 @@ fn augment_actions_cedarschema(source: &str) -> Result<String, String> {
             "expected exactly {EXPECTED_AGENT_ENTITY_DECLS} `entity Agent;` declaration in actions.cedarschema, found {agent_entity_replaced}"
         ));
     }
-    let close_pos = augmented
-        .rfind('}')
-        .ok_or_else(|| "missing closing '}' in actions.cedarschema".to_string())?;
-    augmented.insert_str(close_pos, DBOX_SCHEMA_EXTENSION);
+
+    let mut augmented = String::with_capacity(
+        prefix.len()
+            + augmented_body.len()
+            + MCP_CALL_OUTPUT_EXTENSION.len()
+            + DBOX_SCHEMA_EXTENSION.len()
+            + suffix.len()
+            + 16,
+    );
+    augmented.push_str(prefix);
+    augmented.push_str(&augmented_body);
+    if !has_mcp_call_output {
+        augmented.push_str(MCP_CALL_OUTPUT_EXTENSION);
+    }
+    augmented.push_str(DBOX_SCHEMA_EXTENSION);
+    augmented.push_str(suffix);
+    if !augmented.ends_with('\n') {
+        augmented.push('\n');
+    }
     Ok(augmented)
 }
 
 /// Returns the augmented Cedar action schema (`.cedarschema`) including `DboxCtx`,
-/// `DboxTransition`, and `dbox` actions (without `flow_ok`).
+/// `DboxTransition`, `McpCallOutput`, and `dbox` actions (without `flow_ok`).
 pub fn augmented_action_schema() -> Result<String, String> {
     augment_actions_cedarschema(ACTIONS_CEDARSCHEMA)
 }
@@ -392,13 +896,71 @@ pub fn compute_schema_hash(action_schema: &str, event_schema: &str) -> String {
     sha256_hex(&bytes)
 }
 
-/// Loads `box` schemas and deterministically overlays `callerResource` pinning and `dbox` extensions.
-pub(crate) fn load_box_schemas() -> Result<BoxSchemas, String> {
+/// Composes the base augmented `Box` schema with zero or more external per-tool MCP server
+/// Cedar schema fragments (`namespace <ServerNs> { ... action "<tool>" appliesTo { ... } }`),
+/// injecting `, output?: Box::McpCallOutput` (when absent) and `, dbox?: Box::DboxCtx` into
+/// every tool action context and folding all fragments into `schema_hash`.
+pub(crate) fn compose_box_and_mcp_schemas(
+    mcp_fragments: &[McpSchemaEntry],
+) -> Result<BoxSchemas, String> {
     let event_schema = pinned_event_schema()?;
-    let action_schema = augmented_action_schema()?;
+    let base_action_schema = augment_actions_cedarschema(ACTIONS_CEDARSCHEMA)?;
+
+    let mut canonical_fragments: Vec<McpSchemaEntry> = Vec::with_capacity(mcp_fragments.len());
+    let mut seen_servers = BTreeSet::new();
+    let mut ns_to_server: BTreeMap<String, String> = BTreeMap::new();
+
+    for entry in mcp_fragments {
+        let server = entry.server.trim();
+        if server.is_empty() || server.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(format!(
+                "invalid MCP server name `{}`: must be non-empty without whitespace or control characters",
+                entry.server
+            ));
+        }
+        if !seen_servers.insert(server.to_string()) {
+            return Err(format!("duplicate MCP schema server `{server}`"));
+        }
+        let declared_ns = extract_mcp_fragment_namespace(&entry.schema_cedar)?;
+        let effective_ns = if entry.namespace.trim().is_empty() {
+            declared_ns.clone()
+        } else {
+            let trimmed_ns = entry.namespace.trim();
+            if trimmed_ns != declared_ns {
+                return Err(format!(
+                    "MCP schema namespace mismatch for server `{server}`: declared `{declared_ns}`, expected `{trimmed_ns}`"
+                ));
+            }
+            declared_ns
+        };
+        if let Some(existing_server) = ns_to_server.insert(effective_ns.clone(), server.to_string())
+        {
+            return Err(format!(
+                "MCP namespace collision on `{effective_ns}` between servers `{existing_server}` and `{server}`"
+            ));
+        }
+        canonical_fragments.push(McpSchemaEntry {
+            server: server.to_string(),
+            namespace: effective_ns,
+            schema_cedar: entry.schema_cedar.clone(),
+        });
+    }
+    canonical_fragments.sort_by(|a, b| a.server.cmp(&b.server));
+
+    let mut action_schema = base_action_schema;
+    for entry in &canonical_fragments {
+        let transformed = augment_mcp_fragment_actions(&entry.schema_cedar)?;
+        if !action_schema.ends_with('\n') {
+            action_schema.push('\n');
+        }
+        action_schema.push('\n');
+        action_schema.push_str(transformed.trim());
+        action_schema.push('\n');
+    }
+
     let schema_hash = compute_schema_hash(&action_schema, &event_schema);
     let policy = PolicySchema::from_cedarschema_str(&action_schema)
-        .map_err(|err| format!("failed to load augmented actions.cedarschema: {err}"))?;
+        .map_err(|err| format!("failed to load composed actions.cedarschema: {err}"))?;
     let service = ServiceSchema::builder()
         .event_schema_str(&event_schema)
         .build()
@@ -410,7 +972,76 @@ pub(crate) fn load_box_schemas() -> Result<BoxSchemas, String> {
         action_schema,
         event_schema,
         schema_hash,
+        mcp_fragments: canonical_fragments,
+        mcp_namespace_to_server: ns_to_server,
     })
+}
+
+/// Loads all `*.cedarschema` MCP server schema fragments from `dir` (sorted by filename).
+///
+/// The server name is derived from each file's stem (for example `orders-mcp.cedarschema`
+/// registers server `"orders-mcp"`), and the Cedar namespace is extracted from the file's
+/// `namespace <Name> { ... }` declaration.
+pub fn load_mcp_schema_dir(dir: &Path) -> Result<Vec<McpSchemaEntry>, String> {
+    let entries = std::fs::read_dir(dir).map_err(|err| {
+        format!(
+            "failed to read MCP schema directory `{}`: {err}",
+            dir.display()
+        )
+    })?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            format!(
+                "failed to enumerate MCP schema directory `{}`: {err}",
+                dir.display()
+            )
+        })?;
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("cedarschema") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    let mut fragments = Vec::with_capacity(paths.len());
+    for path in paths {
+        let server = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "MCP schema file `{}` has an invalid server stem",
+                    path.display()
+                )
+            })?
+            .to_string();
+        let schema_cedar = std::fs::read_to_string(&path)
+            .map_err(|err| format!("failed to read MCP schema file `{}`: {err}", path.display()))?;
+        let namespace = extract_mcp_fragment_namespace(&schema_cedar).map_err(|err| {
+            format!(
+                "invalid MCP schema file `{}` (expected namespace like `{}`): {err}",
+                path.display(),
+                mcp_action_namespace(&server)
+            )
+        })?;
+        fragments.push(McpSchemaEntry {
+            server,
+            namespace,
+            schema_cedar,
+        });
+    }
+    // Validate full composition up front so startup fails closed on invalid schemas.
+    let _ = compose_box_and_mcp_schemas(&fragments)?;
+    Ok(fragments)
+}
+
+/// Loads `box` schemas and deterministically overlays `callerResource` pinning and `dbox` extensions.
+#[cfg(test)]
+pub(crate) fn load_box_schemas() -> Result<BoxSchemas, String> {
+    compose_box_and_mcp_schemas(&[])
 }
 
 #[cfg(test)]
@@ -590,6 +1221,9 @@ when {
                     res_conf: None,
                     res_integ: None,
                     res_tags: Some(&vault_tags),
+                    scoped_targets: None,
+                    scoped_channels: None,
+                    scoped_pair_matched: false,
                     transition: None,
                     risk: 0,
                 }),
@@ -617,6 +1251,9 @@ when {
                     res_conf: None,
                     res_integ: None,
                     res_tags: Some(&vault_tags),
+                    scoped_targets: None,
+                    scoped_channels: None,
+                    scoped_pair_matched: false,
                     transition: None,
                     risk: 0,
                 }),
@@ -676,6 +1313,9 @@ when {
                 res_conf: Some(&env_prod),
                 res_integ: Some(&empty),
                 res_tags: None,
+                scoped_targets: None,
+                scoped_channels: None,
+                scoped_pair_matched: false,
                 transition: Some(&tx),
                 risk: 0,
             }),
@@ -709,6 +1349,9 @@ when {
                     res_conf: None,
                     res_integ: None,
                     res_tags: None,
+                    scoped_targets: None,
+                    scoped_channels: None,
+                    scoped_pair_matched: false,
                     transition: None,
                     risk: 0,
                 }),
@@ -741,7 +1384,8 @@ when {
             .expect_err("schema missing entity Agent; must fail");
         assert!(err.contains("expected exactly 1 `entity Agent;`"));
 
-        let dup_agent = ACTIONS_CEDARSCHEMA.replace("entity Agent;", "entity Agent;\nentity Agent;");
+        let dup_agent =
+            ACTIONS_CEDARSCHEMA.replace("entity Agent;", "entity Agent;\nentity Agent;");
         let err = augment_actions_cedarschema(&dup_agent)
             .expect_err("schema with duplicate entity Agent; must fail");
         assert!(err.contains("expected exactly 1 `entity Agent;`"));
@@ -855,6 +1499,9 @@ when {
                 res_conf: None,
                 res_integ: None,
                 res_tags: Some(&migration_tags),
+                scoped_targets: None,
+                scoped_channels: None,
+                scoped_pair_matched: false,
                 transition: None,
                 risk: 0,
             }),
@@ -873,10 +1520,22 @@ when {
     fn schema_v2_1_supports_integ_classes_clearance_always_res_tags_and_review_status() {
         assert_eq!(GRIMSEL_SCHEMA_VERSION, "2.1.0");
         let schemas = load_box_schemas().expect("v2.1.0 schema loads");
-        assert!(schemas.action_schema.contains("from_integ_classes: Set<String>"));
-        assert!(schemas.action_schema.contains("removed_integ_classes: Set<String>"));
+        assert!(
+            schemas
+                .action_schema
+                .contains("from_integ_classes: Set<String>")
+        );
+        assert!(
+            schemas
+                .action_schema
+                .contains("removed_integ_classes: Set<String>")
+        );
         assert!(schemas.action_schema.contains("clearance?: Set<String>"));
-        assert!(schemas.action_schema.contains("action \"operation:review_status\""));
+        assert!(
+            schemas
+                .action_schema
+                .contains("action \"operation:review_status\"")
+        );
 
         let policy_src = r#"
 @id("permit_http")
@@ -963,6 +1622,9 @@ when {
                 res_conf: None,
                 res_integ: None,
                 res_tags: None,
+                scoped_targets: None,
+                scoped_channels: None,
+                scoped_pair_matched: false,
                 transition: None,
                 risk: 0,
             }),
@@ -1000,7 +1662,10 @@ when {
             KIND_REQUEST,
             "req-endorse-classes",
             &[
-                ("object_id", Value::String("path:/workspace/outbox/a.md".to_string())),
+                (
+                    "object_id",
+                    Value::String("path:/workspace/outbox/a.md".to_string()),
+                ),
                 ("content_sha256", Value::String("deadbeef".to_string())),
                 ("requester", Value::String("agent-coder-1".to_string())),
                 ("approver", Value::String("redactor".to_string())),
@@ -1021,6 +1686,9 @@ when {
                 res_conf: Some(&empty),
                 res_integ: Some(&mcp_issues),
                 res_tags: None,
+                scoped_targets: None,
+                scoped_channels: None,
+                scoped_pair_matched: false,
                 transition: Some(&endorse_tx),
                 risk: 0,
             }),
@@ -1045,7 +1713,10 @@ when {
                 ("completion_id", Value::Int(7)),
                 ("status", Value::String("Scanning".to_string())),
                 ("object_ref", Value::String("inode:1:42:0".to_string())),
-                ("path", Value::String("/workspace/outbox/report.md".to_string())),
+                (
+                    "path",
+                    Value::String("/workspace/outbox/report.md".to_string()),
+                ),
             ],
             None,
         )
@@ -1062,6 +1733,9 @@ when {
                 res_conf: None,
                 res_integ: None,
                 res_tags: None,
+                scoped_targets: None,
+                scoped_channels: None,
+                scoped_pair_matched: false,
                 transition: None,
                 risk: 0,
             }),
@@ -1073,6 +1747,293 @@ when {
             resp.diagnostics()
                 .determining()
                 .any(|r| r.id() == "review_status_permit")
+        );
+    }
+
+    #[test]
+    fn mcp_call_output_and_dynamic_per_tool_schema_composition_and_dir_load() {
+        let base = load_box_schemas().expect("base schemas should load");
+        assert!(base.action_schema.contains("type McpCallOutput"));
+        assert!(base.action_schema.contains("outcome?: String"));
+        assert!(base.action_schema.contains("content_sha256?: String"));
+        assert!(base.action_schema.contains("scoped_targets: Set<String>"));
+        assert!(base.action_schema.contains("scoped_channels: Set<String>"));
+
+        // Upstream schema that already declares `type McpCallOutput` must not duplicate it.
+        let aug_existing =
+            augment_actions_cedarschema(ACTIONS_CEDARSCHEMA).expect("idempotent McpCallOutput");
+        assert_eq!(aug_existing.matches("type McpCallOutput").count(), 1);
+
+        // Older upstream schema omitting `type McpCallOutput` and `output?: McpCallOutput`
+        // receives both safely without conflict.
+        let without_mcp_output = ACTIONS_CEDARSCHEMA
+            .replace(
+                "type McpCallOutput = {\n  outcome?: String,\n  content_sha256?: String\n};\n",
+                "",
+            )
+            .replace(
+                "context: { input: McpCallInput, output?: McpCallOutput }",
+                "context: { input: McpCallInput }",
+            );
+        assert!(!without_mcp_output.contains("McpCallOutput"));
+        let aug_injected =
+            augment_actions_cedarschema(&without_mcp_output).expect("inject McpCallOutput");
+        assert_eq!(aug_injected.matches("type McpCallOutput").count(), 1);
+        assert!(aug_injected.contains("output?: McpCallOutput"));
+
+        // Compose two external MCP server fragments (orders-mcp and notify-mcp).
+        let orders_frag = r#"
+namespace orders_mcp {
+  type CreateOrderInput = {
+    order_id: String,
+    amount: Long
+  };
+  action "create_order" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: {
+      input: CreateOrderInput
+    }
+  };
+}
+"#;
+        let notify_frag = r#"
+namespace notify_mcp {
+  type SendAlertInput = {
+    target: String,
+    channel: String,
+    body: String
+  };
+  action "send_alert" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: { input: SendAlertInput }
+  };
+}
+"#;
+        let entries = vec![
+            McpSchemaEntry {
+                server: "orders-mcp".to_string(),
+                namespace: "orders_mcp".to_string(),
+                schema_cedar: orders_frag.to_string(),
+            },
+            McpSchemaEntry {
+                server: "notify-mcp".to_string(),
+                namespace: "notify_mcp".to_string(),
+                schema_cedar: notify_frag.to_string(),
+            },
+        ];
+        let composed = compose_box_and_mcp_schemas(&entries).expect("compose MCP schemas");
+        assert_ne!(composed.schema_hash, base.schema_hash);
+        assert_eq!(
+            composed
+                .mcp_namespace_to_server
+                .get("orders_mcp")
+                .map(String::as_str),
+            Some("orders-mcp")
+        );
+        assert!(composed.action_schema.contains("dbox?: Box::DboxCtx"));
+        assert!(
+            composed
+                .action_schema
+                .contains("output?: Box::McpCallOutput")
+        );
+
+        // Verify policies referencing per-tool MCP actions, McpCallOutput, and scoped_targets/channels
+        // parse, lower, validate, and evaluate cleanly.
+        let policy_src = r#"
+@id("permit_send_alert_when_scoped")
+permit (
+    principal,
+    action == notify_mcp::Action::"send_alert",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.scoped_targets.contains(context.input.target) &&
+    context.dbox.scoped_channels.contains(context.input.channel)
+};
+
+@id("permit_create_order_after_approved_call")
+permit (
+    principal,
+    action == orders_mcp::Action::"create_order",
+    resource
+)
+when {
+    context.input.amount > 0
+}
+when temporal {
+    formerly within 5m Box::Action::"mcp:call"::response{
+        input.server: "orders-mcp",
+        input.tool: "check_credit",
+        output.outcome: "approved"
+    }
+};
+"#;
+        let parsed = ParsedPolicySet::parse(policy_src, &composed.service)
+            .expect("per-tool MCP policy parses")
+            .with_ids(IdSource::Annotation)
+            .expect("ids assign");
+        let lowered = parsed
+            .lower(&composed.policy)
+            .expect("per-tool policy lowers");
+        let validation = Validator::new().validate(&lowered);
+        assert!(
+            validation.validation_passed(),
+            "validation errors: {:?}",
+            validation
+                .validation_errors()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        );
+
+        let mut authorizer = Authorizer::builder(lowered)
+            .partition_temporal()
+            .mirror_rule(MirrorRule::Strict)
+            .build()
+            .expect("authorizer builds");
+
+        let id = NodeIdentity::new("alice", "acme");
+        let empty = BTreeSet::new();
+        let allowed_targets = BTreeSet::from(["bob@acme.example".to_string()]);
+        let allowed_channels = BTreeSet::from(["email".to_string()]);
+
+        let mut alert_in = BTreeMap::new();
+        alert_in.insert(
+            "target".to_string(),
+            Value::String("bob@acme.example".to_string()),
+        );
+        alert_in.insert("channel".to_string(), Value::String("email".to_string()));
+        alert_in.insert(
+            "body".to_string(),
+            Value::String("Order shipped".to_string()),
+        );
+        let alert_ev = dbox_proto::build_namespaced_event(
+            &id,
+            &["notify_mcp", "Action"],
+            "send_alert",
+            KIND_REQUEST,
+            "req-alert-1",
+            Value::Object(alert_in.clone()),
+            None,
+        )
+        .into_builder()
+        .request_context_field(
+            "dbox",
+            build_dbox_context_value(&DboxContextInput {
+                delegation: None,
+                direct_roles: &empty,
+                conf: &empty,
+                integ: &empty,
+                payload_conf: &empty,
+                payload_integ: &empty,
+                res_conf: None,
+                res_integ: None,
+                res_tags: None,
+                scoped_targets: Some(&allowed_targets),
+                scoped_channels: Some(&allowed_channels),
+                scoped_pair_matched: false,
+                transition: None,
+                risk: 0,
+            }),
+        )
+        .build();
+        assert_eq!(
+            authorizer.submit(&alert_ev).unwrap().unwrap().decision(),
+            Decision::Allow
+        );
+
+        // Missing scoped sets -> empty sets -> fail closed!
+        let alert_denied = dbox_proto::build_namespaced_event(
+            &id,
+            &["notify_mcp", "Action"],
+            "send_alert",
+            KIND_REQUEST,
+            "req-alert-2",
+            Value::Object(alert_in),
+            None,
+        )
+        .into_builder()
+        .request_context_field(
+            "dbox",
+            build_dbox_context_value(&DboxContextInput {
+                delegation: None,
+                direct_roles: &empty,
+                conf: &empty,
+                integ: &empty,
+                payload_conf: &empty,
+                payload_integ: &empty,
+                res_conf: None,
+                res_integ: None,
+                res_tags: None,
+                scoped_targets: None,
+                scoped_channels: None,
+                scoped_pair_matched: false,
+                transition: None,
+                risk: 0,
+            }),
+        )
+        .build();
+        assert_eq!(
+            authorizer
+                .submit(&alert_denied)
+                .unwrap()
+                .unwrap()
+                .decision(),
+            Decision::Deny
+        );
+
+        // Directory loader roundtrip.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("orders-mcp.cedarschema"), orders_frag).unwrap();
+        std::fs::write(dir.path().join("notify-mcp.cedarschema"), notify_frag).unwrap();
+        let loaded = load_mcp_schema_dir(dir.path()).expect("load_mcp_schema_dir");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].server, "notify-mcp");
+        assert_eq!(loaded[1].server, "orders-mcp");
+
+        // Reject fragments with top-level declarations outside the single target namespace.
+        let top_level_frag = r#"
+type LeakedTopLevel = { x: String };
+namespace extra_mcp {
+  action "ping" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: { input: { ok: Bool } }
+  };
+}
+"#;
+        let top_err = compose_box_and_mcp_schemas(&[McpSchemaEntry {
+            server: "extra-mcp".to_string(),
+            namespace: "extra_mcp".to_string(),
+            schema_cedar: top_level_frag.to_string(),
+        }])
+        .unwrap_err();
+        assert!(
+            top_err.contains("top-level declarations outside"),
+            "unexpected error: {top_err}"
+        );
+
+        // Reject fragments whose action context shadows reserved `dbox`.
+        let shadow_frag = r#"
+namespace shadow_mcp {
+  action "ping" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: { input: { ok: Bool }, dbox: { fake: Bool } }
+  };
+}
+"#;
+        let shadow_err = compose_box_and_mcp_schemas(&[McpSchemaEntry {
+            server: "shadow-mcp".to_string(),
+            namespace: "shadow_mcp".to_string(),
+            schema_cedar: shadow_frag.to_string(),
+        }])
+        .unwrap_err();
+        assert!(
+            shadow_err.contains("reserved context attribute `dbox`"),
+            "unexpected error: {shadow_err}"
         );
     }
 }

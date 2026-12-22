@@ -668,11 +668,7 @@ pub fn run_upgrade(
     {
         let include_grimsel = oh.include_grimsel.unwrap_or_else(|| {
             oh.mode == OpenHandsAttachMode::FullStack
-                && state
-                    .grimsel
-                    .as_ref()
-                    .map(|g| g.managed_by_stack.as_str())
-                    != Some("grimsel")
+                && state.grimsel.as_ref().map(|g| g.managed_by_stack.as_str()) != Some("grimsel")
         });
         let openhands_state_dir = if oh.mode == OpenHandsAttachMode::AttachLevelCInPlace {
             recovered_inplace_state_dir.clone()

@@ -545,6 +545,7 @@ fn ro_runtime_cacheable_is_false_under_delegation_token() {
             origin: "user-alice".to_string(),
             origin_group: None,
             task_id: "task-ro".to_string(),
+            parent_task_id: None,
             to_agent: "agent-d".to_string(),
             to_group: "g1".to_string(),
             scopes: vec!["fs:read:path=/usr/lib/**".to_string()],

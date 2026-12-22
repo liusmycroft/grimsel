@@ -373,7 +373,11 @@ fn resolve_pdp_url(
     if let Some(url) = cli_pdp.filter(|v| !v.trim().is_empty()) {
         return Ok(url);
     }
-    for env_name in [ENV_GRIMSEL_SERVER_URL, ENV_GRIMSEL_PDP_URL, ENV_DBOX_PDP_URL] {
+    for env_name in [
+        ENV_GRIMSEL_SERVER_URL,
+        ENV_GRIMSEL_PDP_URL,
+        ENV_DBOX_PDP_URL,
+    ] {
         if let Some(url) = env_lookup(env_name).filter(|v| !v.trim().is_empty()) {
             return Ok(url);
         }
@@ -731,7 +735,10 @@ mod tests {
                 ..
             } => {
                 assert_eq!(workspace_id, "prod-service");
-                assert_eq!(agent_key.as_deref(), Some(concat!("grk_", "agt_", "deadbeef")));
+                assert_eq!(
+                    agent_key.as_deref(),
+                    Some(concat!("grk_", "agt_", "deadbeef"))
+                );
                 assert_eq!(token, None);
                 assert_eq!(delegation_permit.as_deref(), Some("deleg-shell"));
                 assert_eq!(task_id.as_deref(), Some("task-shell"));
@@ -913,14 +920,10 @@ mod tests {
 
         // Empty environment values are ignored.
         let mut empty_env_cfg = NodeConfig::new("http://127.0.0.1:8080", "agent-a");
-        let empty_warnings = apply_cli_env_to_node_config(
-            &mut empty_env_cfg,
-            None,
-            None,
-            None,
-            None,
-            |_| Some(String::new()),
-        );
+        let empty_warnings =
+            apply_cli_env_to_node_config(&mut empty_env_cfg, None, None, None, None, |_| {
+                Some(String::new())
+            });
         assert!(empty_warnings.is_empty());
         assert_eq!(empty_env_cfg.auth_token, None);
         assert_eq!(empty_env_cfg.delegation_token, None);

@@ -229,7 +229,11 @@ pub struct PeerRule {
     /// Peer agent identifier (`Box::Agent`).
     pub agent_id: String,
     /// Optional peer workspace identifier (`Box::Resource`).
-    #[serde(default, alias = "workspace_id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "workspace_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub group_id: Option<String>,
 }
 

@@ -18,24 +18,24 @@ use axum::routing::any;
 use dbox_proto::{
     ACTION_AGENT_MESSAGE, ACTION_FS_DELETE, ACTION_FS_MOVE, ACTION_FS_READ, ACTION_FS_WRITE,
     ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_SHELL_EXEC, ACTION_SHELL_SPAWN,
-    ACTION_TAINT_DECLASSIFY, AgentsResponse, AuditDecisionsResponse,
-    CompletionsResponse, DecideRequest, DecideResponse, DecisionKind, DeclassifyRequest,
-    EndorseRequest, Event, FS_DELETE_OPERATION_TYPE, FS_MOVE_OPERATION_TYPE,
-    FS_READ_OPERATION_TYPE, FS_RESPONSE_RESULT_TYPE, FS_WRITE_OPERATION_TYPE, FileObjectMeta,
-    FileReviewStatus, HeartbeatRequest, IssueApprovalRequest, IssueApprovalResponse,
-    IssueDelegationRequest, IssueDelegationResponse, KIND_ERROR, KIND_REQUEST, KIND_RESPONSE,
-    NodeIdentity, OperationLifecycleState, OperationTraceResponse, PutPoliciesRequest,
-    RecordRequest, RegistryConfig, RequestEnvelope, RollbackPolicyRequest, TaintLabel,
-    TaintStateResponse, Value, build_event, entity_value, error_code, event_to_json, sha256_hex,
+    ACTION_TAINT_DECLASSIFY, AgentsResponse, AuditDecisionsResponse, CompletionsResponse,
+    DecideRequest, DecideResponse, DecisionKind, DeclassifyRequest, EndorseRequest, Event,
+    FS_DELETE_OPERATION_TYPE, FS_MOVE_OPERATION_TYPE, FS_READ_OPERATION_TYPE,
+    FS_RESPONSE_RESULT_TYPE, FS_WRITE_OPERATION_TYPE, FileObjectMeta, FileReviewStatus,
+    HeartbeatRequest, IssueApprovalRequest, IssueApprovalResponse, IssueDelegationRequest,
+    IssueDelegationResponse, KIND_ERROR, KIND_REQUEST, KIND_RESPONSE, NodeIdentity,
+    OperationLifecycleState, OperationTraceResponse, PutPoliciesRequest, RecordRequest,
+    RegistryConfig, RequestEnvelope, RollbackPolicyRequest, TaintLabel, TaintStateResponse, Value,
+    build_event, entity_value, error_code, event_to_json, sha256_hex,
 };
 use dbox_redactor::{
-    CompletionAction, FiltersConfig, PathMapping, PRESET_SECRETS_DEFAULT, RedactorConfig,
+    CompletionAction, FiltersConfig, PRESET_SECRETS_DEFAULT, PathMapping, RedactorConfig,
     RedactorDaemon, ReviewConfig, ScriptFilterConfig, ServerConfig, WatchConfig,
 };
 use dbox_server::{
     AuthConfig, ControlPlaneConfig, DelegationConfig, HttpOptions, LayeredBootstrapConfig,
-    PdpConfig, PdpService, RoRuntimeCacheConfig, RuntimeOptions, ScopedToken,
-    SecurityConfig, build_router_with_options,
+    PdpConfig, PdpService, RoRuntimeCacheConfig, RuntimeOptions, ScopedToken, SecurityConfig,
+    build_router_with_options,
 };
 use serde_json::{Value as JsonValue, json};
 use tokio::net::TcpListener;
@@ -349,7 +349,9 @@ async fn send_json_http(
     }
     let (status, _, body_str) = send_raw_http(addr, method, path, &headers, &payload).await;
     let parsed: JsonValue = serde_json::from_str(&body_str).unwrap_or_else(|err| {
-        panic!("expected JSON response for {method} {path} (HTTP {status}), got `{body_str}`: {err}")
+        panic!(
+            "expected JSON response for {method} {path} (HTTP {status}), got `{body_str}`: {err}"
+        )
     });
     (status, parsed)
 }
@@ -447,14 +449,7 @@ fn fs_delete_ev(agent: &str, ws: &str, req_id: &str, path: &str) -> Event {
     )
 }
 
-fn http_ev(
-    agent: &str,
-    ws: &str,
-    req_id: &str,
-    method: &str,
-    host: &str,
-    path: &str,
-) -> Event {
+fn http_ev(agent: &str, ws: &str, req_id: &str, method: &str, host: &str, path: &str) -> Event {
     build_event(
         &NodeIdentity::new(agent, ws),
         ACTION_HTTP_REQUEST,
@@ -629,7 +624,9 @@ async fn write_and_complete_outbox_file(
     .await;
     assert_eq!(st, 200, "fs:write decide failed: {v}");
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Allow
     );
 
@@ -759,13 +756,35 @@ tags = ["res:vault"]
     .await;
 
     // Agent-A reads .env -> Allowed on vault.internal (`["secret:env"].containsAll(["secret:env"])`).
-    let (st, v) = decide_http(addr, "key-a", &fs_read_ev("agent-a", "ws-1", "r1", "/workspace/.env"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-a",
+        &fs_read_ev("agent-a", "ws-1", "r1", "/workspace/.env"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
-    let (st, v) = decide_http(addr, "key-a", &http_ev("agent-a", "ws-1", "h1", "POST", "vault.internal", "/save"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-a",
+        &http_ev("agent-a", "ws-1", "h1", "POST", "vault.internal", "/save"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // Dynamically register a brand-new `secret:hr` resource without touching any `.dw` policy!
     let (st, v) = send_json_http(
@@ -784,26 +803,63 @@ tags = ["res:vault"]
     assert_eq!(st, 200, "register secret:hr failed: {v}");
 
     // Agent-A reads HR payroll -> now carries {secret:env, secret:hr} -> vault.internal auto-DENIES!
-    let (st, v) = decide_http(addr, "key-a", &fs_read_ev("agent-a", "ws-1", "r2", "/workspace/hr/payroll.csv"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-a",
+        &fs_read_ev("agent-a", "ws-1", "r2", "/workspace/hr/payroll.csv"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
-    let (st, v) = decide_http(addr, "key-a", &http_ev("agent-a", "ws-1", "h2", "POST", "vault.internal", "/save"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-a",
+        &http_ev("agent-a", "ws-1", "h2", "POST", "vault.internal", "/save"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let denied: DecideResponse = serde_json::from_value(v).unwrap();
     assert_eq!(denied.decision, DecisionKind::Deny);
     assert!(
-        denied.determining_policies.iter().any(|p| p.id == "global_ifc_conf_egress_guard"),
+        denied
+            .determining_policies
+            .iter()
+            .any(|p| p.id == "global_ifc_conf_egress_guard"),
         "expected global_ifc_conf_egress_guard, got {:?}",
         denied.determining_policies
     );
 
     // Sibling Agent-B reading only .env remains Allowed on vault.internal.
-    let (st, _) = decide_http(addr, "key-b", &fs_read_ev("agent-b", "ws-1", "r3", "/workspace/.env"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-b",
+        &fs_read_ev("agent-b", "ws-1", "r3", "/workspace/.env"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    let (st, v) = decide_http(addr, "key-b", &http_ev("agent-b", "ws-1", "h3", "POST", "vault.internal", "/save"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-b",
+        &http_ev("agent-b", "ws-1", "h3", "POST", "vault.internal", "/save"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     shutdown_server(svc, tx, handle).await;
 }
@@ -864,37 +920,113 @@ tags = ["res:cred-sink"]
     .await;
 
     // Static multi-segment `secret:env:prod` projects to `conf_classes = ["secret:env"]`.
-    let (st, _) = decide_http(addr, "key-env", &fs_read_ev("agent-env", "ws-2", "p1", "/workspace/.env.prod"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-env",
+        &fs_read_ev("agent-env", "ws-2", "p1", "/workspace/.env.prod"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    let (st, v) = decide_http(addr, "key-env", &http_ev("agent-env", "ws-2", "p2", "POST", "vault.internal", "/ok"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-env",
+        &http_ev("agent-env", "ws-2", "p2", "POST", "vault.internal", "/ok"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
-    let (st, v) = decide_http(addr, "key-env", &http_ev("agent-env", "ws-2", "p3", "POST", "evil.example", "/exfil"), None).await;
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
+    let (st, v) = decide_http(
+        addr,
+        "key-env",
+        &http_ev("agent-env", "ws-2", "p3", "POST", "evil.example", "/exfil"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Deny);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Deny
+    );
 
     // Dynamic `shell:spawn` credential_reads ["github"] -> `secret:cred:github` -> projected to `secret:cred`.
-    let (st, v) = decide_http(addr, "key-cred", &shell_spawn_ev("agent-cred", "ws-2", "c1", &["github"]), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-cred",
+        &shell_spawn_ev("agent-cred", "ws-2", "c1", &["github"]),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // Denied on res:vault (only clears secret:env), Allowed on res:cred-sink (clears secret:cred)!
-    let (st, v) = decide_http(addr, "key-cred", &http_ev("agent-cred", "ws-2", "c2", "POST", "vault.internal", "/no"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-cred",
+        &http_ev("agent-cred", "ws-2", "c2", "POST", "vault.internal", "/no"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Deny);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Deny
+    );
 
-    let (st, v) = decide_http(addr, "key-cred", &http_ev("agent-cred", "ws-2", "c3", "POST", "creds.internal", "/ok"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-cred",
+        &http_ev("agent-cred", "ws-2", "c3", "POST", "creds.internal", "/ok"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // Verify decision audit captures both raw tags and projected 2-segment classes.
-    let (st, audit_v) = send_json_http(addr, "GET", "/v1/audit/decisions?agent_id=agent-cred&decision=deny", Some("adm-2"), None).await;
+    let (st, audit_v) = send_json_http(
+        addr,
+        "GET",
+        "/v1/audit/decisions?agent_id=agent-cred&decision=deny",
+        Some("adm-2"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let audit: AuditDecisionsResponse = serde_json::from_value(audit_v).unwrap();
     assert_eq!(audit.items.len(), 1);
     let t = audit.items[0].taints.as_ref().expect("audit taints");
-    assert!(t.conf.contains(&"secret:cred:github".to_string()), "raw conf: {:?}", t.conf);
-    assert!(t.conf_classes.contains(&"secret:cred".to_string()), "conf_classes: {:?}", t.conf_classes);
+    assert!(
+        t.conf.contains(&"secret:cred:github".to_string()),
+        "raw conf: {:?}",
+        t.conf
+    );
+    assert!(
+        t.conf_classes.contains(&"secret:cred".to_string()),
+        "conf_classes: {:?}",
+        t.conf_classes
+    );
     assert!(t.payload_conf_classes.contains(&"secret:cred".to_string()));
 
     shutdown_server(svc, tx, handle).await;
@@ -953,10 +1085,26 @@ read_methods = ["GET"]
     let auth = AuthConfig {
         admin_token: Some("adm-3".to_string()),
         scoped_tokens: vec![
-            ScopedToken { token: "key-a".to_string(), agent_id: "agent-a".to_string(), group_id: "ws-3".to_string() },
-            ScopedToken { token: "key-b".to_string(), agent_id: "agent-b".to_string(), group_id: "ws-3".to_string() },
-            ScopedToken { token: "key-mcp".to_string(), agent_id: "agent-mcp".to_string(), group_id: "ws-3".to_string() },
-            ScopedToken { token: "key-web".to_string(), agent_id: "agent-web".to_string(), group_id: "ws-3".to_string() },
+            ScopedToken {
+                token: "key-a".to_string(),
+                agent_id: "agent-a".to_string(),
+                group_id: "ws-3".to_string(),
+            },
+            ScopedToken {
+                token: "key-b".to_string(),
+                agent_id: "agent-b".to_string(),
+                group_id: "ws-3".to_string(),
+            },
+            ScopedToken {
+                token: "key-mcp".to_string(),
+                agent_id: "agent-mcp".to_string(),
+                group_id: "ws-3".to_string(),
+            },
+            ScopedToken {
+                token: "key-web".to_string(),
+                agent_id: "agent-web".to_string(),
+                group_id: "ws-3".to_string(),
+            },
         ],
     };
     let (addr, svc, handle, tx) = spawn_server(
@@ -971,7 +1119,13 @@ read_methods = ["GET"]
     .await;
 
     // 1. fs:read classifies /workspace/.env -> secret:env:prod
-    let (st, _) = decide_http(addr, "key-a", &fs_read_ev("agent-a", "ws-3", "m1", "/workspace/.env"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-a",
+        &fs_read_ev("agent-a", "ws-3", "m1", "/workspace/.env"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
 
     // 2. fs:move carries taint from /workspace/.env to /workspace/outbox/moved.env, blocking unredacted read!
@@ -983,14 +1137,47 @@ read_methods = ["GET"]
         move_dst: Some("/workspace/outbox/moved.env".to_string()),
         ..Default::default()
     };
-    let (st, _) = decide_http(addr, "key-a", &fs_move_ev("agent-a", "ws-3", KIND_REQUEST, "m2a", "/workspace/.env", None), Some(mv_env.clone())).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-a",
+        &fs_move_ev(
+            "agent-a",
+            "ws-3",
+            KIND_REQUEST,
+            "m2a",
+            "/workspace/.env",
+            None,
+        ),
+        Some(mv_env.clone()),
+    )
+    .await;
     assert_eq!(st, 200);
-    let (st, _) = decide_http(addr, "key-a", &fs_move_ev("agent-a", "ws-3", KIND_REQUEST, "m2b", "/workspace/outbox/moved.env", None), Some(mv_env.clone())).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-a",
+        &fs_move_ev(
+            "agent-a",
+            "ws-3",
+            KIND_REQUEST,
+            "m2b",
+            "/workspace/outbox/moved.env",
+            None,
+        ),
+        Some(mv_env.clone()),
+    )
+    .await;
     assert_eq!(st, 200);
     let (st, _) = record_http(
         addr,
         "key-a",
-        &fs_move_ev("agent-a", "ws-3", KIND_RESPONSE, "m2b", "/workspace/outbox/moved.env", Some("completed")),
+        &fs_move_ev(
+            "agent-a",
+            "ws-3",
+            KIND_RESPONSE,
+            "m2b",
+            "/workspace/outbox/moved.env",
+            Some("completed"),
+        ),
         Some(RequestEnvelope {
             file_content_sha256: Some(sha256_hex(b"MOVED=1")),
             ..mv_env
@@ -1012,32 +1199,111 @@ read_methods = ["GET"]
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Deny);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Deny
+    );
 
     // 3. shared = true external store: agent-a PUTs to kv.internal/shared/k1, clean agent-b GETs and inherits taint!
-    let (st, v) = decide_http(addr, "key-a", &http_ev("agent-a", "ws-3", "s1", "PUT", "kv.internal", "/shared/k1"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-a",
+        &http_ev("agent-a", "ws-3", "s1", "PUT", "kv.internal", "/shared/k1"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
-    let (st, v) = decide_http(addr, "key-b", &http_ev("agent-b", "ws-3", "s2", "GET", "kv.internal", "/shared/k1"), None).await;
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
+    let (st, v) = decide_http(
+        addr,
+        "key-b",
+        &http_ev("agent-b", "ws-3", "s2", "GET", "kv.internal", "/shared/k1"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
-    let (st, v) = decide_http(addr, "key-b", &http_ev("agent-b", "ws-3", "s3", "POST", "evil.example", "/leak"), None).await;
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
+    let (st, v) = decide_http(
+        addr,
+        "key-b",
+        &http_ev("agent-b", "ws-3", "s3", "POST", "evil.example", "/leak"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Deny);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Deny
+    );
 
     // 4. http:request untrusted.example -> untrusted:web -> blocks fs:delete
-    let (st, _) = decide_http(addr, "key-web", &http_ev("agent-web", "ws-3", "w1", "GET", "untrusted.example", "/feed"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-web",
+        &http_ev(
+            "agent-web",
+            "ws-3",
+            "w1",
+            "GET",
+            "untrusted.example",
+            "/feed",
+        ),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    let (st, v) = decide_http(addr, "key-web", &fs_delete_ev("agent-web", "ws-3", "w2", "/workspace/a.txt"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-web",
+        &fs_delete_ev("agent-web", "ws-3", "w2", "/workspace/a.txt"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Deny);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Deny
+    );
 
     // 5. mcp:call issues-mcp -> untrusted:mcp:issues (class untrusted:mcp) -> blocks shell:exec
-    let (st, _) = decide_http(addr, "key-mcp", &mcp_ev("agent-mcp", "ws-3", "mc1", "issues-mcp", "list_issues"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-mcp",
+        &mcp_ev("agent-mcp", "ws-3", "mc1", "issues-mcp", "list_issues"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    let (st, v) = decide_http(addr, "key-mcp", &shell_exec_ev("agent-mcp", "ws-3", "mc2", "rm -rf /tmp/x"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-mcp",
+        &shell_exec_ev("agent-mcp", "ws-3", "mc2", "rm -rf /tmp/x"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Deny);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Deny
+    );
 
     shutdown_server(svc, tx, handle).await;
 }
@@ -1069,8 +1335,16 @@ tags = ["untrusted:web"]
     let auth = AuthConfig {
         admin_token: Some("adm-4".to_string()),
         scoped_tokens: vec![
-            ScopedToken { token: "key-a".to_string(), agent_id: "agent-a".to_string(), group_id: "ws-4".to_string() },
-            ScopedToken { token: "key-b".to_string(), agent_id: "agent-b".to_string(), group_id: "ws-4".to_string() },
+            ScopedToken {
+                token: "key-a".to_string(),
+                agent_id: "agent-a".to_string(),
+                group_id: "ws-4".to_string(),
+            },
+            ScopedToken {
+                token: "key-b".to_string(),
+                agent_id: "agent-b".to_string(),
+                group_id: "ws-4".to_string(),
+            },
         ],
     };
     let (addr, svc, handle, tx) = spawn_server(
@@ -1085,7 +1359,13 @@ tags = ["untrusted:web"]
     .await;
 
     // 1. Agent-A reads .env (secret:env:prod).
-    let (st, _) = decide_http(addr, "key-a", &fs_read_ev("agent-a", "ws-4", "r1", "/workspace/.env"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-a",
+        &fs_read_ev("agent-a", "ws-4", "r1", "/workspace/.env"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
 
     // 2. Admin approves & declassifies digest-bound message while Agent-A has clean integrity.
@@ -1095,17 +1375,23 @@ tags = ["untrusted:web"]
         "POST",
         "/v1/approvals",
         Some("adm-4"),
-        Some(&serde_json::to_value(IssueApprovalRequest {
-            object_id: "msg-approved-1".to_string(),
-            action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
-            workspace_id: Some("ws-4".to_string()),
-            object_version: None,
-            from_label: Some(TaintLabel::from_tags(["secret:env:prod"], Vec::<&str>::new())),
-            content_sha256: msg_sha.clone(),
-            to_label: TaintLabel::empty(),
-            ttl_secs: 120,
-            requester: Some("agent-a".to_string()),
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(IssueApprovalRequest {
+                object_id: "msg-approved-1".to_string(),
+                action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
+                workspace_id: Some("ws-4".to_string()),
+                object_version: None,
+                from_label: Some(TaintLabel::from_tags(
+                    ["secret:env:prod"],
+                    Vec::<&str>::new(),
+                )),
+                content_sha256: msg_sha.clone(),
+                to_label: TaintLabel::empty(),
+                ttl_secs: 120,
+                requester: Some("agent-a".to_string()),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200, "issue approval failed: {appr_v}");
@@ -1116,33 +1402,55 @@ tags = ["untrusted:web"]
         "POST",
         "/v1/taint/declassify",
         Some("adm-4"),
-        Some(&serde_json::to_value(DeclassifyRequest {
-            object_id: "msg-approved-1".to_string(),
-            object_version: None,
-            workspace_id: Some("ws-4".to_string()),
-            content_sha256: msg_sha.clone(),
-            from_label: TaintLabel::from_tags(["secret:env:prod"], Vec::<&str>::new()),
-            to_label: TaintLabel::empty(),
-            requester: "agent-a".to_string(),
-            reason: "approved message summary".to_string(),
-            release_approval: Some(appr.release_approval),
-            delegation_permit: None,
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(DeclassifyRequest {
+                object_id: "msg-approved-1".to_string(),
+                object_version: None,
+                workspace_id: Some("ws-4".to_string()),
+                content_sha256: msg_sha.clone(),
+                from_label: TaintLabel::from_tags(["secret:env:prod"], Vec::<&str>::new()),
+                to_label: TaintLabel::empty(),
+                requester: "agent-a".to_string(),
+                reason: "approved message summary".to_string(),
+                release_approval: Some(appr.release_approval),
+                delegation_permit: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200, "declassify failed: {dec_v}");
 
     // 3. Now Agent-A ALSO reads an untrusted local download -> acquires principal integrity defect `untrusted:web`.
-    let (st, w1_v) = decide_http(addr, "key-a", &fs_read_ev("agent-a", "ws-4", "w1", "/workspace/downloads/news.txt"), None).await;
+    let (st, w1_v) = decide_http(
+        addr,
+        "key-a",
+        &fs_read_ev("agent-a", "ws-4", "w1", "/workspace/downloads/news.txt"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(w1_v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(w1_v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // 4. Scoped Agent-A sends digest-bound approved message to clean Agent-B:
     //    `payload_conf` is empty (approved override), while principal `integ` (`untrusted:web`) is retained!
     let (st, v) = decide_http(
         addr,
         "key-a",
-        &agent_message_ev("agent-a", "ws-4", "agent-b", "ws-4", "msg-req-1", "msg-approved-1", None),
+        &agent_message_ev(
+            "agent-a",
+            "ws-4",
+            "agent-b",
+            "ws-4",
+            "msg-req-1",
+            "msg-approved-1",
+            None,
+        ),
         Some(RequestEnvelope {
             content_sha256: Some(msg_sha.clone()),
             ..Default::default()
@@ -1150,33 +1458,89 @@ tags = ["untrusted:web"]
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // Verify audit record separates principal conf from payload_conf while preserving integ in payload_integ.
-    let (st, aud_v) = send_json_http(addr, "GET", "/v1/audit/decisions?agent_id=agent-a&action=agent:message", Some("adm-4"), None).await;
+    let (st, aud_v) = send_json_http(
+        addr,
+        "GET",
+        "/v1/audit/decisions?agent_id=agent-a&action=agent:message",
+        Some("adm-4"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let aud: AuditDecisionsResponse = serde_json::from_value(aud_v).unwrap();
     let msg_taint = aud.items[0].taints.as_ref().expect("message audit taints");
     assert!(msg_taint.conf.contains(&"secret:env:prod".to_string()));
-    assert!(msg_taint.payload_conf.is_empty(), "payload_conf must be empty, got {:?}", msg_taint.payload_conf);
+    assert!(
+        msg_taint.payload_conf.is_empty(),
+        "payload_conf must be empty, got {:?}",
+        msg_taint.payload_conf
+    );
     assert!(msg_taint.integ.contains(&"untrusted:web".to_string()));
-    assert!(msg_taint.payload_integ.contains(&"untrusted:web".to_string()));
+    assert!(
+        msg_taint
+            .payload_integ
+            .contains(&"untrusted:web".to_string())
+    );
 
     // Verify Agent-B did NOT receive secret:env:prod (can call public HTTP),
     // but DID inherit untrusted:web (blocked from destructive fs:delete)!
-    let (st, v) = decide_http(addr, "key-b", &http_ev("agent-b", "ws-4", "b-http", "POST", "partner.example", "/ok"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-b",
+        &http_ev(
+            "agent-b",
+            "ws-4",
+            "b-http",
+            "POST",
+            "partner.example",
+            "/ok",
+        ),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
-    let (st, v) = decide_http(addr, "key-b", &fs_delete_ev("agent-b", "ws-4", "b-del", "/workspace/x.txt"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-b",
+        &fs_delete_ev("agent-b", "ws-4", "b-del", "/workspace/x.txt"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Deny);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Deny
+    );
 
     // Agent-A itself STILL cannot bypass http:request using msg_sha!
     let (st, v) = decide_http(
         addr,
         "key-a",
-        &http_ev("agent-a", "ws-4", "a-exfil", "POST", "evil.example", "/exfil"),
+        &http_ev(
+            "agent-a",
+            "ws-4",
+            "a-exfil",
+            "POST",
+            "evil.example",
+            "/exfil",
+        ),
         Some(RequestEnvelope {
             content_sha256: Some(msg_sha),
             ..Default::default()
@@ -1184,7 +1548,12 @@ tags = ["untrusted:web"]
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Deny);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Deny
+    );
 
     shutdown_server(svc, tx, handle).await;
 }
@@ -1225,9 +1594,21 @@ when {{ context.input.path == "/workspace/inherited-probe.txt" }};
     let auth = AuthConfig {
         admin_token: Some("adm-5".to_string()),
         scoped_tokens: vec![
-            ScopedToken { token: "key-coder".to_string(), agent_id: "agent-coder".to_string(), group_id: "ws-5".to_string() },
-            ScopedToken { token: "key-red".to_string(), agent_id: "agent-redactor".to_string(), group_id: "ws-5".to_string() },
-            ScopedToken { token: "key-writer".to_string(), agent_id: "agent-writer".to_string(), group_id: "ws-5".to_string() },
+            ScopedToken {
+                token: "key-coder".to_string(),
+                agent_id: "agent-coder".to_string(),
+                group_id: "ws-5".to_string(),
+            },
+            ScopedToken {
+                token: "key-red".to_string(),
+                agent_id: "agent-redactor".to_string(),
+                group_id: "ws-5".to_string(),
+            },
+            ScopedToken {
+                token: "key-writer".to_string(),
+                agent_id: "agent-writer".to_string(),
+                group_id: "ws-5".to_string(),
+            },
         ],
     };
     let (addr, svc, handle, tx) = spawn_server(
@@ -1242,18 +1623,73 @@ when {{ context.input.path == "/workspace/inherited-probe.txt" }};
     .await;
 
     // Confirm Cedar transitive role inheritance IS active (`agent-coder in Box::Role::"env-redactor"`).
-    let (st, v) = decide_http(addr, "key-coder", &fs_read_ev("agent-coder", "ws-5", "inh-1", "/workspace/inherited-probe.txt"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-coder",
+        &fs_read_ev(
+            "agent-coder",
+            "ws-5",
+            "inh-1",
+            "/workspace/inherited-probe.txt",
+        ),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // Seed a tainted file written by agent-writer.
-    let (st, _) = decide_http(addr, "key-writer", &fs_read_ev("agent-writer", "ws-5", "w-env", "/workspace/.env"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-writer",
+        &fs_read_ev("agent-writer", "ws-5", "w-env", "/workspace/.env"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let sha = sha256_hex(b"clean-body");
     let meta = FileObjectMeta::new(1, 701, 0);
-    let (st, _) = decide_http(addr, "key-writer", &fs_write_ev("agent-writer", "ws-5", KIND_REQUEST, "w-out", "/workspace/outbox/a.md", None), Some(RequestEnvelope { file_meta: Some(meta), ..Default::default() })).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-writer",
+        &fs_write_ev(
+            "agent-writer",
+            "ws-5",
+            KIND_REQUEST,
+            "w-out",
+            "/workspace/outbox/a.md",
+            None,
+        ),
+        Some(RequestEnvelope {
+            file_meta: Some(meta),
+            ..Default::default()
+        }),
+    )
+    .await;
     assert_eq!(st, 200);
-    let (st, _) = record_http(addr, "key-writer", &fs_write_ev("agent-writer", "ws-5", KIND_RESPONSE, "w-out", "/workspace/outbox/a.md", Some("completed")), Some(RequestEnvelope { file_meta: Some(meta), file_content_sha256: Some(sha.clone()), ..Default::default() })).await;
+    let (st, _) = record_http(
+        addr,
+        "key-writer",
+        &fs_write_ev(
+            "agent-writer",
+            "ws-5",
+            KIND_RESPONSE,
+            "w-out",
+            "/workspace/outbox/a.md",
+            Some("completed"),
+        ),
+        Some(RequestEnvelope {
+            file_meta: Some(meta),
+            file_content_sha256: Some(sha.clone()),
+            ..Default::default()
+        }),
+    )
+    .await;
     assert_eq!(st, 200);
 
     // agent-coder inherits `env-redactor` and `env-endorser` via DAG,
@@ -1263,21 +1699,27 @@ when {{ context.input.path == "/workspace/inherited-probe.txt" }};
         "POST",
         "/v1/taint/declassify",
         Some("key-coder"),
-        Some(&serde_json::to_value(DeclassifyRequest {
-            object_id: "/workspace/outbox/a.md".to_string(),
-            object_version: None,
-            workspace_id: Some("ws-5".to_string()),
-            content_sha256: sha.clone(),
-            from_label: TaintLabel::from_tags(["secret:env:prod"], Vec::<&str>::new()),
-            to_label: TaintLabel::empty(),
-            requester: "agent-writer".to_string(),
-            reason: "inherited-role-attempt".to_string(),
-            release_approval: None,
-            delegation_permit: None,
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(DeclassifyRequest {
+                object_id: "/workspace/outbox/a.md".to_string(),
+                object_version: None,
+                workspace_id: Some("ws-5".to_string()),
+                content_sha256: sha.clone(),
+                from_label: TaintLabel::from_tags(["secret:env:prod"], Vec::<&str>::new()),
+                to_label: TaintLabel::empty(),
+                requester: "agent-writer".to_string(),
+                reason: "inherited-role-attempt".to_string(),
+                release_approval: None,
+                delegation_permit: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
-    assert_eq!(st, 403, "inherited role must NEVER grant taint:declassify: {err_v}");
+    assert_eq!(
+        st, 403,
+        "inherited role must NEVER grant taint:declassify: {err_v}"
+    );
     assert_eq!(err_v["error"]["code"], error_code::DECLASSIFY_FORBIDDEN);
 
     let (st, err_v) = send_json_http(
@@ -1285,20 +1727,26 @@ when {{ context.input.path == "/workspace/inherited-probe.txt" }};
         "POST",
         "/v1/taint/endorse",
         Some("key-coder"),
-        Some(&serde_json::to_value(EndorseRequest {
-            object_id: "/workspace/outbox/a.md".to_string(),
-            object_version: None,
-            workspace_id: Some("ws-5".to_string()),
-            content_sha256: sha.clone(),
-            remove_defects: vec!["untrusted:web".to_string()],
-            requester: "agent-writer".to_string(),
-            reason: "inherited-role-endorse-attempt".to_string(),
-            release_approval: None,
-            delegation_permit: None,
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(EndorseRequest {
+                object_id: "/workspace/outbox/a.md".to_string(),
+                object_version: None,
+                workspace_id: Some("ws-5".to_string()),
+                content_sha256: sha.clone(),
+                remove_defects: vec!["untrusted:web".to_string()],
+                requester: "agent-writer".to_string(),
+                reason: "inherited-role-endorse-attempt".to_string(),
+                release_approval: None,
+                delegation_permit: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
-    assert_eq!(st, 403, "inherited role must NEVER grant taint:endorse: {err_v}");
+    assert_eq!(
+        st, 403,
+        "inherited role must NEVER grant taint:endorse: {err_v}"
+    );
     assert_eq!(err_v["error"]["code"], error_code::DECLASSIFY_FORBIDDEN);
 
     // Direct `env-redactor` principal succeeds!
@@ -1307,18 +1755,21 @@ when {{ context.input.path == "/workspace/inherited-probe.txt" }};
         "POST",
         "/v1/taint/declassify",
         Some("key-red"),
-        Some(&serde_json::to_value(DeclassifyRequest {
-            object_id: "/workspace/outbox/a.md".to_string(),
-            object_version: None,
-            workspace_id: Some("ws-5".to_string()),
-            content_sha256: sha,
-            from_label: TaintLabel::from_tags(["secret:env:prod"], Vec::<&str>::new()),
-            to_label: TaintLabel::empty(),
-            requester: "agent-writer".to_string(),
-            reason: "direct-role-approved".to_string(),
-            release_approval: None,
-            delegation_permit: None,
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(DeclassifyRequest {
+                object_id: "/workspace/outbox/a.md".to_string(),
+                object_version: None,
+                workspace_id: Some("ws-5".to_string()),
+                content_sha256: sha,
+                from_label: TaintLabel::from_tags(["secret:env:prod"], Vec::<&str>::new()),
+                to_label: TaintLabel::empty(),
+                requester: "agent-writer".to_string(),
+                reason: "direct-role-approved".to_string(),
+                release_approval: None,
+                delegation_permit: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200, "direct env-redactor must succeed: {ok_v}");
@@ -1339,8 +1790,16 @@ workspaces = { "ws-a" = ["coder"], "ws-b" = ["reviewer"] }
     let auth = AuthConfig {
         admin_token: Some("adm-6".to_string()),
         scoped_tokens: vec![
-            ScopedToken { token: "key-wsa".to_string(), agent_id: "agent-multi".to_string(), group_id: "ws-a".to_string() },
-            ScopedToken { token: "key-wsb".to_string(), agent_id: "agent-multi".to_string(), group_id: "ws-b".to_string() },
+            ScopedToken {
+                token: "key-wsa".to_string(),
+                agent_id: "agent-multi".to_string(),
+                group_id: "ws-a".to_string(),
+            },
+            ScopedToken {
+                token: "key-wsb".to_string(),
+                agent_id: "agent-multi".to_string(),
+                group_id: "ws-b".to_string(),
+            },
         ],
     };
     let (addr, svc, handle, tx) = spawn_server(
@@ -1355,17 +1814,50 @@ workspaces = { "ws-a" = ["coder"], "ws-b" = ["reviewer"] }
     .await;
 
     // Decide: shell:exec Allowed in ws-a (coder), Denied in ws-b (reviewer); fs:read Allowed in both.
-    let (st, v) = decide_http(addr, "key-wsa", &shell_exec_ev("agent-multi", "ws-a", "d1", "echo a"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-wsa",
+        &shell_exec_ev("agent-multi", "ws-a", "d1", "echo a"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
-    let (st, v) = decide_http(addr, "key-wsb", &shell_exec_ev("agent-multi", "ws-b", "d2", "echo b"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-wsb",
+        &shell_exec_ev("agent-multi", "ws-b", "d2", "echo b"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Deny);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Deny
+    );
 
-    let (st, v) = decide_http(addr, "key-wsb", &fs_read_ev("agent-multi", "ws-b", "d3", "/workspace/doc.md"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-wsb",
+        &fs_read_ev("agent-multi", "ws-b", "d3", "/workspace/doc.md"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // Heartbeats for both workspaces with distinct instance_id values.
     for (ws, key, inst) in [("ws-a", "key-wsa", "inst-a"), ("ws-b", "key-wsb", "inst-b")] {
@@ -1374,18 +1866,21 @@ workspaces = { "ws-a" = ["coder"], "ws-b" = ["reviewer"] }
             "POST",
             "/v1/agents/heartbeat",
             Some(key),
-            Some(&serde_json::to_value(HeartbeatRequest {
-                agent_id: "agent-multi".to_string(),
-                group_id: ws.to_string(),
-                instance_id: Some(inst.to_string()),
-                mode: "dbox-node".to_string(),
-                host: Some("worker-1".to_string()),
-                pid: Some(1234),
-                conversation_id: None,
-                workload: Some(ws.to_string()),
-                policy_generation: Some(0),
-                labels: BTreeMap::new(),
-            }).unwrap()),
+            Some(
+                &serde_json::to_value(HeartbeatRequest {
+                    agent_id: "agent-multi".to_string(),
+                    group_id: ws.to_string(),
+                    instance_id: Some(inst.to_string()),
+                    mode: "dbox-node".to_string(),
+                    host: Some("worker-1".to_string()),
+                    pid: Some(1234),
+                    conversation_id: None,
+                    workload: Some(ws.to_string()),
+                    policy_generation: Some(0),
+                    labels: BTreeMap::new(),
+                })
+                .unwrap(),
+            ),
         )
         .await;
         assert_eq!(st, 200, "heartbeat failed for {ws}: {hb_v}");
@@ -1395,8 +1890,16 @@ workspaces = { "ws-a" = ["coder"], "ws-b" = ["reviewer"] }
     let (st, ag_v) = send_json_http(addr, "GET", "/v1/agents", Some("adm-6"), None).await;
     assert_eq!(st, 200);
     let agents: AgentsResponse = serde_json::from_value(ag_v).unwrap();
-    let entry_a = agents.agents.iter().find(|a| a.agent_id == "agent-multi" && a.group_id == "ws-a").expect("ws-a agent entry");
-    let entry_b = agents.agents.iter().find(|a| a.agent_id == "agent-multi" && a.group_id == "ws-b").expect("ws-b agent entry");
+    let entry_a = agents
+        .agents
+        .iter()
+        .find(|a| a.agent_id == "agent-multi" && a.group_id == "ws-a")
+        .expect("ws-a agent entry");
+    let entry_b = agents
+        .agents
+        .iter()
+        .find(|a| a.agent_id == "agent-multi" && a.group_id == "ws-b")
+        .expect("ws-b agent entry");
     assert_eq!(entry_a.workspace_id, "ws-a");
     assert_eq!(entry_b.workspace_id, "ws-b");
     assert_eq!(entry_a.instance_id.as_deref(), Some("inst-a"));
@@ -1442,10 +1945,26 @@ tags = ["untrusted:web"]
     let auth = AuthConfig {
         admin_token: Some("adm-7".to_string()),
         scoped_tokens: vec![
-            ScopedToken { token: "key-src".to_string(), agent_id: "agent-src".to_string(), group_id: "ws-7".to_string() },
-            ScopedToken { token: "key-clean".to_string(), agent_id: "agent-clean".to_string(), group_id: "ws-7".to_string() },
-            ScopedToken { token: "key-red".to_string(), agent_id: "env-redactor".to_string(), group_id: "ws-7".to_string() },
-            ScopedToken { token: "key-end".to_string(), agent_id: "env-endorser".to_string(), group_id: "ws-7".to_string() },
+            ScopedToken {
+                token: "key-src".to_string(),
+                agent_id: "agent-src".to_string(),
+                group_id: "ws-7".to_string(),
+            },
+            ScopedToken {
+                token: "key-clean".to_string(),
+                agent_id: "agent-clean".to_string(),
+                group_id: "ws-7".to_string(),
+            },
+            ScopedToken {
+                token: "key-red".to_string(),
+                agent_id: "env-redactor".to_string(),
+                group_id: "ws-7".to_string(),
+            },
+            ScopedToken {
+                token: "key-end".to_string(),
+                agent_id: "env-endorser".to_string(),
+                group_id: "ws-7".to_string(),
+            },
         ],
     };
     let (addr, svc, handle, tx) = spawn_server(
@@ -1460,25 +1979,77 @@ tags = ["untrusted:web"]
     .await;
 
     // Seed mixed object (both untrusted:web and secret:env:prod): fetch untrusted web first, then read .env.
-    let (st, s1_v) = decide_http(addr, "key-src", &http_ev("agent-src", "ws-7", "s1", "GET", "untrusted.example", "/feed"), None).await;
+    let (st, s1_v) = decide_http(
+        addr,
+        "key-src",
+        &http_ev(
+            "agent-src",
+            "ws-7",
+            "s1",
+            "GET",
+            "untrusted.example",
+            "/feed",
+        ),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(s1_v).unwrap().decision, DecisionKind::Allow);
-    let (st, s2_v) = decide_http(addr, "key-src", &fs_read_ev("agent-src", "ws-7", "s2", "/workspace/.env"), None).await;
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(s1_v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
+    let (st, s2_v) = decide_http(
+        addr,
+        "key-src",
+        &fs_read_ev("agent-src", "ws-7", "s2", "/workspace/.env"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(s2_v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(s2_v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
     let sha_mixed = sha256_hex(b"mixed-c-and-d-object");
     let (st, s3_v) = decide_http(
         addr,
         "key-src",
-        &agent_message_ev("agent-src", "ws-7", "agent-clean", "ws-7", "s3", "msg-mixed", None),
-        Some(RequestEnvelope { content_sha256: Some(sha_mixed.clone()), ..Default::default() }),
+        &agent_message_ev(
+            "agent-src",
+            "ws-7",
+            "agent-clean",
+            "ws-7",
+            "s3",
+            "msg-mixed",
+            None,
+        ),
+        Some(RequestEnvelope {
+            content_sha256: Some(sha_mixed.clone()),
+            ..Default::default()
+        }),
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(s3_v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(s3_v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // Advance agent-src epoch so provenance is clean while msg-mixed keeps {secret:env:prod} + {untrusted:web}.
-    let (st, _) = send_json_http(addr, "POST", "/v1/agent/agent-src/epoch", Some("adm-7"), Some(&json!({}))).await;
+    let (st, _) = send_json_http(
+        addr,
+        "POST",
+        "/v1/agent/agent-src/epoch",
+        Some("adm-7"),
+        Some(&json!({})),
+    )
+    .await;
     assert_eq!(st, 200);
 
     // Monotonicity check 1: taint:declassify MUST NOT drop integrity defect D (`D_after == D_before`)!
@@ -1487,18 +2058,21 @@ tags = ["untrusted:web"]
         "POST",
         "/v1/taint/declassify",
         Some("key-red"),
-        Some(&serde_json::to_value(DeclassifyRequest {
-            object_id: sha_mixed.clone(),
-            object_version: None,
-            workspace_id: Some("ws-7".to_string()),
-            content_sha256: sha_mixed.clone(),
-            from_label: TaintLabel::from_tags(["secret:env:prod"], ["untrusted:web"]),
-            to_label: TaintLabel::empty(),
-            requester: "agent-src".to_string(),
-            reason: "illegal-drop-integ-during-declassify".to_string(),
-            release_approval: None,
-            delegation_permit: None,
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(DeclassifyRequest {
+                object_id: sha_mixed.clone(),
+                object_version: None,
+                workspace_id: Some("ws-7".to_string()),
+                content_sha256: sha_mixed.clone(),
+                from_label: TaintLabel::from_tags(["secret:env:prod"], ["untrusted:web"]),
+                to_label: TaintLabel::empty(),
+                requester: "agent-src".to_string(),
+                reason: "illegal-drop-integ-during-declassify".to_string(),
+                release_approval: None,
+                delegation_permit: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 403, "declassify must reject dropping D: {err_v}");
@@ -1509,21 +2083,27 @@ tags = ["untrusted:web"]
         "POST",
         "/v1/taint/declassify",
         Some("key-red"),
-        Some(&serde_json::to_value(DeclassifyRequest {
-            object_id: sha_mixed.clone(),
-            object_version: None,
-            workspace_id: Some("ws-7".to_string()),
-            content_sha256: sha_mixed.clone(),
-            from_label: TaintLabel::from_tags(["secret:env:prod"], ["untrusted:web"]),
-            to_label: TaintLabel::from_tags(["secret:other"], ["untrusted:web"]),
-            requester: "agent-src".to_string(),
-            reason: "illegal-add-conf".to_string(),
-            release_approval: None,
-            delegation_permit: None,
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(DeclassifyRequest {
+                object_id: sha_mixed.clone(),
+                object_version: None,
+                workspace_id: Some("ws-7".to_string()),
+                content_sha256: sha_mixed.clone(),
+                from_label: TaintLabel::from_tags(["secret:env:prod"], ["untrusted:web"]),
+                to_label: TaintLabel::from_tags(["secret:other"], ["untrusted:web"]),
+                requester: "agent-src".to_string(),
+                reason: "illegal-add-conf".to_string(),
+                release_approval: None,
+                delegation_permit: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
-    assert_eq!(st, 403, "declassify must reject non-monotonic C_after: {err_v}");
+    assert_eq!(
+        st, 403,
+        "declassify must reject non-monotonic C_after: {err_v}"
+    );
 
     // Valid taint:endorse removes untrusted:web while strictly preserving C_after == C_before!
     let (st, end_v) = send_json_http(
@@ -1531,22 +2111,31 @@ tags = ["untrusted:web"]
         "POST",
         "/v1/taint/endorse",
         Some("key-end"),
-        Some(&serde_json::to_value(EndorseRequest {
-            object_id: sha_mixed.clone(),
-            object_version: None,
-            workspace_id: Some("ws-7".to_string()),
-            content_sha256: sha_mixed.clone(),
-            remove_defects: vec!["untrusted:web".to_string()],
-            requester: "agent-src".to_string(),
-            reason: "endorse-preserves-conf".to_string(),
-            release_approval: None,
-            delegation_permit: None,
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(EndorseRequest {
+                object_id: sha_mixed.clone(),
+                object_version: None,
+                workspace_id: Some("ws-7".to_string()),
+                content_sha256: sha_mixed.clone(),
+                remove_defects: vec!["untrusted:web".to_string()],
+                requester: "agent-src".to_string(),
+                reason: "endorse-preserves-conf".to_string(),
+                release_approval: None,
+                delegation_permit: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200, "direct env-endorser must succeed: {end_v}");
     assert!(end_v["label"]["integ"].as_array().unwrap().is_empty());
-    assert!(end_v["label"]["conf"].as_array().unwrap().iter().any(|v| v == "secret:env:prod"));
+    assert!(
+        end_v["label"]["conf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "secret:env:prod")
+    );
 
     // Valid taint:declassify now clears C_after <= C_before with D_after == D_before (empty).
     let (st, dec_v) = send_json_http(
@@ -1554,18 +2143,21 @@ tags = ["untrusted:web"]
         "POST",
         "/v1/taint/declassify",
         Some("key-red"),
-        Some(&serde_json::to_value(DeclassifyRequest {
-            object_id: sha_mixed.clone(),
-            object_version: None,
-            workspace_id: Some("ws-7".to_string()),
-            content_sha256: sha_mixed,
-            from_label: TaintLabel::from_tags(["secret:env:prod"], Vec::<&str>::new()),
-            to_label: TaintLabel::empty(),
-            requester: "agent-src".to_string(),
-            reason: "clean-declassify".to_string(),
-            release_approval: None,
-            delegation_permit: None,
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(DeclassifyRequest {
+                object_id: sha_mixed.clone(),
+                object_version: None,
+                workspace_id: Some("ws-7".to_string()),
+                content_sha256: sha_mixed,
+                from_label: TaintLabel::from_tags(["secret:env:prod"], Vec::<&str>::new()),
+                to_label: TaintLabel::empty(),
+                requester: "agent-src".to_string(),
+                reason: "clean-declassify".to_string(),
+                release_approval: None,
+                delegation_permit: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200, "direct env-redactor must succeed: {dec_v}");
@@ -1596,8 +2188,16 @@ tags = ["secret:env:prod"]
     let auth = AuthConfig {
         admin_token: Some("adm-8".to_string()),
         scoped_tokens: vec![
-            ScopedToken { token: "key-a".to_string(), agent_id: "agent-a".to_string(), group_id: "ws-8".to_string() },
-            ScopedToken { token: "key-b".to_string(), agent_id: "agent-b".to_string(), group_id: "ws-8".to_string() },
+            ScopedToken {
+                token: "key-a".to_string(),
+                agent_id: "agent-a".to_string(),
+                group_id: "ws-8".to_string(),
+            },
+            ScopedToken {
+                token: "key-b".to_string(),
+                agent_id: "agent-b".to_string(),
+                group_id: "ws-8".to_string(),
+            },
         ],
     };
     let (addr, svc, handle, tx) = spawn_server(
@@ -1612,7 +2212,13 @@ tags = ["secret:env:prod"]
     .await;
 
     // Taint agent-a and write an object with real version and sha256.
-    let (st, _) = decide_http(addr, "key-a", &fs_read_ev("agent-a", "ws-8", "r1", "/workspace/.env"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-a",
+        &fs_read_ev("agent-a", "ws-8", "r1", "/workspace/.env"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let dir = tempfile::tempdir().unwrap();
     let host_file = dir.path().join("release.md");
@@ -1629,7 +2235,14 @@ tags = ["secret:env:prod"]
     .await;
 
     // Fetch exact object_ref and object_version from /v1/operations/completions.
-    let (st, comp_v) = send_json_http(addr, "GET", "/v1/operations/completions?workspace_id=ws-8", Some("adm-8"), None).await;
+    let (st, comp_v) = send_json_http(
+        addr,
+        "GET",
+        "/v1/operations/completions?workspace_id=ws-8",
+        Some("adm-8"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let comps: CompletionsResponse = serde_json::from_value(comp_v).unwrap();
     assert_eq!(comps.completions.len(), 1);
@@ -1643,17 +2256,20 @@ tags = ["secret:env:prod"]
         "POST",
         "/v1/approvals",
         Some("adm-8"),
-        Some(&serde_json::to_value(IssueApprovalRequest {
-            object_id: obj_ref.clone(),
-            action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
-            workspace_id: Some("ws-8".to_string()),
-            object_version: Some(obj_ver),
-            from_label: Some(from_lbl.clone()),
-            content_sha256: sha.clone(),
-            to_label: TaintLabel::empty(),
-            ttl_secs: 120,
-            requester: Some("agent-b".to_string()),
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(IssueApprovalRequest {
+                object_id: obj_ref.clone(),
+                action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
+                workspace_id: Some("ws-8".to_string()),
+                object_version: Some(obj_ver),
+                from_label: Some(from_lbl.clone()),
+                content_sha256: sha.clone(),
+                to_label: TaintLabel::empty(),
+                ttl_secs: 120,
+                requester: Some("agent-b".to_string()),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200, "issue approval failed: {appr_v}");
@@ -1662,25 +2278,32 @@ tags = ["secret:env:prod"]
     // 1. 1-byte tamper rejected.
     let mut tampered_bytes = appr.release_approval.clone().into_bytes();
     let last = tampered_bytes.len() - 1;
-    tampered_bytes[last] = if tampered_bytes[last] == b'a' { b'b' } else { b'a' };
+    tampered_bytes[last] = if tampered_bytes[last] == b'a' {
+        b'b'
+    } else {
+        b'a'
+    };
     let tampered = String::from_utf8(tampered_bytes).unwrap();
     let (st, _) = send_json_http(
         addr,
         "POST",
         "/v1/taint/declassify",
         Some("key-b"),
-        Some(&serde_json::to_value(DeclassifyRequest {
-            object_id: obj_ref.clone(),
-            object_version: Some(obj_ver),
-            workspace_id: Some("ws-8".to_string()),
-            content_sha256: sha.clone(),
-            from_label: from_lbl.clone(),
-            to_label: TaintLabel::empty(),
-            requester: "agent-b".to_string(),
-            reason: "tampered".to_string(),
-            release_approval: Some(tampered),
-            delegation_permit: None,
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(DeclassifyRequest {
+                object_id: obj_ref.clone(),
+                object_version: Some(obj_ver),
+                workspace_id: Some("ws-8".to_string()),
+                content_sha256: sha.clone(),
+                from_label: from_lbl.clone(),
+                to_label: TaintLabel::empty(),
+                requester: "agent-b".to_string(),
+                reason: "tampered".to_string(),
+                release_approval: Some(tampered),
+                delegation_permit: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 403, "1-byte tampered release_approval must be rejected");
@@ -1691,17 +2314,20 @@ tags = ["secret:env:prod"]
         "POST",
         "/v1/taint/endorse",
         Some("key-b"),
-        Some(&serde_json::to_value(EndorseRequest {
-            object_id: obj_ref.clone(),
-            object_version: Some(obj_ver),
-            workspace_id: Some("ws-8".to_string()),
-            content_sha256: sha.clone(),
-            remove_defects: vec!["untrusted:web".to_string()],
-            requester: "agent-b".to_string(),
-            reason: "wrong-action".to_string(),
-            release_approval: Some(appr.release_approval.clone()),
-            delegation_permit: None,
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(EndorseRequest {
+                object_id: obj_ref.clone(),
+                object_version: Some(obj_ver),
+                workspace_id: Some("ws-8".to_string()),
+                content_sha256: sha.clone(),
+                remove_defects: vec!["untrusted:web".to_string()],
+                requester: "agent-b".to_string(),
+                reason: "wrong-action".to_string(),
+                release_approval: Some(appr.release_approval.clone()),
+                delegation_permit: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 403, "mismatched action must be rejected");
@@ -1712,18 +2338,21 @@ tags = ["secret:env:prod"]
         "POST",
         "/v1/taint/declassify",
         Some("adm-8"),
-        Some(&serde_json::to_value(DeclassifyRequest {
-            object_id: obj_ref.clone(),
-            object_version: Some(obj_ver),
-            workspace_id: Some("ws-other".to_string()),
-            content_sha256: sha.clone(),
-            from_label: from_lbl.clone(),
-            to_label: TaintLabel::empty(),
-            requester: "agent-b".to_string(),
-            reason: "wrong-ws".to_string(),
-            release_approval: Some(appr.release_approval.clone()),
-            delegation_permit: None,
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(DeclassifyRequest {
+                object_id: obj_ref.clone(),
+                object_version: Some(obj_ver),
+                workspace_id: Some("ws-other".to_string()),
+                content_sha256: sha.clone(),
+                from_label: from_lbl.clone(),
+                to_label: TaintLabel::empty(),
+                requester: "agent-b".to_string(),
+                reason: "wrong-ws".to_string(),
+                release_approval: Some(appr.release_approval.clone()),
+                delegation_permit: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 403, "mismatched workspace_id must be rejected");
@@ -1734,21 +2363,27 @@ tags = ["secret:env:prod"]
         "POST",
         "/v1/taint/declassify",
         Some("key-b"),
-        Some(&serde_json::to_value(DeclassifyRequest {
-            object_id: obj_ref.clone(),
-            object_version: Some(obj_ver + 99),
-            workspace_id: Some("ws-8".to_string()),
-            content_sha256: sha.clone(),
-            from_label: from_lbl.clone(),
-            to_label: TaintLabel::empty(),
-            requester: "agent-b".to_string(),
-            reason: "wrong-ver".to_string(),
-            release_approval: Some(appr.release_approval.clone()),
-            delegation_permit: None,
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(DeclassifyRequest {
+                object_id: obj_ref.clone(),
+                object_version: Some(obj_ver + 99),
+                workspace_id: Some("ws-8".to_string()),
+                content_sha256: sha.clone(),
+                from_label: from_lbl.clone(),
+                to_label: TaintLabel::empty(),
+                requester: "agent-b".to_string(),
+                reason: "wrong-ver".to_string(),
+                release_approval: Some(appr.release_approval.clone()),
+                delegation_permit: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
-    assert_eq!(st, 409, "mismatched object_version must return 409 Conflict");
+    assert_eq!(
+        st, 409,
+        "mismatched object_version must return 409 Conflict"
+    );
 
     // 5. Wrong content_sha256 rejected.
     let (st, _) = send_json_http(
@@ -1756,18 +2391,21 @@ tags = ["secret:env:prod"]
         "POST",
         "/v1/taint/declassify",
         Some("key-b"),
-        Some(&serde_json::to_value(DeclassifyRequest {
-            object_id: obj_ref.clone(),
-            object_version: Some(obj_ver),
-            workspace_id: Some("ws-8".to_string()),
-            content_sha256: sha256_hex(b"different-content"),
-            from_label: from_lbl.clone(),
-            to_label: TaintLabel::empty(),
-            requester: "agent-b".to_string(),
-            reason: "wrong-sha".to_string(),
-            release_approval: Some(appr.release_approval.clone()),
-            delegation_permit: None,
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(DeclassifyRequest {
+                object_id: obj_ref.clone(),
+                object_version: Some(obj_ver),
+                workspace_id: Some("ws-8".to_string()),
+                content_sha256: sha256_hex(b"different-content"),
+                from_label: from_lbl.clone(),
+                to_label: TaintLabel::empty(),
+                requester: "agent-b".to_string(),
+                reason: "wrong-sha".to_string(),
+                release_approval: Some(appr.release_approval.clone()),
+                delegation_permit: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 403, "mismatched content_sha256 must be rejected");
@@ -1778,18 +2416,21 @@ tags = ["secret:env:prod"]
         "POST",
         "/v1/taint/declassify",
         Some("key-b"),
-        Some(&serde_json::to_value(DeclassifyRequest {
-            object_id: obj_ref.clone(),
-            object_version: Some(obj_ver),
-            workspace_id: Some("ws-8".to_string()),
-            content_sha256: sha.clone(),
-            from_label: from_lbl.clone(),
-            to_label: TaintLabel::empty(),
-            requester: "agent-other".to_string(),
-            reason: "wrong-requester".to_string(),
-            release_approval: Some(appr.release_approval.clone()),
-            delegation_permit: None,
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(DeclassifyRequest {
+                object_id: obj_ref.clone(),
+                object_version: Some(obj_ver),
+                workspace_id: Some("ws-8".to_string()),
+                content_sha256: sha.clone(),
+                from_label: from_lbl.clone(),
+                to_label: TaintLabel::empty(),
+                requester: "agent-other".to_string(),
+                reason: "wrong-requester".to_string(),
+                release_approval: Some(appr.release_approval.clone()),
+                delegation_permit: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 403, "mismatched requester must be rejected");
@@ -1800,17 +2441,20 @@ tags = ["secret:env:prod"]
         "POST",
         "/v1/approvals",
         Some("adm-8"),
-        Some(&serde_json::to_value(IssueApprovalRequest {
-            object_id: obj_ref.clone(),
-            action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
-            workspace_id: Some("ws-8".to_string()),
-            object_version: Some(obj_ver),
-            from_label: Some(from_lbl.clone()),
-            content_sha256: sha.clone(),
-            to_label: TaintLabel::empty(),
-            ttl_secs: 1,
-            requester: Some("agent-b".to_string()),
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(IssueApprovalRequest {
+                object_id: obj_ref.clone(),
+                action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
+                workspace_id: Some("ws-8".to_string()),
+                object_version: Some(obj_ver),
+                from_label: Some(from_lbl.clone()),
+                content_sha256: sha.clone(),
+                to_label: TaintLabel::empty(),
+                ttl_secs: 1,
+                requester: Some("agent-b".to_string()),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
@@ -1821,18 +2465,21 @@ tags = ["secret:env:prod"]
         "POST",
         "/v1/taint/declassify",
         Some("key-b"),
-        Some(&serde_json::to_value(DeclassifyRequest {
-            object_id: obj_ref.clone(),
-            object_version: Some(obj_ver),
-            workspace_id: Some("ws-8".to_string()),
-            content_sha256: sha.clone(),
-            from_label: from_lbl.clone(),
-            to_label: TaintLabel::empty(),
-            requester: "agent-b".to_string(),
-            reason: "expired".to_string(),
-            release_approval: Some(exp_appr.release_approval),
-            delegation_permit: None,
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(DeclassifyRequest {
+                object_id: obj_ref.clone(),
+                object_version: Some(obj_ver),
+                workspace_id: Some("ws-8".to_string()),
+                content_sha256: sha.clone(),
+                from_label: from_lbl.clone(),
+                to_label: TaintLabel::empty(),
+                requester: "agent-b".to_string(),
+                reason: "expired".to_string(),
+                release_approval: Some(exp_appr.release_approval),
+                delegation_permit: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 403, "expired release_approval must be rejected");
@@ -1869,7 +2516,10 @@ tags = ["secret:env:prod"]
         Some(&serde_json::to_value(&valid_req).unwrap()),
     )
     .await;
-    assert_eq!(st, 409, "replayed versioned approval must conflict on bumped version: {rep_v}");
+    assert_eq!(
+        st, 409,
+        "replayed versioned approval must conflict on bumped version: {rep_v}"
+    );
     assert_eq!(rep_v["error"]["code"], error_code::OBJECT_VERSION_CONFLICT);
 
     //    For an unversioned object, replaying the exact same one-time approval directly hits nonce replay rejection (403)!
@@ -1879,17 +2529,20 @@ tags = ["secret:env:prod"]
         "POST",
         "/v1/approvals",
         Some("adm-8"),
-        Some(&serde_json::to_value(IssueApprovalRequest {
-            object_id: "obj-unversioned-8".to_string(),
-            action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
-            workspace_id: Some("ws-8".to_string()),
-            object_version: None,
-            from_label: Some(from_lbl.clone()),
-            content_sha256: unv_sha.clone(),
-            to_label: TaintLabel::empty(),
-            ttl_secs: 120,
-            requester: Some("agent-b".to_string()),
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(IssueApprovalRequest {
+                object_id: "obj-unversioned-8".to_string(),
+                action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
+                workspace_id: Some("ws-8".to_string()),
+                object_version: None,
+                from_label: Some(from_lbl.clone()),
+                content_sha256: unv_sha.clone(),
+                to_label: TaintLabel::empty(),
+                ttl_secs: 120,
+                requester: Some("agent-b".to_string()),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
@@ -1906,10 +2559,30 @@ tags = ["secret:env:prod"]
         release_approval: Some(unv_appr.release_approval),
         delegation_permit: None,
     };
-    let (st, ok_unv) = send_json_http(addr, "POST", "/v1/taint/declassify", Some("key-b"), Some(&serde_json::to_value(&unv_req).unwrap())).await;
-    assert_eq!(st, 200, "first unversioned redemption must succeed: {ok_unv}");
-    let (st, rep_unv) = send_json_http(addr, "POST", "/v1/taint/declassify", Some("key-b"), Some(&serde_json::to_value(&unv_req).unwrap())).await;
-    assert_eq!(st, 403, "replayed approval nonce must be rejected: {rep_unv}");
+    let (st, ok_unv) = send_json_http(
+        addr,
+        "POST",
+        "/v1/taint/declassify",
+        Some("key-b"),
+        Some(&serde_json::to_value(&unv_req).unwrap()),
+    )
+    .await;
+    assert_eq!(
+        st, 200,
+        "first unversioned redemption must succeed: {ok_unv}"
+    );
+    let (st, rep_unv) = send_json_http(
+        addr,
+        "POST",
+        "/v1/taint/declassify",
+        Some("key-b"),
+        Some(&serde_json::to_value(&unv_req).unwrap()),
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "replayed approval nonce must be rejected: {rep_unv}"
+    );
     assert_eq!(rep_unv["error"]["code"], error_code::DECLASSIFY_FORBIDDEN);
 
     shutdown_server(svc, tx, handle).await;
@@ -1949,7 +2622,13 @@ tags = ["secret:env:prod"]
     )
     .await;
 
-    let (st, _) = decide_http(addr, "key-w", &fs_read_ev("agent-w", "ws-9", "e1", "/workspace/.env"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-w",
+        &fs_read_ev("agent-w", "ws-9", "e1", "/workspace/.env"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
 
     let meta = FileObjectMeta::new(1, 900, 0);
@@ -1957,51 +2636,194 @@ tags = ["secret:env:prod"]
     let path = "/workspace/outbox/lifecycle.md";
 
     // (a) descriptor_issued -> Pending
-    let (st, _) = decide_http(addr, "key-w", &fs_write_ev("agent-w", "ws-9", KIND_REQUEST, "op-desc", path, None), Some(RequestEnvelope { file_meta: Some(meta), ..Default::default() })).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-w",
+        &fs_write_ev("agent-w", "ws-9", KIND_REQUEST, "op-desc", path, None),
+        Some(RequestEnvelope {
+            file_meta: Some(meta),
+            ..Default::default()
+        }),
+    )
+    .await;
     assert_eq!(st, 200);
-    let (st, _) = record_http(addr, "key-w", &fs_write_ev("agent-w", "ws-9", KIND_RESPONSE, "op-desc", path, Some("descriptor_issued")), Some(RequestEnvelope { file_meta: Some(meta), file_content_sha256: Some(sha.clone()), ..Default::default() })).await;
+    let (st, _) = record_http(
+        addr,
+        "key-w",
+        &fs_write_ev(
+            "agent-w",
+            "ws-9",
+            KIND_RESPONSE,
+            "op-desc",
+            path,
+            Some("descriptor_issued"),
+        ),
+        Some(RequestEnvelope {
+            file_meta: Some(meta),
+            file_content_sha256: Some(sha.clone()),
+            ..Default::default()
+        }),
+    )
+    .await;
     assert_eq!(st, 200);
 
     // (b) failed (KIND_ERROR) -> Pending
-    let (st, _) = decide_http(addr, "key-w", &fs_write_ev("agent-w", "ws-9", KIND_REQUEST, "op-err", path, None), Some(RequestEnvelope { file_meta: Some(meta), ..Default::default() })).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-w",
+        &fs_write_ev("agent-w", "ws-9", KIND_REQUEST, "op-err", path, None),
+        Some(RequestEnvelope {
+            file_meta: Some(meta),
+            ..Default::default()
+        }),
+    )
+    .await;
     assert_eq!(st, 200);
-    let (st, _) = record_http(addr, "key-w", &fs_write_ev("agent-w", "ws-9", KIND_ERROR, "op-err", path, None), Some(RequestEnvelope { file_meta: Some(meta), ..Default::default() })).await;
+    let (st, _) = record_http(
+        addr,
+        "key-w",
+        &fs_write_ev("agent-w", "ws-9", KIND_ERROR, "op-err", path, None),
+        Some(RequestEnvelope {
+            file_meta: Some(meta),
+            ..Default::default()
+        }),
+    )
+    .await;
     assert_eq!(st, 200);
 
     // (c) indeterminate -> Pending
-    let (st, _) = decide_http(addr, "key-w", &fs_write_ev("agent-w", "ws-9", KIND_REQUEST, "op-indet", path, None), Some(RequestEnvelope { file_meta: Some(meta), ..Default::default() })).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-w",
+        &fs_write_ev("agent-w", "ws-9", KIND_REQUEST, "op-indet", path, None),
+        Some(RequestEnvelope {
+            file_meta: Some(meta),
+            ..Default::default()
+        }),
+    )
+    .await;
     assert_eq!(st, 200);
-    let (st, _) = record_http(addr, "key-w", &fs_write_ev("agent-w", "ws-9", KIND_RESPONSE, "op-indet", path, Some("indeterminate")), Some(RequestEnvelope { file_meta: Some(meta), file_content_sha256: Some(sha.clone()), ..Default::default() })).await;
+    let (st, _) = record_http(
+        addr,
+        "key-w",
+        &fs_write_ev(
+            "agent-w",
+            "ws-9",
+            KIND_RESPONSE,
+            "op-indet",
+            path,
+            Some("indeterminate"),
+        ),
+        Some(RequestEnvelope {
+            file_meta: Some(meta),
+            file_content_sha256: Some(sha.clone()),
+            ..Default::default()
+        }),
+    )
+    .await;
     assert_eq!(st, 200);
 
     // (d) completed without digest -> stays Pending
-    let (st, _) = decide_http(addr, "key-w", &fs_write_ev("agent-w", "ws-9", KIND_REQUEST, "op-nosha", path, None), Some(RequestEnvelope { file_meta: Some(meta), ..Default::default() })).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-w",
+        &fs_write_ev("agent-w", "ws-9", KIND_REQUEST, "op-nosha", path, None),
+        Some(RequestEnvelope {
+            file_meta: Some(meta),
+            ..Default::default()
+        }),
+    )
+    .await;
     assert_eq!(st, 200);
-    let (st, _) = record_http(addr, "key-w", &fs_write_ev("agent-w", "ws-9", KIND_RESPONSE, "op-nosha", path, Some("completed")), Some(RequestEnvelope { file_meta: Some(meta), ..Default::default() })).await;
+    let (st, _) = record_http(
+        addr,
+        "key-w",
+        &fs_write_ev(
+            "agent-w",
+            "ws-9",
+            KIND_RESPONSE,
+            "op-nosha",
+            path,
+            Some("completed"),
+        ),
+        Some(RequestEnvelope {
+            file_meta: Some(meta),
+            ..Default::default()
+        }),
+    )
+    .await;
     assert_eq!(st, 200);
 
     // None of (a)-(d) may be Ready!
-    let (st, ready_v) = send_json_http(addr, "GET", "/v1/operations/completions?workspace_id=ws-9&status=Ready", Some("adm-9"), None).await;
+    let (st, ready_v) = send_json_http(
+        addr,
+        "GET",
+        "/v1/operations/completions?workspace_id=ws-9&status=Ready",
+        Some("adm-9"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let ready_before: CompletionsResponse = serde_json::from_value(ready_v).unwrap();
-    assert!(ready_before.completions.is_empty(), "non-terminal records must never be Ready: {:?}", ready_before.completions);
+    assert!(
+        ready_before.completions.is_empty(),
+        "non-terminal records must never be Ready: {:?}",
+        ready_before.completions
+    );
 
     // (e) Terminal completed write with file_meta + file_content_sha256 -> transitions to Ready!
-    let (st, _) = decide_http(addr, "key-w", &fs_write_ev("agent-w", "ws-9", KIND_REQUEST, "op-done", path, None), Some(RequestEnvelope { file_meta: Some(meta), ..Default::default() })).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-w",
+        &fs_write_ev("agent-w", "ws-9", KIND_REQUEST, "op-done", path, None),
+        Some(RequestEnvelope {
+            file_meta: Some(meta),
+            ..Default::default()
+        }),
+    )
+    .await;
     assert_eq!(st, 200);
-    let (st, _) = record_http(addr, "key-w", &fs_write_ev("agent-w", "ws-9", KIND_RESPONSE, "op-done", path, Some("completed")), Some(RequestEnvelope { file_meta: Some(meta), file_content_sha256: Some(sha.clone()), ..Default::default() })).await;
+    let (st, _) = record_http(
+        addr,
+        "key-w",
+        &fs_write_ev(
+            "agent-w",
+            "ws-9",
+            KIND_RESPONSE,
+            "op-done",
+            path,
+            Some("completed"),
+        ),
+        Some(RequestEnvelope {
+            file_meta: Some(meta),
+            file_content_sha256: Some(sha.clone()),
+            ..Default::default()
+        }),
+    )
+    .await;
     assert_eq!(st, 200);
 
-    let (st, ready_v) = send_json_http(addr, "GET", "/v1/operations/completions?workspace_id=ws-9&status=Ready", Some("adm-9"), None).await;
+    let (st, ready_v) = send_json_http(
+        addr,
+        "GET",
+        "/v1/operations/completions?workspace_id=ws-9&status=Ready",
+        Some("adm-9"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let ready_after: CompletionsResponse = serde_json::from_value(ready_v).unwrap();
     assert_eq!(ready_after.completions.len(), 1);
     assert_eq!(ready_after.completions[0].request_id, "op-done");
     assert_eq!(ready_after.completions[0].content_sha256, sha);
-    assert_eq!(ready_after.completions[0].review_status, FileReviewStatus::Ready);
+    assert_eq!(
+        ready_after.completions[0].review_status,
+        FileReviewStatus::Ready
+    );
 
     // Verify unified trace via GET /v1/operations/{request_id}.
-    let (st, trace_v) = send_json_http(addr, "GET", "/v1/operations/op-done", Some("adm-9"), None).await;
+    let (st, trace_v) =
+        send_json_http(addr, "GET", "/v1/operations/op-done", Some("adm-9"), None).await;
     assert_eq!(st, 200);
     let trace: OperationTraceResponse = serde_json::from_value(trace_v).unwrap();
     assert_eq!(trace.state, OperationLifecycleState::Completed);
@@ -2037,10 +2859,16 @@ echo '{"allow":true,"reason":"env-clean-and-verified"}'
     );
 
     let timeout_script = scripts_dir.join("slow.sh");
-    write_executable_script(&timeout_script, "#!/bin/sh\nsleep 3\necho '{\"allow\":true}'\n");
+    write_executable_script(
+        &timeout_script,
+        "#!/bin/sh\nsleep 3\necho '{\"allow\":true}'\n",
+    );
 
     let nonzero_script = scripts_dir.join("fail_exit.sh");
-    write_executable_script(&nonzero_script, "#!/bin/sh\necho 'filter failed' >&2\nexit 2\n");
+    write_executable_script(
+        &nonzero_script,
+        "#!/bin/sh\necho 'filter failed' >&2\nexit 2\n",
+    );
 
     let bad_json_script = scripts_dir.join("bad_json.sh");
     write_executable_script(&bad_json_script, "#!/bin/sh\necho 'not-valid-json'\n");
@@ -2071,9 +2899,21 @@ tags = ["res:outbox"]
     let auth = AuthConfig {
         admin_token: Some("adm-10".to_string()),
         scoped_tokens: vec![
-            ScopedToken { token: "key-coder".to_string(), agent_id: "agent-coder".to_string(), group_id: "ws-10".to_string() },
-            ScopedToken { token: "key-deliverer".to_string(), agent_id: "agent-deliverer".to_string(), group_id: "ws-10".to_string() },
-            ScopedToken { token: "key-redactor".to_string(), agent_id: "env-redactor".to_string(), group_id: "ws-10".to_string() },
+            ScopedToken {
+                token: "key-coder".to_string(),
+                agent_id: "agent-coder".to_string(),
+                group_id: "ws-10".to_string(),
+            },
+            ScopedToken {
+                token: "key-deliverer".to_string(),
+                agent_id: "agent-deliverer".to_string(),
+                group_id: "ws-10".to_string(),
+            },
+            ScopedToken {
+                token: "key-redactor".to_string(),
+                agent_id: "env-redactor".to_string(),
+                group_id: "ws-10".to_string(),
+            },
         ],
     };
     let (addr, svc, handle, tx) = spawn_server(
@@ -2088,7 +2928,13 @@ tags = ["res:outbox"]
     .await;
 
     // Agent-coder reads .env -> tainted with secret:env:prod.
-    let (st, _) = decide_http(addr, "key-coder", &fs_read_ev("agent-coder", "ws-10", "e-env", "/workspace/.env"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-coder",
+        &fs_read_ev("agent-coder", "ws-10", "e-env", "/workspace/.env"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
 
     // Part A: Write leaked.md containing an AWS access key -> regex rejects -> deliverer blocked!
@@ -2140,10 +2986,21 @@ tags = ["res:outbox"]
     assert_eq!(handled, 2);
 
     // Inspect completion records on server.
-    let (st, comp_v) = send_json_http(addr, "GET", "/v1/operations/completions?workspace_id=ws-10", Some("adm-10"), None).await;
+    let (st, comp_v) = send_json_http(
+        addr,
+        "GET",
+        "/v1/operations/completions?workspace_id=ws-10",
+        Some("adm-10"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let comps: CompletionsResponse = serde_json::from_value(comp_v).unwrap();
-    let leaked_rec = comps.completions.iter().find(|c| c.path == "/workspace/outbox/leaked.md").unwrap();
+    let leaked_rec = comps
+        .completions
+        .iter()
+        .find(|c| c.path == "/workspace/outbox/leaked.md")
+        .unwrap();
     assert_eq!(leaked_rec.review_status, FileReviewStatus::Rejected);
     assert!(
         !leaked_rec
@@ -2154,7 +3011,11 @@ tags = ["res:outbox"]
         "rejection reason must never echo matched secret value"
     );
 
-    let handoff_rec = comps.completions.iter().find(|c| c.path == "/workspace/outbox/handoff.md").unwrap();
+    let handoff_rec = comps
+        .completions
+        .iter()
+        .find(|c| c.path == "/workspace/outbox/handoff.md")
+        .unwrap();
     assert_eq!(
         handoff_rec.review_status,
         FileReviewStatus::Approved,
@@ -2167,7 +3028,12 @@ tags = ["res:outbox"]
     let (st, v) = decide_http(
         addr,
         "key-deliverer",
-        &fs_read_ev("agent-deliverer", "ws-10", "del-read-leak", "/workspace/outbox/leaked.md"),
+        &fs_read_ev(
+            "agent-deliverer",
+            "ws-10",
+            "del-read-leak",
+            "/workspace/outbox/leaked.md",
+        ),
         Some(RequestEnvelope {
             file_meta: Some(leaked_meta),
             file_content_sha256: Some(leaked_sha),
@@ -2176,13 +3042,23 @@ tags = ["res:outbox"]
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Deny);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Deny
+    );
 
     // Deliverer reads Approved handoff.md -> Allowed -> sends outbound HTTP -> Allowed!
     let (st, v) = decide_http(
         addr,
         "key-deliverer",
-        &fs_read_ev("agent-deliverer", "ws-10", "del-read-ok", "/workspace/outbox/handoff.md"),
+        &fs_read_ev(
+            "agent-deliverer",
+            "ws-10",
+            "del-read-ok",
+            "/workspace/outbox/handoff.md",
+        ),
         Some(RequestEnvelope {
             file_meta: Some(handoff_meta),
             file_content_sha256: Some(handoff_sha),
@@ -2191,17 +3067,34 @@ tags = ["res:outbox"]
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     let (st, v) = decide_http(
         addr,
         "key-deliverer",
-        &http_ev("agent-deliverer", "ws-10", "del-http-ok", "POST", "partner.example", "/deliver"),
+        &http_ev(
+            "agent-deliverer",
+            "ws-10",
+            "del-http-ok",
+            "POST",
+            "partner.example",
+            "/deliver",
+        ),
         None,
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // Part C: External script fail-closed modes (timeout, non-zero exit, malformed JSON).
     for (idx, (name, script_path, json_out, timeout_s)) in [
@@ -2246,12 +3139,26 @@ tags = ["res:outbox"]
         let mut fail_daemon = RedactorDaemon::new(fail_cfg, "key-redactor").expect("fail daemon");
         let _ = fail_daemon.backfill_once().await.expect("fail backfill");
 
-        let (st, comp_v) = send_json_http(addr, "GET", "/v1/operations/completions?workspace_id=ws-10", Some("adm-10"), None).await;
+        let (st, comp_v) = send_json_http(
+            addr,
+            "GET",
+            "/v1/operations/completions?workspace_id=ws-10",
+            Some("adm-10"),
+            None,
+        )
+        .await;
         assert_eq!(st, 200);
         let comps: CompletionsResponse = serde_json::from_value(comp_v).unwrap();
-        let rec = comps.completions.iter().find(|c| c.path == fsandbox).unwrap();
+        let rec = comps
+            .completions
+            .iter()
+            .find(|c| c.path == fsandbox)
+            .unwrap();
         assert!(
-            matches!(rec.review_status, FileReviewStatus::Rejected | FileReviewStatus::Error),
+            matches!(
+                rec.review_status,
+                FileReviewStatus::Rejected | FileReviewStatus::Error
+            ),
             "failing script ({name}) must fail closed to Rejected/Error, got {:?}",
             rec.review_status
         );
@@ -2260,7 +3167,12 @@ tags = ["res:outbox"]
         let (st, v) = decide_http(
             addr,
             "key-deliverer",
-            &fs_read_ev("agent-deliverer", "ws-10", &format!("del-fail-{idx}"), &fsandbox),
+            &fs_read_ev(
+                "agent-deliverer",
+                "ws-10",
+                &format!("del-fail-{idx}"),
+                &fsandbox,
+            ),
             Some(RequestEnvelope {
                 file_meta: Some(fmeta),
                 file_content_sha256: Some(fsha),
@@ -2269,7 +3181,12 @@ tags = ["res:outbox"]
         )
         .await;
         assert_eq!(st, 200);
-        assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Deny);
+        assert_eq!(
+            serde_json::from_value::<DecideResponse>(v)
+                .unwrap()
+                .decision,
+            DecisionKind::Deny
+        );
     }
 
     shutdown_server(svc, tx, handle).await;
@@ -2315,9 +3232,21 @@ tags = ["res:outbox"]
     let auth = AuthConfig {
         admin_token: Some("adm-11".to_string()),
         scoped_tokens: vec![
-            ScopedToken { token: "key-coder".to_string(), agent_id: "agent-coder".to_string(), group_id: "ws-11".to_string() },
-            ScopedToken { token: "key-deliverer".to_string(), agent_id: "agent-deliverer".to_string(), group_id: "ws-11".to_string() },
-            ScopedToken { token: "key-redactor".to_string(), agent_id: "env-redactor".to_string(), group_id: "ws-11".to_string() },
+            ScopedToken {
+                token: "key-coder".to_string(),
+                agent_id: "agent-coder".to_string(),
+                group_id: "ws-11".to_string(),
+            },
+            ScopedToken {
+                token: "key-deliverer".to_string(),
+                agent_id: "agent-deliverer".to_string(),
+                group_id: "ws-11".to_string(),
+            },
+            ScopedToken {
+                token: "key-redactor".to_string(),
+                agent_id: "env-redactor".to_string(),
+                group_id: "ws-11".to_string(),
+            },
         ],
     };
     let (addr, svc, handle, tx) = spawn_server(
@@ -2332,9 +3261,21 @@ tags = ["res:outbox"]
     .await;
 
     // Agent-coder reads BOTH secret:env:prod and secret:pii:customer, then writes clean mixed.md.
-    let (st, _) = decide_http(addr, "key-coder", &fs_read_ev("agent-coder", "ws-11", "r1", "/workspace/.env"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-coder",
+        &fs_read_ev("agent-coder", "ws-11", "r1", "/workspace/.env"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    let (st, _) = decide_http(addr, "key-coder", &fs_read_ev("agent-coder", "ws-11", "r2", "/workspace/pii/users.csv"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-coder",
+        &fs_read_ev("agent-coder", "ws-11", "r2", "/workspace/pii/users.csv"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
 
     let mixed_host = outbox_dir.join("mixed.md");
@@ -2363,18 +3304,41 @@ tags = ["res:outbox"]
     let handled = daemon.backfill_once().await.expect("backfill");
     assert_eq!(handled, 1);
 
-    let (st, comp_v) = send_json_http(addr, "GET", "/v1/operations/completions?workspace_id=ws-11", Some("adm-11"), None).await;
+    let (st, comp_v) = send_json_http(
+        addr,
+        "GET",
+        "/v1/operations/completions?workspace_id=ws-11",
+        Some("adm-11"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let comps: CompletionsResponse = serde_json::from_value(comp_v).unwrap();
-    assert_eq!(comps.completions[0].review_status, FileReviewStatus::Rejected);
-    assert!(comps.completions[0].effective_conf_classes.contains(&"secret:env".to_string()));
-    assert!(comps.completions[0].effective_conf_classes.contains(&"secret:pii".to_string()));
+    assert_eq!(
+        comps.completions[0].review_status,
+        FileReviewStatus::Rejected
+    );
+    assert!(
+        comps.completions[0]
+            .effective_conf_classes
+            .contains(&"secret:env".to_string())
+    );
+    assert!(
+        comps.completions[0]
+            .effective_conf_classes
+            .contains(&"secret:pii".to_string())
+    );
 
     // Deliverer remains blocked.
     let (st, v) = decide_http(
         addr,
         "key-deliverer",
-        &fs_read_ev("agent-deliverer", "ws-11", "del-mixed", "/workspace/outbox/mixed.md"),
+        &fs_read_ev(
+            "agent-deliverer",
+            "ws-11",
+            "del-mixed",
+            "/workspace/outbox/mixed.md",
+        ),
         Some(RequestEnvelope {
             file_meta: Some(mixed_meta),
             file_content_sha256: Some(mixed_sha),
@@ -2383,7 +3347,12 @@ tags = ["res:outbox"]
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Deny);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Deny
+    );
 
     shutdown_server(svc, tx, handle).await;
 }
@@ -2423,9 +3392,21 @@ tags = ["res:outbox"]
     let auth = AuthConfig {
         admin_token: Some("adm-12".to_string()),
         scoped_tokens: vec![
-            ScopedToken { token: "key-coder".to_string(), agent_id: "agent-coder".to_string(), group_id: "ws-12".to_string() },
-            ScopedToken { token: "key-deliverer".to_string(), agent_id: "agent-deliverer".to_string(), group_id: "ws-12".to_string() },
-            ScopedToken { token: "key-redactor".to_string(), agent_id: "env-redactor".to_string(), group_id: "ws-12".to_string() },
+            ScopedToken {
+                token: "key-coder".to_string(),
+                agent_id: "agent-coder".to_string(),
+                group_id: "ws-12".to_string(),
+            },
+            ScopedToken {
+                token: "key-deliverer".to_string(),
+                agent_id: "agent-deliverer".to_string(),
+                group_id: "ws-12".to_string(),
+            },
+            ScopedToken {
+                token: "key-redactor".to_string(),
+                agent_id: "env-redactor".to_string(),
+                group_id: "ws-12".to_string(),
+            },
         ],
     };
     let (addr, svc, handle, tx) = spawn_server(
@@ -2439,7 +3420,13 @@ tags = ["res:outbox"]
     )
     .await;
 
-    let (st, _) = decide_http(addr, "key-coder", &fs_read_ev("agent-coder", "ws-12", "r-env", "/workspace/.env"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-coder",
+        &fs_read_ev("agent-coder", "ws-12", "r-env", "/workspace/.env"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
 
     let cfg = build_redactor_config(
@@ -2470,12 +3457,26 @@ tags = ["res:outbox"]
     let (st, v) = decide_http(
         addr,
         "key-deliverer",
-        &fs_read_ev("agent-deliverer", "ws-12", "d-v1", "/workspace/outbox/report.md"),
-        Some(RequestEnvelope { file_meta: Some(meta_v1), file_content_sha256: Some(sha_v1), ..Default::default() }),
+        &fs_read_ev(
+            "agent-deliverer",
+            "ws-12",
+            "d-v1",
+            "/workspace/outbox/report.md",
+        ),
+        Some(RequestEnvelope {
+            file_meta: Some(meta_v1),
+            file_content_sha256: Some(sha_v1),
+            ..Default::default()
+        }),
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // v2: Re-write same file with leaked GitHub token -> old completion Superseded, object_version incremented!
     let (meta_v2, sha_v2) = write_and_complete_outbox_file(
@@ -2490,30 +3491,67 @@ tags = ["res:outbox"]
     )
     .await;
 
-    let (st, comp_v) = send_json_http(addr, "GET", "/v1/operations/completions?workspace_id=ws-12", Some("adm-12"), None).await;
+    let (st, comp_v) = send_json_http(
+        addr,
+        "GET",
+        "/v1/operations/completions?workspace_id=ws-12",
+        Some("adm-12"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let comps_mid: CompletionsResponse = serde_json::from_value(comp_v).unwrap();
     assert_eq!(comps_mid.completions.len(), 2);
-    assert_eq!(comps_mid.completions[0].review_status, FileReviewStatus::Ready);
-    assert_eq!(comps_mid.completions[1].review_status, FileReviewStatus::Superseded);
+    assert_eq!(
+        comps_mid.completions[0].review_status,
+        FileReviewStatus::Ready
+    );
+    assert_eq!(
+        comps_mid.completions[1].review_status,
+        FileReviewStatus::Superseded
+    );
     assert!(comps_mid.completions[0].object_version > comps_mid.completions[1].object_version);
 
     // Fresh review rejects v2, and deliverer is blocked!
     assert_eq!(daemon.backfill_once().await.expect("v2 review"), 1);
-    let (st, comp_v) = send_json_http(addr, "GET", "/v1/operations/completions?workspace_id=ws-12", Some("adm-12"), None).await;
+    let (st, comp_v) = send_json_http(
+        addr,
+        "GET",
+        "/v1/operations/completions?workspace_id=ws-12",
+        Some("adm-12"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let comps_after_v2: CompletionsResponse = serde_json::from_value(comp_v).unwrap();
-    assert_eq!(comps_after_v2.completions[0].review_status, FileReviewStatus::Rejected);
+    assert_eq!(
+        comps_after_v2.completions[0].review_status,
+        FileReviewStatus::Rejected
+    );
 
     let (st, v) = decide_http(
         addr,
         "key-deliverer",
-        &fs_read_ev("agent-deliverer", "ws-12", "d-v2", "/workspace/outbox/report.md"),
-        Some(RequestEnvelope { file_meta: Some(meta_v2), file_content_sha256: Some(sha_v2), ..Default::default() }),
+        &fs_read_ev(
+            "agent-deliverer",
+            "ws-12",
+            "d-v2",
+            "/workspace/outbox/report.md",
+        ),
+        Some(RequestEnvelope {
+            file_meta: Some(meta_v2),
+            file_content_sha256: Some(sha_v2),
+            ..Default::default()
+        }),
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Deny);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Deny
+    );
 
     // v3: Re-write cleanly again -> v2 Superseded, v3 Approved, deliverer allowed again!
     let (meta_v3, sha_v3) = write_and_complete_outbox_file(
@@ -2531,12 +3569,26 @@ tags = ["res:outbox"]
     let (st, v) = decide_http(
         addr,
         "key-deliverer",
-        &fs_read_ev("agent-deliverer", "ws-12", "d-v3", "/workspace/outbox/report.md"),
-        Some(RequestEnvelope { file_meta: Some(meta_v3), file_content_sha256: Some(sha_v3), ..Default::default() }),
+        &fs_read_ev(
+            "agent-deliverer",
+            "ws-12",
+            "d-v3",
+            "/workspace/outbox/report.md",
+        ),
+        Some(RequestEnvelope {
+            file_meta: Some(meta_v3),
+            file_content_sha256: Some(sha_v3),
+            ..Default::default()
+        }),
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     shutdown_server(svc, tx, handle).await;
 }
@@ -2573,8 +3625,16 @@ tags = ["res:outbox"]
     let auth = AuthConfig {
         admin_token: Some("adm-13".to_string()),
         scoped_tokens: vec![
-            ScopedToken { token: "key-coder".to_string(), agent_id: "agent-coder".to_string(), group_id: "ws-13".to_string() },
-            ScopedToken { token: "key-redactor".to_string(), agent_id: "env-redactor".to_string(), group_id: "ws-13".to_string() },
+            ScopedToken {
+                token: "key-coder".to_string(),
+                agent_id: "agent-coder".to_string(),
+                group_id: "ws-13".to_string(),
+            },
+            ScopedToken {
+                token: "key-redactor".to_string(),
+                agent_id: "env-redactor".to_string(),
+                group_id: "ws-13".to_string(),
+            },
         ],
     };
     let (addr, svc, handle, tx) = spawn_server(
@@ -2588,7 +3648,13 @@ tags = ["res:outbox"]
     )
     .await;
 
-    let (st, _) = decide_http(addr, "key-coder", &fs_read_ev("agent-coder", "ws-13", "e-env", "/workspace/.env"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-coder",
+        &fs_read_ev("agent-coder", "ws-13", "e-env", "/workspace/.env"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
 
     // Part 1: Restart recovery with durable cursor (2 before restart, 2 while stopped -> zero duplicates/gaps).
@@ -2648,11 +3714,22 @@ tags = ["res:outbox"]
     assert_eq!(daemon2.backfill_once().await.expect("restart backfill"), 2);
     assert_eq!(daemon2.cursor_snapshot().last_completion_id, 4);
     // Calling process_completion again on an already-processed record deduplicates cleanly.
-    let (st, comp_v) = send_json_http(addr, "GET", "/v1/operations/completions?workspace_id=ws-13", Some("adm-13"), None).await;
+    let (st, comp_v) = send_json_http(
+        addr,
+        "GET",
+        "/v1/operations/completions?workspace_id=ws-13",
+        Some("adm-13"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let comps: CompletionsResponse = serde_json::from_value(comp_v).unwrap();
-    let rec1: dbox_redactor::FileCompletionRecord = serde_json::from_value(serde_json::to_value(&comps.completions[0]).unwrap()).unwrap();
-    assert_eq!(daemon2.process_completion(&rec1).await.unwrap(), CompletionAction::IgnoredTerminal);
+    let rec1: dbox_redactor::FileCompletionRecord =
+        serde_json::from_value(serde_json::to_value(&comps.completions[0]).unwrap()).unwrap();
+    assert_eq!(
+        daemon2.process_completion(&rec1).await.unwrap(),
+        CompletionAction::IgnoredTerminal
+    );
     drop(daemon2);
 
     // Part 2: Explicit SSE `event: lagged` recovery via a lightweight proxy forwarding to real dbox-server!
@@ -2777,11 +3854,21 @@ tags = ["res:outbox"]
     // Wait up to 4s until all 6 completions are Approved and SSE lagged branch fired.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
     loop {
-        let (st, comp_v) = send_json_http(addr, "GET", "/v1/operations/completions?workspace_id=ws-13", Some("adm-13"), None).await;
+        let (st, comp_v) = send_json_http(
+            addr,
+            "GET",
+            "/v1/operations/completions?workspace_id=ws-13",
+            Some("adm-13"),
+            None,
+        )
+        .await;
         assert_eq!(st, 200);
         let comps: CompletionsResponse = serde_json::from_value(comp_v).unwrap();
         let all_approved = comps.completions.len() == 6
-            && comps.completions.iter().all(|c| c.review_status == FileReviewStatus::Approved);
+            && comps
+                .completions
+                .iter()
+                .all(|c| c.review_status == FileReviewStatus::Approved);
         if all_approved && sse_calls.load(Ordering::SeqCst) >= 1 {
             break;
         }
@@ -2789,7 +3876,11 @@ tags = ["res:outbox"]
             tokio::time::Instant::now() < deadline,
             "timed out waiting for SSE lag recovery; sse_calls={}, statuses={:?}",
             sse_calls.load(Ordering::SeqCst),
-            comps.completions.iter().map(|c| (c.completion_id, c.review_status)).collect::<Vec<_>>()
+            comps
+                .completions
+                .iter()
+                .map(|c| (c.completion_id, c.review_status))
+                .collect::<Vec<_>>()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -2832,8 +3923,16 @@ max_bits = 4.0
     let auth = AuthConfig {
         admin_token: Some("adm-14".to_string()),
         scoped_tokens: vec![
-            ScopedToken { token: "key-a".to_string(), agent_id: "agent-a".to_string(), group_id: "ws-14".to_string() },
-            ScopedToken { token: "key-b".to_string(), agent_id: "agent-b".to_string(), group_id: "ws-14".to_string() },
+            ScopedToken {
+                token: "key-a".to_string(),
+                agent_id: "agent-a".to_string(),
+                group_id: "ws-14".to_string(),
+            },
+            ScopedToken {
+                token: "key-b".to_string(),
+                agent_id: "agent-b".to_string(),
+                group_id: "ws-14".to_string(),
+            },
         ],
     };
     let (addr, svc, handle, tx) = spawn_server(
@@ -2848,7 +3947,8 @@ max_bits = 4.0
     )
     .await;
 
-    let (st, b0) = send_json_http(addr, "GET", "/v1/verification/bundle", Some("adm-14"), None).await;
+    let (st, b0) =
+        send_json_http(addr, "GET", "/v1/verification/bundle", Some("adm-14"), None).await;
     assert_eq!(st, 200);
     assert_eq!(b0["generation"], 0);
     let reg_hash_0 = b0["registry_hash"].as_str().unwrap().to_string();
@@ -2882,25 +3982,45 @@ forbid (principal, action == Box::Action::"shell:exec", resource);
         "PUT",
         "/v1/policies",
         Some("adm-14"),
-        Some(&serde_json::to_value(PutPoliciesRequest {
-            source: policy_v2,
-            expected_generation: Some(1),
-            author: Some("admin".to_string()),
-            comment: Some("v2 forbid shell".to_string()),
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(PutPoliciesRequest {
+                source: policy_v2,
+                expected_generation: Some(1),
+                author: Some("admin".to_string()),
+                comment: Some("v2 forbid shell".to_string()),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200, "put policy failed: {p2}");
     assert_eq!(p2["generation"], 2);
 
     // Confirm gen 2 denies shell:exec.
-    let (st, v) = decide_http(addr, "key-b", &shell_exec_ev("agent-b", "ws-14", "sh-v2", "echo hi"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-b",
+        &shell_exec_ev("agent-b", "ws-14", "sh-v2", "echo hi"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Deny);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Deny
+    );
 
     // Mutate runtime security state:
     // (1) Taint agent-a via .env.
-    let (st, _) = decide_http(addr, "key-a", &fs_read_ev("agent-a", "ws-14", "env-1", "/workspace/.env"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        "key-a",
+        &fs_read_ev("agent-a", "ws-14", "env-1", "/workspace/.env"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
 
     // (2) Issue and consume a one-time Release Approval (consuming its nonce).
@@ -2910,17 +4030,23 @@ forbid (principal, action == Box::Action::"shell:exec", resource);
         "POST",
         "/v1/approvals",
         Some("adm-14"),
-        Some(&serde_json::to_value(IssueApprovalRequest {
-            object_id: "obj-rb-nonce".to_string(),
-            action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
-            workspace_id: Some("ws-14".to_string()),
-            object_version: None,
-            from_label: Some(TaintLabel::from_tags(["secret:env:prod"], Vec::<&str>::new())),
-            content_sha256: sha_obj.clone(),
-            to_label: TaintLabel::empty(),
-            ttl_secs: 300,
-            requester: Some("agent-b".to_string()),
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(IssueApprovalRequest {
+                object_id: "obj-rb-nonce".to_string(),
+                action: Some(ACTION_TAINT_DECLASSIFY.to_string()),
+                workspace_id: Some("ws-14".to_string()),
+                object_version: None,
+                from_label: Some(TaintLabel::from_tags(
+                    ["secret:env:prod"],
+                    Vec::<&str>::new(),
+                )),
+                content_sha256: sha_obj.clone(),
+                to_label: TaintLabel::empty(),
+                ttl_secs: 300,
+                requester: Some("agent-b".to_string()),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
@@ -2937,7 +4063,14 @@ forbid (principal, action == Box::Action::"shell:exec", resource);
         release_approval: Some(appr.release_approval),
         delegation_permit: None,
     };
-    let (st, _) = send_json_http(addr, "POST", "/v1/taint/declassify", Some("key-b"), Some(&serde_json::to_value(&consume_req).unwrap())).await;
+    let (st, _) = send_json_http(
+        addr,
+        "POST",
+        "/v1/taint/declassify",
+        Some("key-b"),
+        Some(&serde_json::to_value(&consume_req).unwrap()),
+    )
+    .await;
     assert_eq!(st, 200);
 
     // (3) Consume all 4.0 bits of agent-a's typed channel budget (2 messages x 2 bits).
@@ -2945,7 +4078,15 @@ forbid (principal, action == Box::Action::"shell:exec", resource);
         let (st, v) = decide_http(
             addr,
             "key-a",
-            &agent_message_ev("agent-a", "ws-14", "agent-b", "ws-14", &format!("tc-{i}"), &format!("m-tc-{i}"), Some("task_status")),
+            &agent_message_ev(
+                "agent-a",
+                "ws-14",
+                "agent-b",
+                "ws-14",
+                &format!("tc-{i}"),
+                &format!("m-tc-{i}"),
+                Some("task_status"),
+            ),
             Some(RequestEnvelope {
                 typed_channel: Some("task_status".to_string()),
                 typed_enum_size: Some(4),
@@ -2954,13 +4095,30 @@ forbid (principal, action == Box::Action::"shell:exec", resource);
         )
         .await;
         assert_eq!(st, 200);
-        assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+        assert_eq!(
+            serde_json::from_value::<DecideResponse>(v)
+                .unwrap()
+                .decision,
+            DecisionKind::Allow
+        );
     }
     // Agent-b is still clean (within 4-bit budget).
-    let (st, ts_pre) = send_json_http(addr, "GET", "/v1/taint/state?agent_id=agent-b", Some("adm-14"), None).await;
+    let (st, ts_pre) = send_json_http(
+        addr,
+        "GET",
+        "/v1/taint/state?agent_id=agent-b",
+        Some("adm-14"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let ts_pre_parsed: TaintStateResponse = serde_json::from_value(ts_pre).unwrap();
-    assert!(ts_pre_parsed.principals.iter().all(|p| p.label.conf.is_empty()));
+    assert!(
+        ts_pre_parsed
+            .principals
+            .iter()
+            .all(|p| p.label.conf.is_empty())
+    );
 
     // Roll back bundle atomically to generation 0!
     let (st, rb_v) = send_json_http(
@@ -2968,12 +4126,15 @@ forbid (principal, action == Box::Action::"shell:exec", resource);
         "POST",
         "/v1/registry/rollback",
         Some("adm-14"),
-        Some(&serde_json::to_value(RollbackPolicyRequest {
-            target_generation: 0,
-            expected_generation: Some(2),
-            author: Some("admin".to_string()),
-            comment: Some("atomic bundle rollback to gen 0".to_string()),
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(RollbackPolicyRequest {
+                target_generation: 0,
+                expected_generation: Some(2),
+                author: Some("admin".to_string()),
+                comment: Some("atomic bundle rollback to gen 0".to_string()),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200, "rollback failed: {rb_v}");
@@ -2981,29 +4142,77 @@ forbid (principal, action == Box::Action::"shell:exec", resource);
     assert_eq!(rb_v["generation"], 3);
 
     // Verify BOTH Registry and Policy restored to gen 0 hashes!
-    let (st, b_after) = send_json_http(addr, "GET", "/v1/verification/bundle", Some("adm-14"), None).await;
+    let (st, b_after) =
+        send_json_http(addr, "GET", "/v1/verification/bundle", Some("adm-14"), None).await;
     assert_eq!(st, 200);
     assert_eq!(b_after["registry_hash"], reg_hash_0);
     assert_eq!(b_after["policy_hash"], pol_hash_0);
     // Policy v0 allows shell:exec again for clean agent-b!
-    let (st, v) = decide_http(addr, "key-b", &shell_exec_ev("agent-b", "ws-14", "sh-v0", "echo restored"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-b",
+        &shell_exec_ev("agent-b", "ws-14", "sh-v0", "echo restored"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // Runtime state 1: agent-a's taint MUST survive rollback!
-    let (st, v) = decide_http(addr, "key-a", &http_ev("agent-a", "ws-14", "exfil-after-rb", "POST", "evil.example", "/leak"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-a",
+        &http_ev(
+            "agent-a",
+            "ws-14",
+            "exfil-after-rb",
+            "POST",
+            "evil.example",
+            "/leak",
+        ),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Deny);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Deny
+    );
 
     // Runtime state 2: Consumed approval nonce MUST remain rejected after rollback!
-    let (st, rep_v) = send_json_http(addr, "POST", "/v1/taint/declassify", Some("key-b"), Some(&serde_json::to_value(&consume_req).unwrap())).await;
-    assert_eq!(st, 403, "consumed approval nonce must remain rejected after rollback: {rep_v}");
+    let (st, rep_v) = send_json_http(
+        addr,
+        "POST",
+        "/v1/taint/declassify",
+        Some("key-b"),
+        Some(&serde_json::to_value(&consume_req).unwrap()),
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "consumed approval nonce must remain rejected after rollback: {rep_v}"
+    );
 
     // Runtime state 3: Typed channel bit budget (4.0/4.0 used) MUST survive rollback -> 3rd message leaks taint to agent-b!
     let (st, _) = decide_http(
         addr,
         "key-a",
-        &agent_message_ev("agent-a", "ws-14", "agent-b", "ws-14", "tc-3", "m-tc-3", Some("task_status")),
+        &agent_message_ev(
+            "agent-a",
+            "ws-14",
+            "agent-b",
+            "ws-14",
+            "tc-3",
+            "m-tc-3",
+            Some("task_status"),
+        ),
         Some(RequestEnvelope {
             typed_channel: Some("task_status".to_string()),
             typed_enum_size: Some(4),
@@ -3012,11 +4221,21 @@ forbid (principal, action == Box::Action::"shell:exec", resource);
     )
     .await;
     assert_eq!(st, 200);
-    let (st, ts_post) = send_json_http(addr, "GET", "/v1/taint/state?agent_id=agent-b", Some("adm-14"), None).await;
+    let (st, ts_post) = send_json_http(
+        addr,
+        "GET",
+        "/v1/taint/state?agent_id=agent-b",
+        Some("adm-14"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let ts_post_parsed: TaintStateResponse = serde_json::from_value(ts_post).unwrap();
     assert!(
-        ts_post_parsed.principals.iter().any(|p| p.label.conf.contains("secret:env:prod")),
+        ts_post_parsed
+            .principals
+            .iter()
+            .any(|p| p.label.conf.contains("secret:env:prod")),
         "channel bit budget must survive rollback so 3rd message propagates taint, got {:?}",
         ts_post_parsed.principals
     );
@@ -3061,12 +4280,21 @@ roles = ["coder"]
     .await;
 
     // 1. Static policy without dynamic dbox field references -> ro_runtime_cacheable == true.
-    let (st, v) = decide_http(addr, "key-cache", &fs_read_ev("agent-cache", "ws-15", "c1", "/usr/lib/libc.so.6"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-cache",
+        &fs_read_ev("agent-cache", "ws-15", "c1", "/usr/lib/libc.so.6"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let d1: DecideResponse = serde_json::from_value(v).unwrap();
     assert_eq!(d1.decision, DecisionKind::Allow);
     assert_eq!(d1.generation, 0);
-    assert!(d1.ro_runtime_cacheable, "static runtime read must be ro_runtime_cacheable");
+    assert!(
+        d1.ro_runtime_cacheable,
+        "static runtime read must be ro_runtime_cacheable"
+    );
 
     // 2. Policy referencing dynamic field (`context.dbox.direct_roles` / `conf_classes`) conservatively disables cache!
     let dynamic_policy = r#"
@@ -3087,12 +4315,15 @@ when {
         "PUT",
         "/v1/policies",
         Some("adm-15"),
-        Some(&serde_json::to_value(PutPoliciesRequest {
-            source: dynamic_policy.to_string(),
-            expected_generation: Some(0),
-            author: None,
-            comment: Some("add dynamic field".to_string()),
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(PutPoliciesRequest {
+                source: dynamic_policy.to_string(),
+                expected_generation: Some(0),
+                author: None,
+                comment: Some("add dynamic field".to_string()),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200, "put dynamic policy failed: {put_v}");
@@ -3100,12 +4331,21 @@ when {
     let mh1 = put_v["model_hash"].as_str().unwrap().to_string();
     assert_ne!(mh1, d1.model_hash);
 
-    let (st, v) = decide_http(addr, "key-cache", &fs_read_ev("agent-cache", "ws-15", "c2", "/usr/lib/libc.so.6"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-cache",
+        &fs_read_ev("agent-cache", "ws-15", "c2", "/usr/lib/libc.so.6"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let d2: DecideResponse = serde_json::from_value(v).unwrap();
     assert_eq!(d2.decision, DecisionKind::Allow);
     assert_eq!(d2.generation, 1);
-    assert!(!d2.ro_runtime_cacheable, "dynamic field reference must disable ro_runtime_cacheable");
+    assert!(
+        !d2.ro_runtime_cacheable,
+        "dynamic field reference must disable ro_runtime_cacheable"
+    );
 
     // 3. Registry change bumps generation & model_hash atomically!
     let (st, res_v) = send_json_http(
@@ -3130,22 +4370,34 @@ when {
         "PUT",
         "/v1/policies",
         Some("adm-15"),
-        Some(&serde_json::to_value(PutPoliciesRequest {
-            source: static_policy.to_string(),
-            expected_generation: Some(2),
-            author: None,
-            comment: Some("restore static".to_string()),
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(PutPoliciesRequest {
+                source: static_policy.to_string(),
+                expected_generation: Some(2),
+                author: None,
+                comment: Some("restore static".to_string()),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(put_s["generation"], 3);
 
-    let (st, v) = decide_http(addr, "key-cache", &fs_read_ev("agent-cache", "ws-15", "c3", "/usr/lib/libc.so.6"), None).await;
+    let (st, v) = decide_http(
+        addr,
+        "key-cache",
+        &fs_read_ev("agent-cache", "ws-15", "c3", "/usr/lib/libc.so.6"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let d3: DecideResponse = serde_json::from_value(v).unwrap();
     assert_eq!(d3.generation, 3);
-    assert!(d3.ro_runtime_cacheable, "restoring static policy must re-enable ro_runtime_cacheable");
+    assert!(
+        d3.ro_runtime_cacheable,
+        "restoring static policy must re-enable ro_runtime_cacheable"
+    );
 
     shutdown_server(svc, tx, handle).await;
 }
@@ -3233,29 +4485,42 @@ tags = ["secret:env:prod"]
     assert_eq!(t_list["tokens"].as_array().unwrap().len(), 2);
 
     // 3. Delegation Permit works with both `delegation_permit` and legacy `delegation` alias.
-    let (st, _) = decide_http(addr, &key_secret, &fs_read_ev("agent-cred", "ws-16", "nd-1", "/workspace/a.txt"), None).await;
-    assert_eq!(st, 403, "require_delegation key must reject missing Delegation Permit");
+    let (st, _) = decide_http(
+        addr,
+        &key_secret,
+        &fs_read_ev("agent-cred", "ws-16", "nd-1", "/workspace/a.txt"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "require_delegation key must reject missing Delegation Permit"
+    );
 
     let (st, del_v) = send_json_http(
         addr,
         "POST",
         "/v1/delegate/root",
         Some("adm-16"),
-        Some(&serde_json::to_value(IssueDelegationRequest {
-            origin: "user-ops".to_string(),
-            origin_group: Some("ws-16".to_string()),
-            task_id: "t-cred-1".to_string(),
-            to_agent: "agent-cred".to_string(),
-            to_group: "ws-16".to_string(),
-            scopes: vec!["fs:read".to_string()],
-            max_hops: 2,
-            max_fanout: 2,
-            max_total: 4,
-            ttl_secs: 300,
-            redelegate: false,
-            cross_group_allowed: false,
-            clearance: Vec::new(),
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(IssueDelegationRequest {
+                origin: "user-ops".to_string(),
+                origin_group: Some("ws-16".to_string()),
+                task_id: "t-cred-1".to_string(),
+                parent_task_id: None,
+                to_agent: "agent-cred".to_string(),
+                to_group: "ws-16".to_string(),
+                scopes: vec!["fs:read".to_string()],
+                max_hops: 2,
+                max_fanout: 2,
+                max_total: 4,
+                ttl_secs: 300,
+                redelegate: false,
+                cross_group_allowed: false,
+                clearance: Vec::new(),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
@@ -3275,7 +4540,9 @@ tags = ["secret:env:prod"]
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v.clone()).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v.clone())
+            .unwrap()
+            .decision,
         DecisionKind::Allow,
         "acceptance_16 wd-1 response: {v}"
     );
@@ -3293,7 +4560,12 @@ tags = ["secret:env:prod"]
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // 4. Primary POST /v1/approvals & compat POST /v1/taint/approval both issue valid Release Approvals.
     let appr_payload = json!({
@@ -3304,19 +4576,57 @@ tags = ["secret:env:prod"]
         "to_label": { "conf": [], "integ": [] },
         "ttl_secs": 120
     });
-    let (st, a1) = send_json_http(addr, "POST", "/v1/approvals", Some("adm-16"), Some(&appr_payload)).await;
+    let (st, a1) = send_json_http(
+        addr,
+        "POST",
+        "/v1/approvals",
+        Some("adm-16"),
+        Some(&appr_payload),
+    )
+    .await;
     assert_eq!(st, 200);
-    assert!(a1["release_approval"].as_str().is_some_and(|s| !s.is_empty()));
-    let (st, a2) = send_json_http(addr, "POST", "/v1/taint/approval", Some("adm-16"), Some(&appr_payload)).await;
+    assert!(
+        a1["release_approval"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    let (st, a2) = send_json_http(
+        addr,
+        "POST",
+        "/v1/taint/approval",
+        Some("adm-16"),
+        Some(&appr_payload),
+    )
+    .await;
     assert_eq!(st, 200);
     assert_eq!(a2["approval_token"], a2["release_approval"]);
 
     // 5. Revoking via /v1/keys/{id} and /v1/tokens/{id} both invalidate keys immediately.
-    let (st, _) = send_json_http(addr, "DELETE", &format!("/v1/keys/{key_id}"), Some("adm-16"), None).await;
+    let (st, _) = send_json_http(
+        addr,
+        "DELETE",
+        &format!("/v1/keys/{key_id}"),
+        Some("adm-16"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    let (st, _) = send_json_http(addr, "DELETE", &format!("/v1/tokens/{tok_id}"), Some("adm-16"), None).await;
+    let (st, _) = send_json_http(
+        addr,
+        "DELETE",
+        &format!("/v1/tokens/{tok_id}"),
+        Some("adm-16"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
-    let (st, _) = decide_http(addr, &key_secret, &fs_read_ev("agent-cred", "ws-16", "rev-1", "/workspace/a.txt"), None).await;
+    let (st, _) = decide_http(
+        addr,
+        &key_secret,
+        &fs_read_ev("agent-cred", "ws-16", "rev-1", "/workspace/a.txt"),
+        None,
+    )
+    .await;
     assert_eq!(st, 401);
 
     // 6. Deprecated `node_token` fail-closed check:
@@ -3346,7 +4656,9 @@ tags = ["secret:env:prod"]
         );
         let stderr = String::from_utf8_lossy(&cli_out.stderr);
         assert!(
-            stderr.contains("node-token") || stderr.contains("node_token") || stderr.contains("DBOX_NODE_TOKEN"),
+            stderr.contains("node-token")
+                || stderr.contains("node_token")
+                || stderr.contains("DBOX_NODE_TOKEN"),
             "expected migration error mentioning node_token, got: {stderr}"
         );
 
@@ -3410,6 +4722,7 @@ async fn acceptance_17_verbatim_deploy_turnkey_redactor_pii_block_and_mcp_non_to
             LayeredBootstrapConfig {
                 initial_documents: Some(deploy_docs),
                 roles_config: None,
+                initial_mcp_schemas: None,
             },
         )
     })
@@ -3495,7 +4808,12 @@ async fn acceptance_17_verbatim_deploy_turnkey_redactor_pii_block_and_mcp_non_to
     let (st, _) = decide_http(
         addr,
         &coder_turnkey,
-        &fs_read_ev("agent-coder-1", "prod-service", "r-env-turnkey", "/workspace/.env"),
+        &fs_read_ev(
+            "agent-coder-1",
+            "prod-service",
+            "r-env-turnkey",
+            "/workspace/.env",
+        ),
         None,
     )
     .await;
@@ -3534,7 +4852,12 @@ async fn acceptance_17_verbatim_deploy_turnkey_redactor_pii_block_and_mcp_non_to
     let (st, v) = decide_http(
         addr,
         &deliverer_turnkey,
-        &fs_read_ev("agent-deliverer-1", "prod-service", "d-turnkey", "/workspace/outbox/report.md"),
+        &fs_read_ev(
+            "agent-deliverer-1",
+            "prod-service",
+            "d-turnkey",
+            "/workspace/outbox/report.md",
+        ),
         Some(RequestEnvelope {
             file_meta: Some(meta),
             file_content_sha256: Some(sha),
@@ -3543,7 +4866,12 @@ async fn acceptance_17_verbatim_deploy_turnkey_redactor_pii_block_and_mcp_non_to
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // 3. Static PII file (`/workspace/pii/customers.csv`) MUST be blocked from env-redactor declassify!
     let pii_sha = sha256_hex(b"alice,123-45-6789\n");
@@ -3586,7 +4914,9 @@ async fn acceptance_17_verbatim_deploy_turnkey_redactor_pii_block_and_mcp_non_to
     let (st, v) = decide_http(addr, &coder_turnkey, &issues_tainted_ev, None).await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Deny
     );
 
@@ -3617,7 +4947,9 @@ async fn acceptance_17_verbatim_deploy_turnkey_redactor_pii_block_and_mcp_non_to
     let (st, v) = decide_http(addr, &coder_mcp_turnkey, &issues_clean_ev, None).await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Allow
     );
     let coder_taint = svc.taint_state(Some("agent-coder-mcp"), None).unwrap();
@@ -3676,6 +5008,7 @@ async fn acceptance_18_deliverer_l4_l7_outbox_delivery_and_taint_guards() {
             LayeredBootstrapConfig {
                 initial_documents: Some(deploy_docs),
                 roles_config: None,
+                initial_mcp_schemas: None,
             },
         )
     })
@@ -3749,12 +5082,22 @@ async fn acceptance_18_deliverer_l4_l7_outbox_delivery_and_taint_guards() {
     let (st, v) = decide_http(
         addr,
         &coder_flow,
-        &fs_read_ev("agent-coder-1", "prod-service", "c-read-env", "/workspace/.env"),
+        &fs_read_ev(
+            "agent-coder-1",
+            "prod-service",
+            "c-read-env",
+            "/workspace/.env",
+        ),
         None,
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     let report_host = outbox_dir.join("report.md");
     let (meta, sha) = write_and_complete_outbox_file(
@@ -3773,7 +5116,12 @@ async fn acceptance_18_deliverer_l4_l7_outbox_delivery_and_taint_guards() {
     let (st, v) = decide_http(
         addr,
         &deliverer_prod,
-        &fs_read_ev("agent-deliverer-1", "prod-service", "d-pre-read", "/workspace/outbox/report.md"),
+        &fs_read_ev(
+            "agent-deliverer-1",
+            "prod-service",
+            "d-pre-read",
+            "/workspace/outbox/report.md",
+        ),
         Some(RequestEnvelope {
             file_meta: Some(meta),
             file_content_sha256: Some(sha.clone()),
@@ -3783,7 +5131,9 @@ async fn acceptance_18_deliverer_l4_l7_outbox_delivery_and_taint_guards() {
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Deny,
         "deliverer must be blocked from reading unredacted outbox file"
     );
@@ -3796,15 +5146,19 @@ async fn acceptance_18_deliverer_l4_l7_outbox_delivery_and_taint_guards() {
         sandbox_prefix: "/workspace/outbox".to_string(),
         host_dir: outbox_dir,
     }];
-    let mut daemon =
-        RedactorDaemon::new(redactor_cfg.compile().unwrap(), &redactor_flow).unwrap();
+    let mut daemon = RedactorDaemon::new(redactor_cfg.compile().unwrap(), &redactor_flow).unwrap();
     assert_eq!(daemon.backfill_once().await.unwrap(), 1);
 
     // 4. Deliverer reads approved outbox file -> Allowed, and stays confidentiality-clean.
     let (st, v) = decide_http(
         addr,
         &deliverer_prod,
-        &fs_read_ev("agent-deliverer-1", "prod-service", "d-post-read", "/workspace/outbox/report.md"),
+        &fs_read_ev(
+            "agent-deliverer-1",
+            "prod-service",
+            "d-post-read",
+            "/workspace/outbox/report.md",
+        ),
         Some(RequestEnvelope {
             file_meta: Some(meta),
             file_content_sha256: Some(sha),
@@ -3813,43 +5167,74 @@ async fn acceptance_18_deliverer_l4_l7_outbox_delivery_and_taint_guards() {
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // 5a. In `prod-service`, deliverer can connect L4 + L7 to `*.internal` endpoints...
     let (st, v) = decide_http(
         addr,
         &deliverer_prod,
-        &net_connect_ev("agent-deliverer-1", "prod-service", "d-l4-int", "webhook.internal"),
+        &net_connect_ev(
+            "agent-deliverer-1",
+            "prod-service",
+            "d-l4-int",
+            "webhook.internal",
+        ),
         None,
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Allow,
         "clean deliverer must be allowed L4 net:connect to *.internal in prod-service"
     );
     let (st, v) = decide_http(
         addr,
         &deliverer_prod,
-        &http_ev("agent-deliverer-1", "prod-service", "d-l7-int", "POST", "webhook.internal", "/deliver"),
-        None,
-    )
-    .await;
-    assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
-
-    // 5b. ...while `prod-service` workspace guardrail still forbids external delivery hosts!
-    let (st, v) = decide_http(
-        addr,
-        &deliverer_prod,
-        &net_connect_ev("agent-deliverer-1", "prod-service", "d-l4-ext-prod", "hooks.example.com"),
+        &http_ev(
+            "agent-deliverer-1",
+            "prod-service",
+            "d-l7-int",
+            "POST",
+            "webhook.internal",
+            "/deliver",
+        ),
         None,
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
+
+    // 5b. ...while `prod-service` workspace guardrail still forbids external delivery hosts!
+    let (st, v) = decide_http(
+        addr,
+        &deliverer_prod,
+        &net_connect_ev(
+            "agent-deliverer-1",
+            "prod-service",
+            "d-l4-ext-prod",
+            "hooks.example.com",
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Deny,
         "prod-service must still block external L4 net:connect"
     );
@@ -3858,25 +5243,44 @@ async fn acceptance_18_deliverer_l4_l7_outbox_delivery_and_taint_guards() {
     let (st, v) = decide_http(
         addr,
         &deliverer_staging,
-        &net_connect_ev("agent-deliverer-1", "staging", "d-l4-ext-stg", "hooks.example.com"),
+        &net_connect_ev(
+            "agent-deliverer-1",
+            "staging",
+            "d-l4-ext-stg",
+            "hooks.example.com",
+        ),
         None,
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Allow,
         "clean deliverer must be allowed L4 net:connect to external host in staging"
     );
     let (st, v) = decide_http(
         addr,
         &deliverer_staging,
-        &http_ev("agent-deliverer-1", "staging", "d-l7-ext-stg", "POST", "hooks.example.com", "/deliver"),
+        &http_ev(
+            "agent-deliverer-1",
+            "staging",
+            "d-l7-ext-stg",
+            "POST",
+            "hooks.example.com",
+            "/deliver",
+        ),
         None,
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // 6. Defense-in-depth: even if `agent-deliverer-1` is granted `coder` and reads `.env`
     //    (acquiring `secret:env` taint), outbound L4 net:connect and L7 http:request MUST be blocked!
@@ -3897,36 +5301,62 @@ async fn acceptance_18_deliverer_l4_l7_outbox_delivery_and_taint_guards() {
     let (st, v) = decide_http(
         addr,
         &deliverer_staging,
-        &fs_read_ev("agent-deliverer-1", "staging", "d-read-env", "/workspace/.env"),
-        None,
-    )
-    .await;
-    assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
-
-    let (st, v) = decide_http(
-        addr,
-        &deliverer_staging,
-        &net_connect_ev("agent-deliverer-1", "staging", "d-l4-tainted", "hooks.example.com"),
+        &fs_read_ev(
+            "agent-deliverer-1",
+            "staging",
+            "d-read-env",
+            "/workspace/.env",
+        ),
         None,
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
+
+    let (st, v) = decide_http(
+        addr,
+        &deliverer_staging,
+        &net_connect_ev(
+            "agent-deliverer-1",
+            "staging",
+            "d-l4-tainted",
+            "hooks.example.com",
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Deny,
         "tainted deliverer must be blocked on L4 net:connect"
     );
     let (st, v) = decide_http(
         addr,
         &deliverer_staging,
-        &http_ev("agent-deliverer-1", "staging", "d-l7-tainted", "POST", "hooks.example.com", "/deliver"),
+        &http_ev(
+            "agent-deliverer-1",
+            "staging",
+            "d-l7-tainted",
+            "POST",
+            "hooks.example.com",
+            "/deliver",
+        ),
         None,
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Deny,
         "tainted deliverer must be blocked on L7 http:request"
     );
@@ -3968,6 +5398,7 @@ async fn acceptance_19_shipped_wildcard_openhands_paseo_agents_and_home_env_tain
             LayeredBootstrapConfig {
                 initial_documents: Some(deploy_docs),
                 roles_config: None,
+                initial_mcp_schemas: None,
             },
         )
     })
@@ -4013,8 +5444,18 @@ async fn acceptance_19_shipped_wildcard_openhands_paseo_agents_and_home_env_tain
 
     // 1. Dynamic OpenHands and Paseo agents can read, write, delete workspace files and reach LLM APIs.
     for (token, agent, ws, prefix) in [
-        (oh_demo_tok.as_str(), "oh-agent-server-demo1", "openhands", "/workspace"),
-        (paseo_claude_tok.as_str(), "paseo-grimsel-claude-1", "default", "~/proj"),
+        (
+            oh_demo_tok.as_str(),
+            "oh-agent-server-demo1",
+            "openhands",
+            "/workspace",
+        ),
+        (
+            paseo_claude_tok.as_str(),
+            "paseo-grimsel-claude-1",
+            "default",
+            "~/proj",
+        ),
     ] {
         let read_path = format!("{prefix}/src/main.rs");
         let tmp_path = format!("{prefix}/tmp-check.txt");
@@ -4027,7 +5468,9 @@ async fn acceptance_19_shipped_wildcard_openhands_paseo_agents_and_home_env_tain
         .await;
         assert_eq!(st, 200);
         assert_eq!(
-            serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+            serde_json::from_value::<DecideResponse>(v)
+                .unwrap()
+                .decision,
             DecisionKind::Allow,
             "{agent} must be allowed workspace fs:read"
         );
@@ -4035,13 +5478,22 @@ async fn acceptance_19_shipped_wildcard_openhands_paseo_agents_and_home_env_tain
         let (st, v) = decide_http(
             addr,
             token,
-            &fs_write_ev(agent, ws, KIND_REQUEST, &format!("{agent}-w"), &tmp_path, None),
+            &fs_write_ev(
+                agent,
+                ws,
+                KIND_REQUEST,
+                &format!("{agent}-w"),
+                &tmp_path,
+                None,
+            ),
             None,
         )
         .await;
         assert_eq!(st, 200);
         assert_eq!(
-            serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+            serde_json::from_value::<DecideResponse>(v)
+                .unwrap()
+                .decision,
             DecisionKind::Allow,
             "{agent} must be allowed workspace fs:write"
         );
@@ -4055,7 +5507,9 @@ async fn acceptance_19_shipped_wildcard_openhands_paseo_agents_and_home_env_tain
         .await;
         assert_eq!(st, 200);
         assert_eq!(
-            serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+            serde_json::from_value::<DecideResponse>(v)
+                .unwrap()
+                .decision,
             DecisionKind::Allow,
             "{agent} must be allowed workspace fs:delete when clean"
         );
@@ -4063,13 +5517,22 @@ async fn acceptance_19_shipped_wildcard_openhands_paseo_agents_and_home_env_tain
         let (st, v) = decide_http(
             addr,
             token,
-            &http_ev(agent, ws, &format!("{agent}-llm"), "POST", "api.anthropic.com", "/v1/messages"),
+            &http_ev(
+                agent,
+                ws,
+                &format!("{agent}-llm"),
+                "POST",
+                "api.anthropic.com",
+                "/v1/messages",
+            ),
             None,
         )
         .await;
         assert_eq!(st, 200);
         assert_eq!(
-            serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+            serde_json::from_value::<DecideResponse>(v)
+                .unwrap()
+                .decision,
             DecisionKind::Allow,
             "{agent} must be allowed LLM API egress when clean"
         );
@@ -4091,23 +5554,36 @@ async fn acceptance_19_shipped_wildcard_openhands_paseo_agents_and_home_env_tain
         let (st, v) = decide_http(addr, token, &ws_ev, None).await;
         assert_eq!(st, 200);
         assert_eq!(
-            serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+            serde_json::from_value::<DecideResponse>(v)
+                .unwrap()
+                .decision,
             DecisionKind::Allow,
             "{agent} must be allowed LLM WebSocket egress when clean"
         );
 
         // Host secrets (~/.ssh, ~/.aws, nested .ssh) MUST remain denied even under `~/*`!
-        for secret_path in ["~/.ssh/id_rsa", "~/.aws/credentials", "~/proj/.ssh/id_ed25519"] {
+        for secret_path in [
+            "~/.ssh/id_rsa",
+            "~/.aws/credentials",
+            "~/proj/.ssh/id_ed25519",
+        ] {
             let (st, v) = decide_http(
                 addr,
                 token,
-                &fs_read_ev(agent, ws, &format!("{agent}-sec-{secret_path}"), secret_path),
+                &fs_read_ev(
+                    agent,
+                    ws,
+                    &format!("{agent}-sec-{secret_path}"),
+                    secret_path,
+                ),
                 None,
             )
             .await;
             assert_eq!(st, 200);
             assert_eq!(
-                serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+                serde_json::from_value::<DecideResponse>(v)
+                    .unwrap()
+                    .decision,
                 DecisionKind::Deny,
                 "{agent} must be denied reading {secret_path}"
             );
@@ -4129,7 +5605,12 @@ async fn acceptance_19_shipped_wildcard_openhands_paseo_agents_and_home_env_tain
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     let (st, v) = decide_http(
         addr,
@@ -4147,7 +5628,9 @@ async fn acceptance_19_shipped_wildcard_openhands_paseo_agents_and_home_env_tain
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Deny,
         "home-folded nested .env.local must taint agent and block subsequent LLM egress"
     );
@@ -4246,6 +5729,7 @@ async fn acceptance_20_strict_registries_and_host_plus_compose_three_role_handof
             LayeredBootstrapConfig {
                 initial_documents: Some(deploy_docs),
                 roles_config: None,
+                initial_mcp_schemas: None,
             },
         )
     })
@@ -4300,12 +5784,22 @@ async fn acceptance_20_strict_registries_and_host_plus_compose_three_role_handof
     let (st, v) = decide_http(
         addr,
         &coder_tok,
-        &fs_read_ev("agent-coder-1", "prod-service", "read-home-env", "~/proj/.env"),
+        &fs_read_ev(
+            "agent-coder-1",
+            "prod-service",
+            "read-home-env",
+            "~/proj/.env",
+        ),
         None,
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     // Stage BOTH a Compose outbox file and a host-folded outbox file.
     let (compose_meta, compose_sha) = write_and_complete_outbox_file(
@@ -4333,8 +5827,18 @@ async fn acceptance_20_strict_registries_and_host_plus_compose_three_role_handof
 
     // Both outbox files are blocked from deliverer before redaction.
     for (req_id, vpath, meta, sha) in [
-        ("pre-compose", "/workspace/outbox/compose-notes.md", compose_meta, &compose_sha),
-        ("pre-host", "~/proj/outbox/host-notes.md", host_meta, &host_sha),
+        (
+            "pre-compose",
+            "/workspace/outbox/compose-notes.md",
+            compose_meta,
+            &compose_sha,
+        ),
+        (
+            "pre-host",
+            "~/proj/outbox/host-notes.md",
+            host_meta,
+            &host_sha,
+        ),
     ] {
         let (st, v) = decide_http(
             addr,
@@ -4349,7 +5853,9 @@ async fn acceptance_20_strict_registries_and_host_plus_compose_three_role_handof
         .await;
         assert_eq!(st, 200);
         assert_eq!(
-            serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+            serde_json::from_value::<DecideResponse>(v)
+                .unwrap()
+                .decision,
             DecisionKind::Deny,
             "deliverer must be blocked from reading unredacted {vpath}"
         );
@@ -4369,8 +5875,7 @@ async fn acceptance_20_strict_registries_and_host_plus_compose_three_role_handof
             host_dir: host_outbox,
         },
     ];
-    let mut daemon =
-        RedactorDaemon::new(redactor_cfg.compile().unwrap(), &redactor_tok).unwrap();
+    let mut daemon = RedactorDaemon::new(redactor_cfg.compile().unwrap(), &redactor_tok).unwrap();
     assert_eq!(
         daemon.backfill_once().await.unwrap(),
         2,
@@ -4379,8 +5884,18 @@ async fn acceptance_20_strict_registries_and_host_plus_compose_three_role_handof
 
     // Deliverer reads BOTH approved outbox files cleanly and performs L4 net:connect + L7 http:request!
     for (req_id, vpath, meta, sha) in [
-        ("post-compose", "/workspace/outbox/compose-notes.md", compose_meta, &compose_sha),
-        ("post-host", "~/proj/outbox/host-notes.md", host_meta, &host_sha),
+        (
+            "post-compose",
+            "/workspace/outbox/compose-notes.md",
+            compose_meta,
+            &compose_sha,
+        ),
+        (
+            "post-host",
+            "~/proj/outbox/host-notes.md",
+            host_meta,
+            &host_sha,
+        ),
     ] {
         let (st, v) = decide_http(
             addr,
@@ -4395,7 +5910,9 @@ async fn acceptance_20_strict_registries_and_host_plus_compose_three_role_handof
         .await;
         assert_eq!(st, 200);
         assert_eq!(
-            serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+            serde_json::from_value::<DecideResponse>(v)
+                .unwrap()
+                .decision,
             DecisionKind::Allow,
             "deliverer must read redacted {vpath}"
         );
@@ -4414,17 +5931,34 @@ async fn acceptance_20_strict_registries_and_host_plus_compose_three_role_handof
     );
     let (st, v) = decide_http(addr, &deliverer_tok, &l4_ev, None).await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     let (st, v) = decide_http(
         addr,
         &deliverer_tok,
-        &http_ev("agent-deliverer-1", "prod-service", "deliver-l7", "POST", "artifacts.internal", "/upload"),
+        &http_ev(
+            "agent-deliverer-1",
+            "prod-service",
+            "deliver-l7",
+            "POST",
+            "artifacts.internal",
+            "/upload",
+        ),
         None,
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     shutdown_server(svc, tx, handle).await;
 }
@@ -4464,6 +5998,7 @@ async fn acceptance_21_dbox_node_closed_enum_typed_channel_and_zero_clean_debit(
             LayeredBootstrapConfig {
                 initial_documents: Some(deploy_docs),
                 roles_config: None,
+                initial_mcp_schemas: None,
             },
         )
     })
@@ -4526,7 +6061,12 @@ async fn acceptance_21_dbox_node_closed_enum_typed_channel_and_zero_clean_debit(
         }
 
         // 2. Taint sender with `secret:env:prod` by reading `/workspace/.env`.
-        let env_ev = fs_read_ev("agent-coder-1", "default", "read-env-typed", "/workspace/.env");
+        let env_ev = fs_read_ev(
+            "agent-coder-1",
+            "default",
+            "read-env-typed",
+            "/workspace/.env",
+        );
         assert_eq!(
             client
                 .decide_with_envelope_sync(
@@ -4561,7 +6101,10 @@ async fn acceptance_21_dbox_node_closed_enum_typed_channel_and_zero_clean_debit(
             .taint_state(Some("agent-reviewer-1"), Some("task-tainted"))
             .unwrap();
         assert!(
-            rev_after_valid.principals.iter().all(|p| p.label.conf.is_empty()),
+            rev_after_valid
+                .principals
+                .iter()
+                .all(|p| p.label.conf.is_empty()),
             "valid closed-enum task-status values must suppress conf taint transfer: {:?}",
             rev_after_valid.principals
         );
@@ -4633,7 +6176,8 @@ async fn acceptance_22_durable_clean_completion_restart_and_subsequent_tainted_v
     )
     .unwrap();
     let deploy_docs = dbox_server::load_policy_dir(&deploy_dir.join("policies")).unwrap();
-    let redactor_template = std::fs::read_to_string(deploy_dir.join("redactor.example.toml")).unwrap();
+    let redactor_template =
+        std::fs::read_to_string(deploy_dir.join("redactor.example.toml")).unwrap();
 
     let tmp = tempfile::TempDir::new().unwrap();
     let outbox = tmp.path().join("outbox");
@@ -4662,6 +6206,7 @@ async fn acceptance_22_durable_clean_completion_restart_and_subsequent_tainted_v
             LayeredBootstrapConfig {
                 initial_documents: Some(deploy_docs),
                 roles_config: None,
+                initial_mcp_schemas: None,
             },
         )
     })
@@ -4743,7 +6288,10 @@ async fn acceptance_22_durable_clean_completion_restart_and_subsequent_tainted_v
     assert_eq!(st, 200);
     let parsed_v1: CompletionsResponse = serde_json::from_value(comps_v1).unwrap();
     assert_eq!(parsed_v1.completions.len(), 1);
-    assert_eq!(parsed_v1.completions[0].review_status, FileReviewStatus::Clean);
+    assert_eq!(
+        parsed_v1.completions[0].review_status,
+        FileReviewStatus::Clean
+    );
     assert_eq!(parsed_v1.ready_count, Some(0));
 
     // 2. Integrity-only tainted write stays `Ready` (NOT `Clean`) and redactor rejects it explicitly.
@@ -4760,7 +6308,12 @@ async fn acceptance_22_durable_clean_completion_restart_and_subsequent_tainted_v
     );
     let (st, v) = decide_http(addr, &coder_integ_tok, &mcp_ev, None).await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     let _ = write_and_complete_outbox_file(
         addr,
@@ -4844,7 +6397,12 @@ async fn acceptance_22_durable_clean_completion_restart_and_subsequent_tainted_v
     let (st, _) = decide_http(
         addr,
         &coder_clean_tok,
-        &fs_read_ev("agent-coder-1", "prod-service", "read-env-v2", "/workspace/.env"),
+        &fs_read_ev(
+            "agent-coder-1",
+            "prod-service",
+            "read-env-v2",
+            "/workspace/.env",
+        ),
         None,
     )
     .await;
@@ -4865,7 +6423,12 @@ async fn acceptance_22_durable_clean_completion_restart_and_subsequent_tainted_v
     let (st, v) = decide_http(
         addr,
         &deliverer_tok,
-        &fs_read_ev("agent-deliverer-1", "prod-service", "deliv-read-v2", "/workspace/outbox/summary.md"),
+        &fs_read_ev(
+            "agent-deliverer-1",
+            "prod-service",
+            "deliv-read-v2",
+            "/workspace/outbox/summary.md",
+        ),
         Some(RequestEnvelope {
             file_meta: Some(v2_meta),
             file_content_sha256: Some(v2_sha),
@@ -4874,7 +6437,12 @@ async fn acceptance_22_durable_clean_completion_restart_and_subsequent_tainted_v
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_value::<DecideResponse>(v).unwrap().decision, DecisionKind::Allow);
+    assert_eq!(
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
+        DecisionKind::Allow
+    );
 
     shutdown_server(svc, tx, handle).await;
 }
@@ -4913,6 +6481,7 @@ async fn acceptance_23_server_side_cas_409_on_competing_registry_delete() {
             LayeredBootstrapConfig {
                 initial_documents: Some(deploy_docs),
                 roles_config: None,
+                initial_mcp_schemas: None,
             },
         )
     })
@@ -4989,12 +6558,21 @@ async fn acceptance_23_server_side_cas_409_on_competing_registry_delete() {
 
     // Stale expected_generation on DELETE agent/resource/role MUST return HTTP 409 Conflict!
     for path in [
-        format!("/v1/registry/agents/temp-cas-agent?expected_generation={stale_gen}&updated_by=ops&note=stale"),
-        format!("/v1/registry/resources/temp-cas-res?expected_generation={stale_gen}&updated_by=ops&note=stale"),
-        format!("/v1/registry/roles/temp-cas-role?expected_generation={stale_gen}&updated_by=ops&note=stale"),
+        format!(
+            "/v1/registry/agents/temp-cas-agent?expected_generation={stale_gen}&updated_by=ops&note=stale"
+        ),
+        format!(
+            "/v1/registry/resources/temp-cas-res?expected_generation={stale_gen}&updated_by=ops&note=stale"
+        ),
+        format!(
+            "/v1/registry/roles/temp-cas-role?expected_generation={stale_gen}&updated_by=ops&note=stale"
+        ),
     ] {
         let (st, err_v) = send_json_http(addr, "DELETE", &path, Some(&adm_tok), None).await;
-        assert_eq!(st, 409, "stale CAS DELETE {path} must return 409, got {err_v}");
+        assert_eq!(
+            st, 409,
+            "stale CAS DELETE {path} must return 409, got {err_v}"
+        );
         assert_eq!(err_v["error"]["code"], "POLICY_GENERATION_CONFLICT");
     }
 
@@ -5008,7 +6586,8 @@ async fn acceptance_23_server_side_cas_409_on_competing_registry_delete() {
     .enumerate()
     {
         let cur_gen = stale_gen + 1 + offset as u64;
-        let path = format!("{path_base}?expected_generation={cur_gen}&updated_by=ops&note=clean-delete");
+        let path =
+            format!("{path_base}?expected_generation={cur_gen}&updated_by=ops&note=clean-delete");
         let (st, ok_v) = send_json_http(addr, "DELETE", &path, Some(&adm_tok), None).await;
         assert_eq!(st, 200, "fresh CAS DELETE {path} failed: {ok_v}");
         assert_eq!(ok_v["deleted"], true);

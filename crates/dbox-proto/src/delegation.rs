@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::event::{
     ACTION_AGENT_HANDOFF, ACTION_AGENT_MESSAGE, ACTION_FS_DELETE, ACTION_FS_MOVE, ACTION_FS_OTHER,
     ACTION_FS_READ, ACTION_FS_WRITE, ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_NET_CONNECT,
-    ACTION_OPERATION_REVIEW_STATUS, ACTION_SHELL_EXEC, ACTION_SHELL_SPAWN,
-    ACTION_TAINT_DECLASSIFY, ACTION_TAINT_ENDORSE, ACTION_WEBSOCKET_CONNECT,
+    ACTION_OPERATION_REVIEW_STATUS, ACTION_SHELL_EXEC, ACTION_SHELL_SPAWN, ACTION_TAINT_DECLASSIFY,
+    ACTION_TAINT_ENDORSE, ACTION_WEBSOCKET_CONNECT, extract_namespaced_mcp_action,
+    mcp_action_namespace_pattern,
 };
 
 /// Maximum allowed encoded delegation token length in bytes (16 KiB).
@@ -620,7 +621,19 @@ impl DelegationScope {
     /// `credential_reads`) use universal matching (`.all()`), returning `true` for empty
     /// arrays and requiring every element to satisfy the selector pattern when non-empty.
     pub fn matches_event(&self, action: &str, event: &Event) -> bool {
-        self.matches_event_with_mode(action, event, ArrayMatchMode::All)
+        self.matches_event_with_mode(action, event, ArrayMatchMode::All, None)
+    }
+
+    /// Evaluates whether `event` (for `action`) satisfies this scope, using an optional
+    /// `mcp_ns_to_server` mapping to match registered per-tool MCP server names exactly
+    /// without namespace underscore-folding collisions.
+    pub fn matches_event_with_mcp_servers(
+        &self,
+        action: &str,
+        event: &Event,
+        mcp_ns_to_server: Option<&BTreeMap<String, String>>,
+    ) -> bool {
+        self.matches_event_with_mode(action, event, ArrayMatchMode::All, mcp_ns_to_server)
     }
 
     /// Evaluates whether `event` (for `action`) matches this scope for IFC source/sink
@@ -630,10 +643,41 @@ impl DelegationScope {
     /// uses existential matching (`.any()`) on array-valued fields so any matching element
     /// triggers classification.
     pub fn matches_event_any(&self, action: &str, event: &Event) -> bool {
-        self.matches_event_with_mode(action, event, ArrayMatchMode::Any)
+        self.matches_event_with_mode(action, event, ArrayMatchMode::Any, None)
     }
 
-    fn matches_event_with_mode(&self, action: &str, event: &Event, mode: ArrayMatchMode) -> bool {
+    fn matches_event_with_mode(
+        &self,
+        action: &str,
+        event: &Event,
+        mode: ArrayMatchMode,
+        mcp_ns_to_server: Option<&BTreeMap<String, String>>,
+    ) -> bool {
+        if self.action == ACTION_MCP_CALL
+            && let Some((server_ns, tool_name)) = extract_namespaced_mcp_action(event)
+        {
+            let exact_server = mcp_ns_to_server
+                .and_then(|map| map.get(server_ns))
+                .map(String::as_str);
+            for (key, pattern) in &self.selectors {
+                let matched = match key.as_str() {
+                    "server" => match exact_server {
+                        Some(registered_server) => glob_match(pattern, registered_server),
+                        None => {
+                            glob_match(pattern, server_ns)
+                                || glob_match(&mcp_action_namespace_pattern(pattern), server_ns)
+                        }
+                    },
+                    "method" => glob_match(pattern, "tools/call"),
+                    "tool" => glob_match(pattern, tool_name),
+                    _ => false,
+                };
+                if !matched {
+                    return false;
+                }
+            }
+            return true;
+        }
         if self.action != "*" && self.action != action {
             return false;
         }
@@ -913,11 +957,40 @@ impl VerifiedDelegation {
     /// Returns `true` if the request `(action, event)` is permitted by the intersection
     /// of **every** caveat layer in the verified chain.
     pub fn matches_request(&self, action: &str, event: &Event) -> bool {
+        self.matches_request_with_mcp_servers(action, event, None)
+    }
+
+    /// Evaluates whether `(action, event)` satisfies every caveat layer, matching per-tool
+    /// namespaced MCP actions against registered exact server names when `mcp_ns_to_server`
+    /// is provided.
+    pub fn matches_request_with_mcp_servers(
+        &self,
+        action: &str,
+        event: &Event,
+        mcp_ns_to_server: Option<&BTreeMap<String, String>>,
+    ) -> bool {
         !self.parsed_layers.is_empty()
-            && self
-                .parsed_layers
-                .iter()
-                .all(|layer| layer.iter().any(|scope| scope.matches_event(action, event)))
+            && self.parsed_layers.iter().all(|layer| {
+                layer.iter().any(|scope| {
+                    scope.matches_event_with_mcp_servers(action, event, mcp_ns_to_server)
+                })
+            })
+    }
+
+    /// Returns `true` when every caveat layer declares at least one explicit attenuated scope
+    /// with no bare `"*"` wildcard action and no wildcard `server=*` / `server=**` selector.
+    pub fn has_explicit_attenuated_scopes(&self) -> bool {
+        !self.parsed_layers.is_empty()
+            && self.parsed_layers.iter().all(|layer| {
+                !layer.is_empty()
+                    && layer.iter().all(|scope| {
+                        scope.action != "*"
+                            && !scope
+                                .selectors
+                                .get("server")
+                                .is_some_and(|val| val == "*" || val == "**")
+                    })
+            })
     }
 }
 
@@ -1378,7 +1451,9 @@ mod tests {
         assert!(DelegationScope::parse("taint:declassify:requester=agent-a").is_ok());
         assert!(DelegationScope::parse("taint:endorse").is_ok());
         assert!(DelegationScope::parse("operation:review_status").is_ok());
-        assert!(DelegationScope::parse("operation:review_status:path=/workspace/outbox/**").is_ok());
+        assert!(
+            DelegationScope::parse("operation:review_status:path=/workspace/outbox/**").is_ok()
+        );
 
         // Unknown actions and fields must be rejected.
         assert!(DelegationScope::parse("db:query").is_err());
@@ -2288,5 +2363,83 @@ mod tests {
             None,
         );
         assert!(ipv6_scope.matches_l4_projection(&net_ipv6));
+    }
+
+    #[test]
+    fn mcp_call_scope_matches_namespaced_per_tool_actions() {
+        let id = crate::event::NodeIdentity::new("alice", "acme");
+        let mut args = BTreeMap::new();
+        args.insert("order_id".to_string(), Value::String("ord-1".to_string()));
+        let ns_ev = crate::event::build_namespaced_event(
+            &id,
+            &["orders_mcp", "Action"],
+            "create_order",
+            crate::event::KIND_REQUEST,
+            "req-mcp-ns-1",
+            Value::Object(args),
+            None,
+        );
+
+        let exact = DelegationScope::parse(
+            "mcp:call:server=orders-mcp,method=tools/call,tool=create_order",
+        )
+        .unwrap();
+        assert!(exact.matches_event("create_order", &ns_ev));
+
+        let wildcard_server =
+            DelegationScope::parse("mcp:call:server=orders-*,method=tools/call,tool=create_*")
+                .unwrap();
+        assert!(wildcard_server.matches_event("create_order", &ns_ev));
+
+        let wrong_tool = DelegationScope::parse(
+            "mcp:call:server=orders-mcp,method=tools/call,tool=delete_order",
+        )
+        .unwrap();
+        assert!(!wrong_tool.matches_event("create_order", &ns_ev));
+
+        let wrong_server = DelegationScope::parse(
+            "mcp:call:server=notify-mcp,method=tools/call,tool=create_order",
+        )
+        .unwrap();
+        assert!(!wrong_server.matches_event("create_order", &ns_ev));
+
+        let wrong_method = DelegationScope::parse(
+            "mcp:call:server=orders-mcp,method=resources/read,tool=create_order",
+        )
+        .unwrap();
+        assert!(!wrong_method.matches_event("create_order", &ns_ev));
+
+        let uri_selector =
+            DelegationScope::parse("mcp:call:server=orders-mcp,uri=file:///etc/hosts").unwrap();
+        assert!(!uri_selector.matches_event("create_order", &ns_ev));
+
+        // Exact registered server map prevents underscore-folding collision (`orders-v1` vs `orders.v1`).
+        let ns_v1_ev = crate::event::build_namespaced_event(
+            &id,
+            &["orders_v1", "Action"],
+            "create_order",
+            crate::event::KIND_REQUEST,
+            "req-mcp-ns-v1",
+            Value::Object(BTreeMap::new()),
+            None,
+        );
+        let mut ns_to_server = BTreeMap::new();
+        ns_to_server.insert("orders_v1".to_string(), "orders-v1".to_string());
+        let dash_scope =
+            DelegationScope::parse("mcp:call:server=orders-v1,method=tools/call,tool=create_order")
+                .unwrap();
+        let dot_scope =
+            DelegationScope::parse("mcp:call:server=orders.v1,method=tools/call,tool=create_order")
+                .unwrap();
+        assert!(dash_scope.matches_event_with_mcp_servers(
+            "create_order",
+            &ns_v1_ev,
+            Some(&ns_to_server)
+        ));
+        assert!(!dot_scope.matches_event_with_mcp_servers(
+            "create_order",
+            &ns_v1_ev,
+            Some(&ns_to_server)
+        ));
     }
 }

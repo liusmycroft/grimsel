@@ -156,12 +156,11 @@ impl CursorStore {
             ),
         })?;
 
-        let serialized = serde_json::to_vec_pretty(&self.snapshot()).map_err(|err| {
-            RedactorError::Cursor {
+        let serialized =
+            serde_json::to_vec_pretty(&self.snapshot()).map_err(|err| RedactorError::Cursor {
                 path: target_path.clone(),
                 message: format!("failed to serialize cursor state: {err}"),
-            }
-        })?;
+            })?;
 
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let file_name = target_path

@@ -392,7 +392,11 @@ async fn rejects_multi_label_integrity_defects_and_sha256_mismatch_without_decla
     let clean_sha = sha256_hex(clean_bytes);
     fs::write(outbox.join("multi.md"), clean_bytes).unwrap();
     fs::write(outbox.join("untrusted.md"), clean_bytes).unwrap();
-    fs::write(outbox.join("mismatch.md"), b"modified on disk after completion").unwrap();
+    fs::write(
+        outbox.join("mismatch.md"),
+        b"modified on disk after completion",
+    )
+    .unwrap();
     fs::write(outbox.join("clean.md"), clean_bytes).unwrap();
 
     // 1. Multi-label file outside exact-set allowed_conf_classes (["secret:env", "secret:pii"]).
@@ -568,7 +572,8 @@ async fn full_mock_http_sse_daemon_backfill_lagged_restart_dedupe_and_reversioni
     let clean_v1_sha = sha256_hex(clean_v1);
     fs::write(outbox.join("handoff.md"), clean_v1).unwrap();
 
-    let leaked_aws = concat!("# Notes\n\nAccidental leak: ", "AKIA", "IOSFODNN7EXAMPLE\n").as_bytes();
+    let leaked_aws =
+        concat!("# Notes\n\nAccidental leak: ", "AKIA", "IOSFODNN7EXAMPLE\n").as_bytes();
     let leaked_aws_sha = sha256_hex(leaked_aws);
     fs::write(outbox.join("leaked.md"), leaked_aws).unwrap();
 
@@ -1406,7 +1411,10 @@ builtin_presets = ["secrets-default"]
     {
         let guard = state.data.lock().unwrap();
         assert!(
-            !guard.status_updates.iter().any(|(id, _)| *id == 1 || *id == 2),
+            !guard
+                .status_updates
+                .iter()
+                .any(|(id, _)| *id == 1 || *id == 2),
             "unmapped paths must never trigger Scanning or Rejected PATCH updates"
         );
         let c3: Vec<ReviewStatus> = guard
@@ -1520,7 +1528,8 @@ async fn daemon_loop_survives_per_record_404_and_403_status_responses() {
 }
 
 #[tokio::test]
-async fn durable_clean_patching_initial_clean_integrity_only_restart_and_subsequent_tainted_version() {
+async fn durable_clean_patching_initial_clean_integrity_only_restart_and_subsequent_tainted_version()
+ {
     let state = MockState::new(TEST_AGENT_KEY);
     let (base_url, server_handle) = start_mock_server(state.clone()).await;
 
@@ -1666,7 +1675,11 @@ async fn durable_clean_patching_initial_clean_integrity_only_restart_and_subsequ
     {
         let guard = state.data.lock().unwrap();
         assert_eq!(
-            guard.status_updates.iter().filter(|(id, _)| *id == 1).count(),
+            guard
+                .status_updates
+                .iter()
+                .filter(|(id, _)| *id == 1)
+                .count(),
             1,
             "restart must not re-PATCH clean v1"
         );

@@ -447,7 +447,11 @@ impl DynamicTokenStore {
         };
 
         let key_id = format!("key_{}", random_nonce_hex());
-        let plaintext = format!("{AGENT_KEY_PREFIX}{}{}", random_nonce_hex(), random_nonce_hex());
+        let plaintext = format!(
+            "{AGENT_KEY_PREFIX}{}{}",
+            random_nonce_hex(),
+            random_nonce_hex()
+        );
         let token_sha256 = sha256_hex(plaintext.as_bytes());
         let note = note_raw
             .map(|n| n.trim().to_string())

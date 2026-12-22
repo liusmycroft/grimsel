@@ -614,7 +614,8 @@ pub fn run_paseo_install(
     let (paseo_version, _semver) = check_paseo_cli(runner)?;
 
     let mut state = OwnershipState::load(layout)?;
-    let (grimsel_state, external_admin_key) = if let Some(ref custom_grimsel_url) = opts.grimsel_url {
+    let (grimsel_state, external_admin_key) = if let Some(ref custom_grimsel_url) = opts.grimsel_url
+    {
         let dbox_url = custom_grimsel_url.trim().trim_end_matches('/').to_string();
         let web_console_url = format!("http://127.0.0.1:{}", opts.gateway_port);
         if !opts.dry_run && !check_health_once(client, &format!("{dbox_url}/v1/health")) {

@@ -828,7 +828,10 @@ fn attach_kubernetes(
     let creds = ensure_credentials(layout)?;
     let files = generate_k8s_manifests(layout, &opts.namespace, manifest, opts.local, &creds)?;
     let mut notes = vec![
-        format!("Generated Kubernetes manifests in {}", files.output_dir.display()),
+        format!(
+            "Generated Kubernetes manifests in {}",
+            files.output_dir.display()
+        ),
         format!(
             "Sandbox credential provisioning status: PENDING — populate Secret `grimsel-sandbox` (key `agent-key`) in namespace `{}` with a minted Agent Key (`grimsel key create --agent-id openhands-sandbox --workspace openhands --role coder`) before launching sandbox pods.",
             opts.namespace
@@ -923,7 +926,10 @@ pub fn resolve_sandbox_pdp_url(
     host_dbox_url: &str,
     explicit_sandbox_url: Option<&str>,
 ) -> Result<String> {
-    if let Some(raw) = explicit_sandbox_url.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw) = explicit_sandbox_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let normalized = normalize_url(raw)?;
         let parsed = url::Url::parse(&normalized).map_err(|err| {
             CliError::Validation(format!("invalid --sandbox-grimsel-url `{raw}`: {err}"))

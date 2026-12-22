@@ -11,17 +11,15 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use dbox_proto::{
     AgentRegistryEntry, AgentRoleBinding, AgentRolesResponse, ApiError,
     DeleteResourceGroupResponse, DeleteRoleResponse, EffectiveResourceSummary,
-    ListResourceGroupsResponse, ListRolesResponse, RegistryConfig, ResourceGroup,
-    ResourceMatcher, ResourceMatcherKind, ResourceRegistryEntry, RoleSummary,
-    SetAgentRolesRequest, SourceRule, UpsertResourceGroupRequest, UpsertRoleRequest,
-    WorldClassifier, error_code, sha256_hex,
+    ListResourceGroupsResponse, ListRolesResponse, RegistryConfig, ResourceGroup, ResourceMatcher,
+    ResourceMatcherKind, ResourceRegistryEntry, RoleSummary, SetAgentRolesRequest, SourceRule,
+    UpsertResourceGroupRequest, UpsertRoleRequest, WorldClassifier, error_code, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::engine::META_REGISTRY;
 use crate::layered::{
-    ResourceTagStore, RoleStore, RolesBootstrapConfig, validate_resource_group_id,
-    validate_role_id,
+    ResourceTagStore, RoleStore, RolesBootstrapConfig, validate_resource_group_id, validate_role_id,
 };
 
 const REGISTRY_STORE_VERSION: u8 = 1;
@@ -177,21 +175,22 @@ impl RegistryStore {
             legacy_sources: initial_legacy_sources,
             ..RegistryMetaExt::default()
         };
-        let mut needs_persist =
-            !config.roles.is_empty() || !config.agents.is_empty() || !config.resources.is_empty()
+        let mut needs_persist = !config.roles.is_empty()
+            || !config.agents.is_empty()
+            || !config.resources.is_empty()
             || !meta.legacy_sources.is_empty();
 
         // Migrate any persisted legacy META_ROLES / META_RESOURCE_GROUPS on first upgrade.
         if persisted_legacy_roles.is_some() || persisted_legacy_groups.is_some() {
-            let legacy_roles = RoleStore::from_persisted(persisted_legacy_roles)?.unwrap_or_default();
+            let legacy_roles =
+                RoleStore::from_persisted(persisted_legacy_roles)?.unwrap_or_default();
             let legacy_groups =
                 ResourceTagStore::from_persisted(persisted_legacy_groups)?.unwrap_or_default();
             merge_legacy_stores(&mut config, &mut meta, &legacy_roles, &legacy_groups)?;
             needs_persist = true;
         } else if let Some(boot) = roles_bootstrap {
             let legacy_roles = RoleStore::from_bootstrap(&boot.roles, &boot.agent_roles, now_ns)?;
-            let legacy_groups =
-                ResourceTagStore::from_bootstrap(&boot.resource_groups, now_ns)?;
+            let legacy_groups = ResourceTagStore::from_bootstrap(&boot.resource_groups, now_ns)?;
             merge_legacy_stores(&mut config, &mut meta, &legacy_roles, &legacy_groups)?;
             needs_persist = true;
         }
@@ -214,9 +213,7 @@ impl RegistryStore {
             needs_persist = true;
         }
 
-        let classifier = Arc::new(
-            config.compile_with_legacy_sources(meta.legacy_sources.clone())?,
-        );
+        let classifier = Arc::new(config.compile_with_legacy_sources(meta.legacy_sources.clone())?);
         Ok((
             Self {
                 inner: RwLock::new(RegistryInner {
@@ -270,7 +267,10 @@ impl RegistryStore {
             next_meta.agent_updated_ns.insert(agent.id.clone(), now_ns);
         }
         for role in next_config.roles.keys() {
-            next_meta.role_created_ns.entry(role.clone()).or_insert(now_ns);
+            next_meta
+                .role_created_ns
+                .entry(role.clone())
+                .or_insert(now_ns);
             next_meta.role_updated_ns.insert(role.clone(), now_ns);
         }
         compile_staged(next_config, next_meta)
@@ -412,18 +412,13 @@ impl RegistryStore {
         let mut assigned_by_role: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut bindings = Vec::new();
 
-        for (agent_id, principal) in guard
-            .classifier
-            .principals
-            .iter()
-            .chain(
-                guard
-                    .classifier
-                    .wildcard_principals
-                    .iter()
-                    .map(|p| (&p.id, p)),
-            )
-        {
+        for (agent_id, principal) in guard.classifier.principals.iter().chain(
+            guard
+                .classifier
+                .wildcard_principals
+                .iter()
+                .map(|p| (&p.id, p)),
+        ) {
             let updated_at_ns = guard
                 .meta
                 .agent_updated_ns
@@ -694,7 +689,11 @@ impl RegistryStore {
         now_ns: i64,
     ) -> Result<(StagedRegistryCommit, AgentRolesResponse), ApiError> {
         let agent_id = agent_id.trim();
-        if agent_id.is_empty() || agent_id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        if agent_id.is_empty()
+            || agent_id
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
             return Err(ApiError::new(
                 error_code::INVALID_EVENT_PAYLOAD,
                 "agent_id must be non-empty without whitespace or control characters",
@@ -752,7 +751,9 @@ impl RegistryStore {
                     if validated_roles.is_empty() {
                         entry.workspaces.remove(other_ws);
                     } else {
-                        entry.workspaces.insert(other_ws.to_string(), validated_roles);
+                        entry
+                            .workspaces
+                            .insert(other_ws.to_string(), validated_roles);
                     }
                 }
                 None => {
@@ -889,7 +890,12 @@ impl RegistryStore {
             matchers.push(legacy_matcher_to_shorthand(m)?);
         }
         let mut tags = Vec::new();
-        for t in req.tags.iter().chain(req.conf_tags.iter()).chain(req.integ_tags.iter()) {
+        for t in req
+            .tags
+            .iter()
+            .chain(req.conf_tags.iter())
+            .chain(req.integ_tags.iter())
+        {
             let trimmed = t.trim();
             if !trimmed.is_empty() {
                 tags.push(trimmed.to_string());
@@ -984,9 +990,12 @@ fn legacy_matcher_to_shorthand(m: &ResourceMatcher) -> Result<String, ApiError> 
                 _ => String::new(),
             };
             match m.method.as_deref().map(str::trim) {
-                Some(method) if !method.is_empty() => {
-                    Ok(format!("http:{} {}{}", method.to_ascii_uppercase(), pat, path_part))
-                }
+                Some(method) if !method.is_empty() => Ok(format!(
+                    "http:{} {}{}",
+                    method.to_ascii_uppercase(),
+                    pat,
+                    path_part
+                )),
                 _ => Ok(format!("http:{pat}{path_part}")),
             }
         }

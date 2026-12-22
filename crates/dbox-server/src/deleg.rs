@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dbox_proto::{
     ACTION_AGENT_HANDOFF, ApiError, CloseTaskResponse, DelegationCaveat, DelegationScope,
-    DelegationToken, IssueDelegationRequest, IssueDelegationResponse, PRINCIPAL_TYPE,
-    RESOURCE_TYPE, RootDelegationParams, Value, VerifiedDelegation, error_code, random_nonce_hex,
-    tag_matches,
+    DelegationToken, IssueDelegationRequest, IssueDelegationResponse, KIND_REQUEST, NodeIdentity,
+    PRINCIPAL_TYPE, RESOURCE_TYPE, RootDelegationParams, Value, VerifiedDelegation, build_event,
+    error_code, random_nonce_hex, tag_matches,
 };
 use dogwood_language::cedar::Schema;
 use dogwood_language::{
@@ -34,7 +34,7 @@ pub(crate) const DELEG_BUCKET_COUNT: usize = 64;
 
 const DELEG_SHARDED_VERSION: u8 = 2;
 const DEFAULT_ACTIVE_KID: &str = "k1";
-const DEFAULT_RISK_THRESHOLD: u32 = 2;
+const DEFAULT_RISK_THRESHOLD: u32 = 3;
 const DEFAULT_RISK_WINDOW_NS: i64 = 3_600 * NANOS_PER_SEC;
 const INTEG_DEFECT_MIN_RISK: u32 = 2;
 pub(crate) const QUARANTINED_RISK: u32 = 100;
@@ -77,7 +77,7 @@ pub struct DelegationConfig {
     /// Service agents configured with `ambient = false` that must present a valid
     /// delegation token on every request.
     pub non_ambient_agents: BTreeSet<String>,
-    /// Risk score threshold at or above which delegated requests are denied (default: `2`).
+    /// Risk score threshold at or above which delegated requests are denied (default: `3`).
     pub risk_threshold: u32,
     /// Sliding window duration in nanoseconds after which idle `@risk` hit scores decay to zero
     /// (default: 1 hour). Non-positive values disable time-based decay.
@@ -146,6 +146,10 @@ struct TaskRecord {
     total_derived: u32,
     #[serde(default)]
     fanout_children: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -593,14 +597,19 @@ impl StagedDelegCommit {
     }
 }
 
+struct CedarNtState {
+    authorizer: Option<Authorizer>,
+    fail_closed_empty: bool,
+}
+
 /// Manages persistent delegation tasks, obligations, revocation, fanout limits, risk scores,
 /// and stateless non-temporal upstream policy re-evaluation (`Cedar_nt`).
 pub(crate) struct DelegationManager {
     config: DelegationConfig,
     log: Arc<BatchLog>,
-    schemas: BoxSchemas,
+    schemas: RwLock<Arc<BoxSchemas>>,
     locked: RwLock<LockedDelegState>,
-    cedar_nt: Mutex<Option<Authorizer>>,
+    cedar_nt: Mutex<CedarNtState>,
     retention_ns: i64,
     bench_options: SecurityBenchOptions,
     persisted_bytes: AtomicU64,
@@ -623,7 +632,7 @@ impl DelegationManager {
                 buckets: Vec::new(),
             },
             log,
-            schemas,
+            Arc::new(schemas),
             initial_policy_source,
             RetentionConfig::default().retention_ns,
             SecurityBenchOptions::default(),
@@ -636,7 +645,7 @@ impl DelegationManager {
         config: DelegationConfig,
         recovered: RecoveredDelegationState,
         log: impl Into<Arc<BatchLog>>,
-        schemas: BoxSchemas,
+        schemas: Arc<BoxSchemas>,
         initial_policy_source: &str,
         retention_ns: i64,
         bench_options: SecurityBenchOptions,
@@ -803,7 +812,7 @@ impl DelegationManager {
         Ok(Self {
             config,
             log: log.into(),
-            schemas,
+            schemas: RwLock::new(schemas),
             locked: RwLock::new(LockedDelegState { state, tracker }),
             cedar_nt: Mutex::new(cedar_nt),
             retention_ns: retention_ns.max(0),
@@ -971,20 +980,52 @@ impl DelegationManager {
         out.revoked_nonces = state.core.revoked_nonces.iter().cloned().collect();
     }
 
-    /// Rebuilds the stateless non-temporal `Cedar_nt` authorizer from `policy_source`.
+    /// Rebuilds the stateless non-temporal `Cedar_nt` authorizer from `policy_source`
+    /// using the currently active schema.
     pub(crate) fn update_policy(&self, policy_source: &str) -> Result<(), String> {
-        let updated = build_non_temporal_authorizer(policy_source, &self.schemas)?;
+        let schemas = Arc::clone(&read_lock(&self.schemas));
+        let updated = build_non_temporal_authorizer(policy_source, &schemas)?;
+        *self.cedar_nt.lock().unwrap_or_else(|err| err.into_inner()) = updated;
+        Ok(())
+    }
+
+    /// Atomically updates the active schema and rebuilds the stateless non-temporal `Cedar_nt`
+    /// authorizer against the new schema and `policy_source`.
+    pub(crate) fn update_schemas_and_policy(
+        &self,
+        schemas: Arc<BoxSchemas>,
+        policy_source: &str,
+    ) -> Result<(), String> {
+        let updated = build_non_temporal_authorizer(policy_source, &schemas)?;
+        *write_lock(&self.schemas) = schemas;
         *self.cedar_nt.lock().unwrap_or_else(|err| err.into_inner()) = updated;
         Ok(())
     }
 
     /// Issues a signed root delegation token and durably records its `TaskRecord` together with
     /// an initial active obligation bound to `req.to_agent`.
+    #[cfg(test)]
     pub(crate) fn issue_root(
         &self,
         req: IssueDelegationRequest,
         now_ns: i64,
     ) -> Result<IssueDelegationResponse, ApiError> {
+        let (resp, mut commit) = self.stage_issue_root(req, now_ns)?;
+        let entries = commit.take_meta_entries();
+        self.log
+            .set_meta_batch(entries)
+            .map_err(|err| ApiError::new(error_code::STORAGE_UNAVAILABLE, err))?;
+        self.commit_staged_deleg(commit);
+        Ok(resp)
+    }
+
+    /// Stages issuing a signed root delegation token without writing to disk or mutating
+    /// in-memory state, enabling single-transaction atomic commit with IFC task-parent metadata.
+    pub(crate) fn stage_issue_root(
+        &self,
+        req: IssueDelegationRequest,
+        now_ns: i64,
+    ) -> Result<(IssueDelegationResponse, StagedDelegCommit), ApiError> {
         let key = self
             .config
             .keys
@@ -1031,8 +1072,22 @@ impl DelegationManager {
             )
         })?;
 
+        let raw_parent = req
+            .parent_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if raw_parent == Some(req.task_id.as_str()) {
+            return Err(ApiError::new(
+                error_code::DELEGATION_INVALID,
+                format!("delegation task '{}' cannot be its own parent", req.task_id),
+            ));
+        }
+        let parent_task_id = raw_parent.map(ToString::to_string);
+
         let nonce = random_nonce_hex();
         let to_agent = req.to_agent.clone();
+        let to_group = req.to_group.clone();
         let token = DelegationToken::issue_root(
             key,
             RootDelegationParams {
@@ -1073,6 +1128,8 @@ impl DelegationManager {
             clearance: req.clearance,
             total_derived: 0,
             fanout_children: BTreeMap::new(),
+            parent_task_id: parent_task_id.clone(),
+            workspace_id: Some(to_group),
         };
         let initial_obligation = ObligationRecord {
             task_id: req.task_id.clone(),
@@ -1084,12 +1141,31 @@ impl DelegationManager {
             last_caveat_expires_at_ns: Some(expires_at_ns),
         };
 
-        let mut guard = write_lock(&self.locked);
+        let guard = read_lock(&self.locked);
         if guard.state.contains_task(&req.task_id) {
             return Err(ApiError::new(
                 error_code::DELEGATION_INVALID,
                 format!("delegation task '{}' already exists", req.task_id),
             ));
+        }
+        if let Some(ref parent_tid) = parent_task_id {
+            let mut visited = BTreeSet::new();
+            let mut cur = Some(parent_tid.as_str());
+            while let Some(tid) = cur {
+                if tid == req.task_id.as_str() || !visited.insert(tid.to_string()) {
+                    return Err(ApiError::new(
+                        error_code::DELEGATION_INVALID,
+                        format!(
+                            "parent_task_id '{parent_tid}' would create a cycle for task '{}'",
+                            req.task_id
+                        ),
+                    ));
+                }
+                cur = guard
+                    .state
+                    .get_task(tid)
+                    .and_then(|t| t.parent_task_id.as_deref());
+            }
         }
         let mut staged = StagedDelegMut::from_state(&guard.state);
         staged.prune_expired_temp_state(now_ns, self.retention_ns, self.config.risk_window_ns);
@@ -1107,23 +1183,70 @@ impl DelegationManager {
                 .or_default()
                 .push(initial_obligation);
         }
-        let mut commit = self.finalize_staged(staged, &guard.tracker)?;
-        let entries = commit.take_meta_entries();
-        self.log
-            .set_meta_batch(entries)
-            .map_err(|err| ApiError::new(error_code::STORAGE_UNAVAILABLE, err))?;
-        guard.state = commit.state;
-        guard.tracker.apply(&commit.size_update);
-        let total_bytes = guard.tracker.total_bytes(guard.state.core.nonempty_buckets);
-        self.persisted_bytes.store(total_bytes, Ordering::Relaxed);
-
-        Ok(IssueDelegationResponse {
+        let commit = self.finalize_staged(staged, &guard.tracker)?;
+        let resp = IssueDelegationResponse {
             delegation_permit: encoded.clone(),
             token: encoded,
             task_id: req.task_id,
             nonce,
             expires_at_ns,
-        })
+        };
+        Ok((resp, commit))
+    }
+
+    /// Validates an optional client-supplied `envelope.parent_task_id` against the authoritative
+    /// server-registered `TaskRecord.parent_task_id`. Fails closed on any mismatch or forged parent.
+    pub(crate) fn validate_envelope_parent_task_id(
+        &self,
+        task_id: &str,
+        claimed_parent: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let Some(claimed) = claimed_parent.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let locked = read_lock(&self.locked);
+        let registered = locked
+            .state
+            .get_task(task_id)
+            .and_then(|t| t.parent_task_id.as_deref());
+        if registered != Some(claimed) {
+            return Err(ApiError::new(
+                error_code::DELEGATION_INVALID,
+                format!(
+                    "envelope.parent_task_id '{claimed}' does not match registered parent task for '{task_id}'"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns all known workspaces associated with `task_id` across its `TaskRecord` and active
+    /// obligation chains (used to enforce workspace isolation for task-level `taint:endorse`).
+    pub(crate) fn task_workspaces(&self, task_id: &str) -> BTreeSet<String> {
+        let mut workspaces = BTreeSet::new();
+        let locked = read_lock(&self.locked);
+        if let Some(task) = locked.state.get_task(task_id)
+            && let Some(ref ws) = task.workspace_id
+        {
+            workspaces.insert(ws.clone());
+        }
+        for bucket in &locked.state.buckets {
+            for records in bucket.obligations.values() {
+                for ob in records {
+                    if ob.task_id == task_id
+                        && let Ok(tok) = DelegationToken::decode(&ob.encoded_token)
+                    {
+                        if let Some(ref og) = tok.origin_group {
+                            workspaces.insert(og.clone());
+                        }
+                        for c in &tok.caveats {
+                            workspaces.insert(c.to_group.clone());
+                        }
+                    }
+                }
+            }
+        }
+        workspaces
     }
 
     /// Publishes a previously staged delegation mutation into in-memory state after durable commit.
@@ -1805,6 +1928,28 @@ impl DelegationManager {
         peer_propagation: Option<(&str, &str, Option<&str>)>,
         now_ns: i64,
     ) -> Result<Option<StagedDelegCommit>, ApiError> {
+        self.stage_post_allow_commit_scoped(
+            pending_fanout,
+            handoff_obligation,
+            peer_propagation,
+            None,
+            &[],
+            now_ns,
+        )
+    }
+
+    /// Task-scoped variant of [`Self::stage_post_allow_commit`], isolating peer obligation
+    /// propagation to `scoped_task_id` (and `source_task_ids`) when specified and blocking
+    /// reverse propagation of narrower downstream obligations back onto upstream chain ancestors.
+    pub(crate) fn stage_post_allow_commit_scoped(
+        &self,
+        pending_fanout: &PendingFanout,
+        handoff_obligation: Option<(&str, &str, &str)>,
+        peer_propagation: Option<(&str, &str, Option<&str>)>,
+        scoped_task_id: Option<&str>,
+        source_task_ids: &[&str],
+        now_ns: i64,
+    ) -> Result<Option<StagedDelegCommit>, ApiError> {
         let effective_handoff = (!self.bench_options.disable_obligations)
             .then_some(handoff_obligation)
             .flatten();
@@ -1865,43 +2010,65 @@ impl DelegationManager {
                 })
             });
 
-        let peer_to_propagate =
-            if let Some((caller_agent, target_agent, verified_active)) = verified_peer {
-                let mut items: Vec<(String, String, String, Option<i64>)> = state
-                    .get_obligations(caller_agent)
-                    .map(|records| {
-                        records
-                            .iter()
-                            .filter(|ob| is_obligation_active(state, ob, now_ns))
-                            .map(|ob| {
-                                (
-                                    ob.task_id.clone(),
-                                    ob.encoded_token.clone(),
-                                    ob.tail_sig_hex.clone(),
-                                    ob.last_caveat_expires_at_ns,
+        let peer_to_propagate = if let Some((caller_agent, target_agent, verified_active)) =
+            verified_peer
+        {
+            let effective_scope = scoped_task_id.or_else(|| {
+                verified_active
+                    .as_ref()
+                    .map(|(_, v)| v.task_id.as_str())
+                    .filter(|tid| {
+                        state
+                            .get_task(tid)
+                            .and_then(|t| t.parent_task_id.as_ref())
+                            .is_some()
+                    })
+            });
+            let mut items: Vec<(String, String, String, Option<i64>)> = state
+                .get_obligations(caller_agent)
+                .map(|records| {
+                    records
+                        .iter()
+                        .filter(|ob| {
+                            is_obligation_active(state, ob, now_ns)
+                                && obligation_applies_to_scope(
+                                    state,
+                                    &ob.task_id,
+                                    effective_scope,
+                                    source_task_ids,
                                 )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if let Some((raw, verified)) = verified_active
-                    && check_task_alive(state, &verified, now_ns).is_ok()
-                {
-                    let last_exp = extract_last_caveat_expires_at_ns(&raw);
-                    items.push((verified.task_id, raw, verified.tail_sig_hex, last_exp));
-                }
-                let target_existing = state.get_obligations(target_agent);
-                let has_new = items.iter().any(|(task_id, _, tail_sig_hex, _)| {
-                    target_existing.is_none_or(|records| {
-                        !records.iter().any(|ob| {
-                            !ob.closed && ob.task_id == *task_id && ob.tail_sig_hex == *tail_sig_hex
+                                && !is_upstream_ancestor_of_token(&ob.encoded_token, target_agent)
                         })
+                        .map(|ob| {
+                            (
+                                ob.task_id.clone(),
+                                ob.encoded_token.clone(),
+                                ob.tail_sig_hex.clone(),
+                                ob.last_caveat_expires_at_ns,
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some((raw, verified)) = verified_active
+                && check_task_alive(state, &verified, now_ns).is_ok()
+                && !is_upstream_ancestor_of_token(&raw, target_agent)
+            {
+                let last_exp = extract_last_caveat_expires_at_ns(&raw);
+                items.push((verified.task_id, raw, verified.tail_sig_hex, last_exp));
+            }
+            let target_existing = state.get_obligations(target_agent);
+            let has_new = items.iter().any(|(task_id, _, tail_sig_hex, _)| {
+                target_existing.is_none_or(|records| {
+                    !records.iter().any(|ob| {
+                        !ob.closed && ob.task_id == *task_id && ob.tail_sig_hex == *tail_sig_hex
                     })
-                });
-                has_new.then_some((target_agent, items))
-            } else {
-                None
-            };
+                })
+            });
+            has_new.then_some((target_agent, items))
+        } else {
+            None
+        };
 
         if !needs_fanout && !needs_handoff && peer_to_propagate.is_none() {
             return Ok(None);
@@ -2045,6 +2212,7 @@ impl DelegationManager {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn evaluate_handoff_child_token_staged_with_roles(
         &self,
@@ -2059,12 +2227,46 @@ impl DelegationManager {
         attach_upstream_roles: &dyn Fn(Event, &str, &str) -> Event,
         now_ns: i64,
     ) -> Result<DelegationEvalOutcome, ApiError> {
+        self.evaluate_handoff_child_token_staged_with_scope(
+            caller_agent,
+            caller_group,
+            callee_agent,
+            callee_group,
+            event,
+            encoded_token,
+            None,
+            &[],
+            agent_has_integ_defect,
+            build_upstream_dbox,
+            attach_upstream_roles,
+            now_ns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_handoff_child_token_staged_with_scope(
+        &self,
+        caller_agent: &str,
+        caller_group: &str,
+        callee_agent: &str,
+        callee_group: &str,
+        event: &Event,
+        encoded_token: &str,
+        scoped_task_id: Option<&str>,
+        source_task_ids: &[&str],
+        agent_has_integ_defect: &dyn Fn(&str) -> bool,
+        build_upstream_dbox: &dyn Fn(&str, &str, &DboxDelegationCtx, u32) -> Value,
+        attach_upstream_roles: &dyn Fn(Event, &str, &str) -> Event,
+        now_ns: i64,
+    ) -> Result<DelegationEvalOutcome, ApiError> {
         let verified =
             self.verify_token_for_caller(encoded_token, callee_agent, callee_group, now_ns)?;
         self.validate_handoff_sender_and_obligations(
             caller_agent,
             caller_group,
             &verified,
+            scoped_task_id,
+            source_task_ids,
             now_ns,
         )?;
 
@@ -2111,6 +2313,7 @@ impl DelegationManager {
             callee_group,
             event,
             &delegation_ctx,
+            false,
             false,
             agent_has_integ_defect,
             build_upstream_dbox,
@@ -2190,6 +2393,8 @@ impl DelegationManager {
         caller_agent: &str,
         caller_group: &str,
         verified: &VerifiedDelegation,
+        scoped_task_id: Option<&str>,
+        source_task_ids: &[&str],
         now_ns: i64,
     ) -> Result<(), ApiError> {
         if verified.chain.len() == 1 {
@@ -2225,13 +2430,21 @@ impl DelegationManager {
                 ));
             }
         }
-        self.ensure_no_conflicting_caller_obligations(caller_agent, verified, now_ns)
+        self.ensure_no_conflicting_caller_obligations(
+            caller_agent,
+            verified,
+            scoped_task_id,
+            source_task_ids,
+            now_ns,
+        )
     }
 
     fn ensure_no_conflicting_caller_obligations(
         &self,
         caller_agent: &str,
         candidate: &VerifiedDelegation,
+        scoped_task_id: Option<&str>,
+        source_task_ids: &[&str],
         now_ns: i64,
     ) -> Result<(), ApiError> {
         if self.bench_options.disable_obligations {
@@ -2240,14 +2453,30 @@ impl DelegationManager {
         let active_tokens: Vec<String> = {
             let locked = read_lock(&self.locked);
             let state = &locked.state;
+            let candidate_has_parent = state
+                .get_task(&candidate.task_id)
+                .and_then(|t| t.parent_task_id.as_ref())
+                .is_some();
+            let effective_scope = scoped_task_id
+                .or_else(|| candidate_has_parent.then_some(candidate.task_id.as_str()));
             state
                 .get_obligations(caller_agent)
                 .map(|records| {
                     records
                         .iter()
                         .filter(|ob| {
-                            ob.task_id != candidate.task_id
-                                && is_obligation_active(state, ob, now_ns)
+                            if ob.task_id == candidate.task_id
+                                || !is_obligation_active(state, ob, now_ns)
+                            {
+                                return false;
+                            }
+                            let ob_has_parent = state
+                                .get_task(&ob.task_id)
+                                .and_then(|t| t.parent_task_id.as_ref())
+                                .is_some();
+                            let scope = effective_scope
+                                .or_else(|| ob_has_parent.then_some(candidate.task_id.as_str()));
+                            obligation_applies_to_scope(state, &ob.task_id, scope, source_task_ids)
                         })
                         .map(|ob| ob.encoded_token.clone())
                         .collect()
@@ -2318,6 +2547,38 @@ impl DelegationManager {
         attach_upstream_roles: &dyn Fn(Event, &str, &str) -> Event,
         now_ns: i64,
     ) -> Result<DelegationEvalOutcome, ApiError> {
+        self.evaluate_request_staged_with_scope(
+            agent_id,
+            group_id,
+            action,
+            event,
+            delegation_token,
+            None,
+            &[],
+            res_conf,
+            agent_has_integ_defect,
+            build_upstream_dbox,
+            attach_upstream_roles,
+            now_ns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_request_staged_with_scope(
+        &self,
+        agent_id: &str,
+        group_id: &str,
+        action: &str,
+        event: &Event,
+        delegation_token: Option<&str>,
+        scoped_task_id: Option<&str>,
+        source_task_ids: &[&str],
+        res_conf: Option<&BTreeSet<String>>,
+        agent_has_integ_defect: &dyn Fn(&str) -> bool,
+        build_upstream_dbox: &dyn Fn(&str, &str, &DboxDelegationCtx, u32) -> Value,
+        attach_upstream_roles: &dyn Fn(Event, &str, &str) -> Event,
+        now_ns: i64,
+    ) -> Result<DelegationEvalOutcome, ApiError> {
         let mut pending_fanout = PendingFanout::default();
         if let Some(raw_token) = delegation_token {
             let single = self.evaluate_single_token(
@@ -2334,19 +2595,42 @@ impl DelegationManager {
                 now_ns,
                 &mut pending_fanout,
             )?;
+            let primary_task_id = single.task_id.clone();
             let mut evals = vec![single];
             if !self.bench_options.disable_obligations {
                 let other_obligations: Vec<(String, bool)> = {
                     let locked = read_lock(&self.locked);
                     let state = &locked.state;
+                    let primary_has_parent = state
+                        .get_task(&primary_task_id)
+                        .and_then(|t| t.parent_task_id.as_ref())
+                        .is_some();
+                    let effective_scope = scoped_task_id
+                        .or_else(|| primary_has_parent.then_some(primary_task_id.as_str()));
                     state
                         .get_obligations(agent_id)
                         .map(|records| {
                             records
                                 .iter()
                                 .filter(|ob| {
-                                    ob.encoded_token != raw_token
-                                        && is_obligation_active(state, ob, now_ns)
+                                    if ob.encoded_token == raw_token
+                                        || !is_obligation_active(state, ob, now_ns)
+                                    {
+                                        return false;
+                                    }
+                                    let ob_has_parent = state
+                                        .get_task(&ob.task_id)
+                                        .and_then(|t| t.parent_task_id.as_ref())
+                                        .is_some();
+                                    let scope = effective_scope.or_else(|| {
+                                        ob_has_parent.then_some(primary_task_id.as_str())
+                                    });
+                                    obligation_applies_to_scope(
+                                        state,
+                                        &ob.task_id,
+                                        scope,
+                                        source_task_ids,
+                                    )
                                 })
                                 .map(|ob| (ob.encoded_token.clone(), ob.propagated))
                                 .collect()
@@ -2392,6 +2676,8 @@ impl DelegationManager {
             return Ok(DelegationEvalOutcome::direct(risk));
         }
 
+        // Unauthenticated / ambient requests without a delegation permit MUST intersect ALL
+        // active obligations held by `agent_id`, never pruning by client-supplied task scope.
         let (active_obligations, direct_base_risk) = {
             let locked = read_lock(&self.locked);
             let state = &locked.state;
@@ -2599,6 +2885,7 @@ impl DelegationManager {
         event: &Event,
         delegation_ctx: &DboxDelegationCtx,
         propagated: bool,
+        allow_workflow_role_delegation: bool,
         agent_has_integ_defect: &dyn Fn(&str) -> bool,
         build_upstream_dbox: &dyn Fn(&str, &str, &DboxDelegationCtx, u32) -> Value,
         attach_upstream_roles: &dyn Fn(Event, &str, &str) -> Event,
@@ -2607,34 +2894,57 @@ impl DelegationManager {
         if self.bench_options.disable_cedar_nt {
             return (true, None);
         }
-        let mut upstream_subjects: Vec<(&str, &str)> = Vec::new();
+        // Each upstream entry pairs `(up_agent, up_group)` with its explicit next-hop target
+        // `(next_agent, next_group)` when evaluating non-propagated workflow role delegation.
+        type NextHop<'a> = (&'a str, &'a str);
+        type UpstreamSubject<'a> = (&'a str, &'a str, Option<NextHop<'a>>);
+        let mut upstream_subjects: Vec<UpstreamSubject<'_>> = Vec::new();
         let origin_group = verified
             .origin_group
             .as_deref()
             .or_else(|| verified.chain_groups.first().map(String::as_str))
             .unwrap_or(caller_group);
-        if verified.origin != caller_agent || origin_group != caller_group {
-            upstream_subjects.push((verified.origin.as_str(), origin_group));
+        let origin_duplicates_chain_head = !propagated
+            && verified.chain.len() > 1
+            && verified.chain.first().map(String::as_str) == Some(verified.origin.as_str())
+            && verified.chain_groups.first().map(String::as_str) == Some(origin_group);
+        if !origin_duplicates_chain_head
+            && (verified.origin != caller_agent || origin_group != caller_group)
+        {
+            let origin_next = (!propagated)
+                .then(|| {
+                    verified
+                        .chain
+                        .first()
+                        .zip(verified.chain_groups.first())
+                        .map(|(a, g)| (a.as_str(), g.as_str()))
+                })
+                .flatten();
+            upstream_subjects.push((verified.origin.as_str(), origin_group, origin_next));
         }
         if propagated {
             for (up_agent, up_group) in verified.chain.iter().zip(&verified.chain_groups) {
-                let candidate = (up_agent.as_str(), up_group.as_str());
                 if (up_agent != caller_agent || up_group != caller_group)
-                    && !upstream_subjects.contains(&candidate)
+                    && !upstream_subjects
+                        .iter()
+                        .any(|(a, g, _)| *a == up_agent.as_str() && *g == up_group.as_str())
                 {
-                    upstream_subjects.push(candidate);
+                    upstream_subjects.push((up_agent.as_str(), up_group.as_str(), None));
                 }
             }
         } else if verified.chain.len() > 1 {
-            for (up_agent, up_group) in verified
-                .chain
-                .iter()
-                .zip(&verified.chain_groups)
-                .take(verified.chain.len() - 1)
-            {
-                let candidate = (up_agent.as_str(), up_group.as_str());
-                if !upstream_subjects.contains(&candidate) {
-                    upstream_subjects.push(candidate);
+            for idx in 0..(verified.chain.len() - 1) {
+                let up_agent = verified.chain[idx].as_str();
+                let up_group = verified.chain_groups[idx].as_str();
+                let next_hop = Some((
+                    verified.chain[idx + 1].as_str(),
+                    verified.chain_groups[idx + 1].as_str(),
+                ));
+                if !upstream_subjects
+                    .iter()
+                    .any(|(a, g, n)| *a == up_agent && *g == up_group && *n == next_hop)
+                {
+                    upstream_subjects.push((up_agent, up_group, next_hop));
                 }
             }
         }
@@ -2643,23 +2953,23 @@ impl DelegationManager {
             return (true, None);
         }
 
-        // Precompute persisted upstream risk and build each upstream event with injected
-        // `context.dbox` BEFORE locking `cedar_nt`, avoiding nested lock acquisition.
+        // Precompute persisted upstream risk and build each upstream event (plus optional
+        // synthesized `agent:handoff` check event) BEFORE locking `cedar_nt`.
         let persisted_risks: Vec<u32> = {
             let locked = read_lock(&self.locked);
             let state = &locked.state;
             upstream_subjects
                 .iter()
-                .map(|(up_agent, _)| {
+                .map(|(up_agent, _, _)| {
                     persisted_subject_risk(state, up_agent, now_ns, self.config.risk_window_ns)
                 })
                 .collect()
         };
 
-        let upstream_events: Vec<(String, String, Event)> = upstream_subjects
+        let upstream_events: Vec<(String, String, Event, Option<Event>)> = upstream_subjects
             .into_iter()
             .zip(persisted_risks)
-            .map(|((up_agent, up_group), base_risk)| {
+            .map(|((up_agent, up_group, next_hop), base_risk)| {
                 let mut up_risk = base_risk;
                 if agent_has_integ_defect(up_agent) {
                     up_risk = up_risk.max(INTEG_DEFECT_MIN_RISK);
@@ -2670,20 +2980,80 @@ impl DelegationManager {
                     .into_builder()
                     .principal_for(PRINCIPAL_TYPE, up_agent)
                     .resource_for(RESOURCE_TYPE, up_group)
-                    .request_context_field("dbox", dbox_val)
+                    .request_context_field("dbox", dbox_val.clone())
                     .build();
                 let up_ev = attach_upstream_roles(up_ev, up_agent, up_group);
-                (up_agent.to_string(), up_group.to_string(), up_ev)
+
+                // Synthesize explicit `agent:handoff` verification event ONLY for non-self hops
+                // (`up_agent != next_agent`) under eligible workflow role delegation.
+                let handoff_ev = if allow_workflow_role_delegation
+                    && let Some((next_agent, next_group)) = next_hop
+                    && up_agent != next_agent
+                {
+                    let synthetic = build_event(
+                        &NodeIdentity::new(up_agent, up_group),
+                        ACTION_AGENT_HANDOFF,
+                        KIND_REQUEST,
+                        &format!("wf-handoff-{}-{up_agent}-{next_agent}", verified.task_id),
+                        &[
+                            ("from_agent", Value::String(up_agent.to_string())),
+                            ("to_agent", Value::String(next_agent.to_string())),
+                            ("to_group", Value::String(next_group.to_string())),
+                            ("task_id", Value::String(verified.task_id.clone())),
+                        ],
+                        None,
+                    )
+                    .into_builder()
+                    .request_context_field("dbox", dbox_val)
+                    .build();
+                    Some(attach_upstream_roles(synthetic, up_agent, up_group))
+                } else {
+                    None
+                };
+
+                (
+                    up_agent.to_string(),
+                    up_group.to_string(),
+                    up_ev,
+                    handoff_ev,
+                )
             })
             .collect();
 
         let mut nt_guard = self.cedar_nt.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(auth) = nt_guard.as_mut() {
-            for (up_agent, up_group, upstream_event) in upstream_events {
-                let allowed = matches!(
-                    auth.submit(&upstream_event),
-                    Ok(Some(resp)) if resp.decision() == Decision::Allow
-                );
+        if nt_guard.fail_closed_empty {
+            let first = upstream_events
+                .into_iter()
+                .next()
+                .map(|(a, g, _, _)| (a, g));
+            return (false, first);
+        }
+        if let Some(auth) = nt_guard.authorizer.as_mut() {
+            for (up_agent, up_group, upstream_event, handoff_event) in upstream_events {
+                let allowed = match auth.submit(&upstream_event) {
+                    Ok(Some(resp))
+                        if resp.decision() == Decision::Allow
+                            && resp.diagnostics().errors().next().is_none() =>
+                    {
+                        true
+                    }
+                    Ok(Some(resp))
+                        if allow_workflow_role_delegation
+                            && resp.diagnostics().determining().next().is_none()
+                            && resp.diagnostics().errors().next().is_none() =>
+                    {
+                        match handoff_event {
+                            Some(ref h_ev) => matches!(
+                                auth.submit(h_ev),
+                                Ok(Some(h_resp))
+                                    if h_resp.decision() == Decision::Allow
+                                        && h_resp.diagnostics().errors().next().is_none()
+                            ),
+                            None => false,
+                        }
+                    }
+                    _ => false,
+                };
                 if !allowed {
                     return (false, Some((up_agent, up_group)));
                 }
@@ -2716,7 +3086,8 @@ impl DelegationManager {
         let snapshot =
             self.check_state_and_stage_fanout(&verified, agent_id, now_ns, pending_fanout)?;
 
-        let in_scope = verified.matches_request(action, event);
+        let mcp_ns_map = read_lock(&self.schemas).mcp_namespace_to_server.clone();
+        let in_scope = verified.matches_request_with_mcp_servers(action, event, Some(&mcp_ns_map));
 
         let mut risk = snapshot.base_risk;
         for subject in chain_subjects(&verified, agent_id) {
@@ -2745,6 +3116,10 @@ impl DelegationManager {
             in_scope,
         };
 
+        let allow_workflow_role_delegation = !propagated
+            && verified.hop_count >= 2
+            && in_scope
+            && verified.has_explicit_attenuated_scopes();
         let (chain_policies_ok, denied_upstream) = self.evaluate_cedar_nt(
             &verified,
             agent_id,
@@ -2752,6 +3127,7 @@ impl DelegationManager {
             event,
             &delegation_ctx,
             propagated,
+            allow_workflow_role_delegation,
             agent_has_integ_defect,
             build_upstream_dbox,
             attach_upstream_roles,
@@ -2813,6 +3189,73 @@ fn read_lock<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
 
 fn write_lock<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     rw.write().unwrap_or_else(|err| err.into_inner())
+}
+
+/// Returns `true` when `candidate_agent` is already an upstream ancestor (`origin` or a
+/// non-tail caveat issuer) of `encoded_token`'s delegation chain.
+fn is_upstream_ancestor_of_token(encoded_token: &str, candidate_agent: &str) -> bool {
+    let Ok(tok) = DelegationToken::decode(encoded_token) else {
+        return false;
+    };
+    if tok.origin == candidate_agent {
+        return true;
+    }
+    tok.caveats
+        .iter()
+        .rev()
+        .skip(1)
+        .any(|c| c.to_agent == candidate_agent)
+}
+
+fn collect_task_lineage(
+    state: &DelegState,
+    task_id: &str,
+    extra_source_task_ids: &[&str],
+) -> BTreeSet<String> {
+    let mut lineage = BTreeSet::new();
+    let mut stack: Vec<String> = Vec::with_capacity(1 + extra_source_task_ids.len());
+    stack.push(task_id.to_string());
+    for &src in extra_source_task_ids {
+        if !src.is_empty() {
+            stack.push(src.to_string());
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        if !lineage.insert(cur.clone()) {
+            continue;
+        }
+        if let Some(parent) = state.get_task(&cur).and_then(|t| t.parent_task_id.as_ref()) {
+            stack.push(parent.clone());
+        }
+    }
+    lineage
+}
+
+fn obligation_applies_to_scope(
+    state: &DelegState,
+    ob_task_id: &str,
+    scoped_task_id: Option<&str>,
+    source_task_ids: &[&str],
+) -> bool {
+    let Some(req_tid) = scoped_task_id else {
+        return true;
+    };
+    let lineage = collect_task_lineage(state, req_tid, source_task_ids);
+    if lineage.contains(ob_task_id) {
+        return true;
+    }
+    let ob_is_subtask = state
+        .get_task(ob_task_id)
+        .is_some_and(|t| t.parent_task_id.is_some());
+    let scope_is_subtask = lineage.iter().any(|tid| {
+        state
+            .get_task(tid)
+            .is_some_and(|t| t.parent_task_id.is_some())
+    });
+    // Isolate structured subtasks (`parent_task_id.is_some()`) from unrelated sibling/parallel
+    // subtasks and child-to-parent scope bleed, while preserving full intersection across
+    // unparented root obligations for anti-token-swap and truncation defense.
+    !(ob_is_subtask || scope_is_subtask)
 }
 
 fn extract_last_caveat_expires_at_ns(encoded_token: &str) -> Option<i64> {
@@ -3176,9 +3619,12 @@ fn merge_obligation_evals(
 fn build_non_temporal_authorizer(
     policy_source: &str,
     schemas: &BoxSchemas,
-) -> Result<Option<Authorizer>, String> {
+) -> Result<CedarNtState, String> {
     if policy_source.trim().is_empty() {
-        return Ok(None);
+        return Ok(CedarNtState {
+            authorizer: None,
+            fail_closed_empty: false,
+        });
     }
     let parsed = ParsedPolicySet::parse(policy_source, &schemas.service)
         .map_err(|err| format!("failed to parse policy for non-temporal subset: {err}"))?;
@@ -3200,7 +3646,10 @@ fn build_non_temporal_authorizer(
             .mirror_rule(MirrorRule::Strict)
             .build()
             .map_err(|err| format!("failed to build empty non-temporal authorizer: {err}"))?;
-        return Ok(Some(authorizer));
+        return Ok(CedarNtState {
+            authorizer: Some(authorizer),
+            fail_closed_empty: true,
+        });
     }
     let nt_source = non_temporal_sources.join("\n\n");
     let nt_parsed = ParsedPolicySet::parse(&nt_source, &schemas.service)
@@ -3234,7 +3683,10 @@ fn build_non_temporal_authorizer(
         .mirror_rule(MirrorRule::Strict)
         .build()
         .map_err(|err| format!("failed to build non-temporal authorizer: {err}"))?;
-    Ok(Some(authorizer))
+    Ok(CedarNtState {
+        authorizer: Some(authorizer),
+        fail_closed_empty: false,
+    })
 }
 
 #[cfg(test)]
@@ -3269,6 +3721,9 @@ mod tests {
             res_conf: None,
             res_integ: None,
             res_tags: None,
+            scoped_targets: None,
+            scoped_channels: None,
+            scoped_pair_matched: false,
             transition: None,
             risk: i64::from(risk),
         })
@@ -3326,6 +3781,7 @@ when temporal {
             origin: "user-alice".to_string(),
             origin_group: None,
             task_id: task_id.to_string(),
+            parent_task_id: None,
             to_agent: to_agent.to_string(),
             to_group: to_group.to_string(),
             scopes: scopes.into_iter().map(str::to_string).collect(),
@@ -3987,7 +4443,9 @@ when temporal {
         assert!(!cross_group.chain_policies_ok);
         assert!(cross_group.deny_reason.is_some());
 
-        // D10: upstream agent-a integrity defect lifts chain risk >= 2.
+        // D10: upstream agent-a integrity defect lifts chain risk to 2 (projected to context.dbox.risk),
+        // without hard-blocking under the default risk_threshold = 3; an explicit risk_threshold = 2
+        // override (or chain risk >= 3) still hard-blocks delegation.
         let fs_ev = fs_read_ev("agent-b", "group-h", "/workspace/report.txt");
         let tainted = mgr
             .evaluate_request(
@@ -4005,7 +4463,56 @@ when temporal {
         assert!(tainted.in_scope);
         assert!(tainted.chain_policies_ok);
         assert_eq!(tainted.risk, 2);
-        assert!(tainted.deny_reason.is_some());
+        assert!(
+            tainted.deny_reason.is_none(),
+            "risk=2 should not hard-block under default risk_threshold=3"
+        );
+
+        let mut strict_cfg = DelegationConfig::with_key("k1", KEY_V1.to_vec());
+        strict_cfg.risk_threshold = 2;
+        let (strict_mgr, _strict_batch, _strict_log) = make_manager(strict_cfg, DEFAULT_POLICY);
+        let strict_root = strict_mgr
+            .issue_root(
+                root_request(
+                    "task-d10-strict",
+                    "agent-a",
+                    "group-g",
+                    vec!["fs:read:path=/workspace/**"],
+                ),
+                BASE_NOW_NS,
+            )
+            .expect("issue strict root");
+        let strict_tok_b = DelegationToken::decode(&strict_root.token)
+            .unwrap()
+            .attenuate(DelegationCaveat {
+                to_agent: "agent-b".to_string(),
+                to_group: "group-h".to_string(),
+                scopes: vec!["fs:read:path=/workspace/**".to_string()],
+                expires_at_ns: strict_root.expires_at_ns - 10,
+                redelegate: false,
+                cross_group_allowed: true,
+            })
+            .unwrap()
+            .encode()
+            .unwrap();
+        let strict_tainted = strict_mgr
+            .evaluate_request(
+                "agent-b",
+                "group-h",
+                ACTION_FS_READ,
+                &fs_ev,
+                Some(&strict_tok_b),
+                None,
+                &|agent| agent == "agent-a",
+                &default_upstream_dbox,
+                BASE_NOW_NS + 20,
+            )
+            .expect("evaluate tainted chain with risk_threshold=2");
+        assert_eq!(strict_tainted.risk, 2);
+        assert!(
+            strict_tainted.deny_reason.is_some(),
+            "explicit risk_threshold=2 override must hard-block at risk=2"
+        );
 
         // D12: resource confidentiality outside origin clearance ("secret:internal:*") is denied.
         let pii = BTreeSet::from(["secret:pii".to_string()]);
@@ -4045,7 +4552,7 @@ when temporal {
         // Risk hit and quarantine persist and propagate to downstream callers.
         mgr.record_risk_hit("agent-a", 2, BASE_NOW_NS + 45)
             .expect("record risk hit");
-        let risk_out = mgr
+        let risk_below = mgr
             .evaluate_request(
                 "agent-b",
                 "group-h",
@@ -4057,8 +4564,29 @@ when temporal {
                 &default_upstream_dbox,
                 BASE_NOW_NS + 50,
             )
-            .expect("evaluate after risk hit");
-        assert_eq!(risk_out.risk, 2);
+            .expect("evaluate after risk=2 hit");
+        assert_eq!(risk_below.risk, 2);
+        assert!(
+            risk_below.deny_reason.is_none(),
+            "risk=2 remains below default risk_threshold=3"
+        );
+
+        mgr.record_risk_hit("agent-a", 1, BASE_NOW_NS + 52)
+            .expect("record third risk hit");
+        let risk_out = mgr
+            .evaluate_request(
+                "agent-b",
+                "group-h",
+                ACTION_FS_READ,
+                &fs_ev,
+                Some(&tok_b),
+                None,
+                &|_| false,
+                &default_upstream_dbox,
+                BASE_NOW_NS + 55,
+            )
+            .expect("evaluate after risk=3 hit");
+        assert_eq!(risk_out.risk, 3);
         assert!(risk_out.deny_reason.is_some());
 
         mgr.quarantine_agent("user-alice")
@@ -4330,7 +4858,7 @@ when temporal {
             rotated_cfg,
             recovered.delegation_state,
             batch_log.clone(),
-            schemas.clone(),
+            Arc::new(schemas.clone()),
             DEFAULT_POLICY,
             RetentionConfig::default().retention_ns,
             SecurityBenchOptions::default(),
@@ -4527,6 +5055,9 @@ forbid (principal == Box::Agent::"agent-a", action == Box::Action::"http:request
                 res_conf: None,
                 res_integ: None,
                 res_tags: None,
+                scoped_targets: None,
+                scoped_channels: None,
+                scoped_pair_matched: false,
                 transition: None,
                 risk: i64::from(up_risk),
             })
@@ -4695,6 +5226,9 @@ when {
                 res_conf: None,
                 res_integ: None,
                 res_tags: None,
+                scoped_targets: None,
+                scoped_channels: None,
+                scoped_pair_matched: false,
                 transition: None,
                 risk: i64::from(up_risk),
             })
@@ -5389,7 +5923,7 @@ forbid (principal == Box::Agent::"user-restricted", action == Box::Action::"http
             cfg.clone(),
             rec.delegation_state,
             Arc::clone(&batch),
-            load_box_schemas().unwrap(),
+            Arc::new(load_box_schemas().unwrap()),
             DEFAULT_POLICY,
             retention_ns,
             SecurityBenchOptions::default(),
@@ -5473,7 +6007,7 @@ forbid (principal == Box::Agent::"user-restricted", action == Box::Action::"http
             cfg.clone(),
             rec2.delegation_state.clone(),
             Arc::clone(&batch2),
-            load_box_schemas().unwrap(),
+            Arc::new(load_box_schemas().unwrap()),
             DEFAULT_POLICY,
             retention_ns,
             SecurityBenchOptions::default(),
@@ -5494,7 +6028,7 @@ forbid (principal == Box::Agent::"user-restricted", action == Box::Action::"http
                 cfg.clone(),
                 missing_bucket,
                 Arc::clone(&batch2),
-                load_box_schemas().unwrap(),
+                Arc::new(load_box_schemas().unwrap()),
                 DEFAULT_POLICY,
                 retention_ns,
                 SecurityBenchOptions::default(),
@@ -5533,7 +6067,7 @@ forbid (principal == Box::Agent::"user-restricted", action == Box::Action::"http
             cfg,
             legacy_rec,
             batch2,
-            load_box_schemas().unwrap(),
+            Arc::new(load_box_schemas().unwrap()),
             DEFAULT_POLICY,
             retention_ns,
             SecurityBenchOptions::default(),
@@ -5672,7 +6206,7 @@ forbid (principal == Box::Agent::"user-restricted", action == Box::Action::"http
             cfg.clone(),
             tampered_v2,
             Arc::clone(&batch),
-            load_box_schemas().unwrap(),
+            Arc::new(load_box_schemas().unwrap()),
             DEFAULT_POLICY,
             retention_ns,
             SecurityBenchOptions::default(),
@@ -5727,7 +6261,7 @@ forbid (principal == Box::Agent::"user-restricted", action == Box::Action::"http
             cfg.clone(),
             make_v1(serde_json::Value::Null),
             Arc::clone(&batch),
-            load_box_schemas().unwrap(),
+            Arc::new(load_box_schemas().unwrap()),
             DEFAULT_POLICY,
             retention_ns,
             SecurityBenchOptions::default(),
@@ -5744,7 +6278,7 @@ forbid (principal == Box::Agent::"user-restricted", action == Box::Action::"http
             cfg,
             make_v1(serde_json::json!(root.expires_at_ns - 1)),
             batch,
-            load_box_schemas().unwrap(),
+            Arc::new(load_box_schemas().unwrap()),
             DEFAULT_POLICY,
             retention_ns,
             SecurityBenchOptions::default(),
@@ -5754,6 +6288,286 @@ forbid (principal == Box::Agent::"user-restricted", action == Box::Action::"http
         assert!(
             err_v1.contains("obligation expiry cache mismatch"),
             "unexpected v1 error: {err_v1}"
+        );
+    }
+
+    fn mcp_call_ev(agent: &str, group: &str, server: &str, tool: &str) -> Event {
+        let id = NodeIdentity::new(agent, group);
+        build_event(
+            &id,
+            dbox_proto::ACTION_MCP_CALL,
+            KIND_REQUEST,
+            "req-mcp",
+            &[
+                ("server", Value::String(server.to_string())),
+                ("method", Value::String("tools/call".to_string())),
+                ("tool", Value::String(tool.to_string())),
+            ],
+            None,
+        )
+    }
+
+    #[test]
+    fn self_issued_two_hop_coordinator_workflow_delegation_allows_explicit_handoff() {
+        let policy = r#"
+@id("allow_specialist_mcp")
+permit (
+    principal == Box::Agent::"specialist",
+    action == Box::Action::"mcp:call",
+    resource
+);
+
+@id("allow_coordinator_handoff_to_specialist")
+permit (
+    principal == Box::Agent::"coordinator",
+    action == Box::Action::"agent:handoff",
+    resource
+)
+when {
+    context.input.to_agent == "specialist"
+};
+"#;
+        let cfg = DelegationConfig::with_key("k1", KEY_V1.to_vec());
+        let (mgr, _batch, _log) = make_manager(cfg, policy);
+
+        let scope = "mcp:call:server=orders-mcp,method=tools/call,tool=create_order";
+        let mut req = root_request("task-self-coord-ok", "coordinator", "acme", vec![scope]);
+        req.origin = "coordinator".to_string();
+        req.origin_group = Some("acme".to_string());
+        let root = mgr.issue_root(req, BASE_NOW_NS).expect("issue root");
+
+        let child_for_specialist = DelegationToken::decode(&root.token)
+            .unwrap()
+            .attenuate(DelegationCaveat {
+                to_agent: "specialist".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![scope.to_string()],
+                expires_at_ns: root.expires_at_ns - 10,
+                redelegate: false,
+                cross_group_allowed: false,
+            })
+            .unwrap()
+            .encode()
+            .unwrap();
+
+        let ev = mcp_call_ev("specialist", "acme", "orders-mcp", "create_order");
+        let outcome = mgr
+            .evaluate_request(
+                "specialist",
+                "acme",
+                dbox_proto::ACTION_MCP_CALL,
+                &ev,
+                Some(&child_for_specialist),
+                None,
+                &|_| false,
+                &default_upstream_dbox,
+                BASE_NOW_NS + 5,
+            )
+            .expect("evaluate self-issued 2-hop delegation");
+
+        assert!(
+            outcome.in_scope,
+            "explicit MCP scope must match: {:?}",
+            outcome.deny_reason
+        );
+        assert!(
+            outcome.chain_policies_ok,
+            "self-issued coordinator->specialist workflow handoff must be allowed: {:?}",
+            outcome.deny_reason
+        );
+        assert!(
+            outcome.deny_reason.is_none(),
+            "must not hard-deny valid workflow delegation: {:?}",
+            outcome.deny_reason
+        );
+    }
+
+    #[test]
+    fn self_issued_two_hop_workflow_delegation_denies_self_loop_missing_handoff_and_forbid() {
+        let scope = "mcp:call:server=orders-mcp,method=tools/call,tool=create_order";
+
+        // Case 1: True self-loop (`origin = coordinator`, `chain = ["coordinator", "coordinator"]`)
+        // is rejected both by `DelegationToken::attenuate` (cycle check) AND defense-in-depth
+        // inside `evaluate_cedar_nt` even if `agent:handoff` is broadly permitted.
+        let policy_with_handoff = r#"
+@id("allow_specialist_mcp")
+permit (
+    principal == Box::Agent::"specialist",
+    action == Box::Action::"mcp:call",
+    resource
+);
+
+@id("allow_coordinator_handoff")
+permit (
+    principal == Box::Agent::"coordinator",
+    action == Box::Action::"agent:handoff",
+    resource
+);
+"#;
+        let cfg1 = DelegationConfig::with_key("k1", KEY_V1.to_vec());
+        let (mgr1, _batch1, _log1) = make_manager(cfg1, policy_with_handoff);
+        let mut req1 = root_request("task-self-loop", "coordinator", "acme", vec![scope]);
+        req1.origin = "coordinator".to_string();
+        req1.origin_group = Some("acme".to_string());
+        let root1 = mgr1.issue_root(req1, BASE_NOW_NS).expect("issue root1");
+        let cycle_err = DelegationToken::decode(&root1.token)
+            .unwrap()
+            .attenuate(DelegationCaveat {
+                to_agent: "coordinator".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![scope.to_string()],
+                expires_at_ns: root1.expires_at_ns - 10,
+                redelegate: false,
+                cross_group_allowed: false,
+            })
+            .expect_err("attenuating coordinator -> coordinator must reject delegation cycle");
+        assert!(
+            cycle_err.contains("delegation cycle"),
+            "unexpected cycle error: {cycle_err}"
+        );
+
+        let ev_coord = mcp_call_ev("coordinator", "acme", "orders-mcp", "create_order");
+        let mut synthetic_self_loop = mgr1
+            .verify_envelope_token(&root1.token, BASE_NOW_NS + 5)
+            .expect("verify root1");
+        synthetic_self_loop.chain = vec!["coordinator".to_string(), "coordinator".to_string()];
+        synthetic_self_loop.chain_groups = vec!["acme".to_string(), "acme".to_string()];
+        synthetic_self_loop.hop_count = 2;
+        let self_loop_ctx = DboxDelegationCtx {
+            origin: "coordinator".to_string(),
+            chain: vec!["coordinator".to_string(), "coordinator".to_string()],
+            hop_count: 2,
+            scopes: vec![scope.to_string()],
+            clearance: Vec::new(),
+            task_id: "task-self-loop".to_string(),
+            in_scope: true,
+        };
+        let (nt_ok, denied_up) = mgr1.evaluate_cedar_nt(
+            &synthetic_self_loop,
+            "coordinator",
+            "acme",
+            &ev_coord,
+            &self_loop_ctx,
+            false,
+            true,
+            &|_| false,
+            &default_upstream_dbox,
+            &|ev, _, _| ev,
+            BASE_NOW_NS + 5,
+        );
+        assert!(
+            !nt_ok && denied_up == Some(("coordinator".to_string(), "acme".to_string())),
+            "true self-loop chain [coordinator, coordinator] must be denied in evaluate_cedar_nt"
+        );
+
+        // Case 2: Coordinator lacks `agent:handoff` permit -> denied.
+        let policy_no_handoff = r#"
+@id("allow_specialist_mcp")
+permit (
+    principal == Box::Agent::"specialist",
+    action == Box::Action::"mcp:call",
+    resource
+);
+"#;
+        let cfg2 = DelegationConfig::with_key("k1", KEY_V1.to_vec());
+        let (mgr2, _batch2, _log2) = make_manager(cfg2, policy_no_handoff);
+        let mut req2 = root_request("task-no-handoff", "coordinator", "acme", vec![scope]);
+        req2.origin = "coordinator".to_string();
+        req2.origin_group = Some("acme".to_string());
+        let root2 = mgr2.issue_root(req2, BASE_NOW_NS).expect("issue root2");
+        let child2 = DelegationToken::decode(&root2.token)
+            .unwrap()
+            .attenuate(DelegationCaveat {
+                to_agent: "specialist".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![scope.to_string()],
+                expires_at_ns: root2.expires_at_ns - 10,
+                redelegate: false,
+                cross_group_allowed: false,
+            })
+            .unwrap()
+            .encode()
+            .unwrap();
+        let ev_spec = mcp_call_ev("specialist", "acme", "orders-mcp", "create_order");
+        let no_handoff_out = mgr2
+            .evaluate_request(
+                "specialist",
+                "acme",
+                dbox_proto::ACTION_MCP_CALL,
+                &ev_spec,
+                Some(&child2),
+                None,
+                &|_| false,
+                &default_upstream_dbox,
+                BASE_NOW_NS + 5,
+            )
+            .expect("evaluate missing handoff permit");
+        assert!(
+            !no_handoff_out.chain_policies_ok && no_handoff_out.deny_reason.is_some(),
+            "missing agent:handoff permit on coordinator must be denied"
+        );
+
+        // Case 3: Coordinator has `agent:handoff` permit, but explicit `forbid` on `mcp:call` -> denied.
+        let policy_with_forbid = r#"
+@id("allow_specialist_mcp")
+permit (
+    principal == Box::Agent::"specialist",
+    action == Box::Action::"mcp:call",
+    resource
+);
+
+@id("allow_coordinator_handoff_to_specialist")
+permit (
+    principal == Box::Agent::"coordinator",
+    action == Box::Action::"agent:handoff",
+    resource
+)
+when {
+    context.input.to_agent == "specialist"
+};
+
+@id("forbid_coordinator_mcp")
+forbid (
+    principal == Box::Agent::"coordinator",
+    action == Box::Action::"mcp:call",
+    resource
+);
+"#;
+        let cfg3 = DelegationConfig::with_key("k1", KEY_V1.to_vec());
+        let (mgr3, _batch3, _log3) = make_manager(cfg3, policy_with_forbid);
+        let mut req3 = root_request("task-forbid-coord", "coordinator", "acme", vec![scope]);
+        req3.origin = "coordinator".to_string();
+        req3.origin_group = Some("acme".to_string());
+        let root3 = mgr3.issue_root(req3, BASE_NOW_NS).expect("issue root3");
+        let child3 = DelegationToken::decode(&root3.token)
+            .unwrap()
+            .attenuate(DelegationCaveat {
+                to_agent: "specialist".to_string(),
+                to_group: "acme".to_string(),
+                scopes: vec![scope.to_string()],
+                expires_at_ns: root3.expires_at_ns - 10,
+                redelegate: false,
+                cross_group_allowed: false,
+            })
+            .unwrap()
+            .encode()
+            .unwrap();
+        let forbid_out = mgr3
+            .evaluate_request(
+                "specialist",
+                "acme",
+                dbox_proto::ACTION_MCP_CALL,
+                &ev_spec,
+                Some(&child3),
+                None,
+                &|_| false,
+                &default_upstream_dbox,
+                BASE_NOW_NS + 5,
+            )
+            .expect("evaluate explicit forbid on coordinator");
+        assert!(
+            !forbid_out.chain_policies_ok && forbid_out.deny_reason.is_some(),
+            "explicit forbid on upstream coordinator must override workflow handoff"
         );
     }
 }

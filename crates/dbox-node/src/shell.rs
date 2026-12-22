@@ -922,7 +922,12 @@ fn probe_nlink(_host_path: &Path) -> Option<u64> {
 
 #[cfg(all(
     target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64")
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
 ))]
 const UNIX_O_NOFOLLOW: i32 = 0o100000;
 
@@ -954,7 +959,10 @@ fn probe_file_content_sha256(host_path: &Path) -> Option<String> {
     probe_file_content_sha256_with_follow(host_path, true)
 }
 
-fn probe_file_content_sha256_with_follow(host_path: &Path, follow_symlinks: bool) -> Option<String> {
+fn probe_file_content_sha256_with_follow(
+    host_path: &Path,
+    follow_symlinks: bool,
+) -> Option<String> {
     const STREAM_BUF_BYTES: usize = 8 * 1024;
     let meta = if follow_symlinks {
         std::fs::metadata(host_path).ok()?

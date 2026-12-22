@@ -45,6 +45,10 @@ pub(crate) const META_ADMITTED_DELETES: &str = "dbox.admitted.deletes";
 pub(crate) const META_REGISTRY: &str = "dbox.registry.v1";
 /// Durable log metadata key storing persisted file completion records and cursor.
 pub(crate) const META_COMPLETIONS: &str = "dbox.completions.v1";
+/// Durable log metadata key storing registered per-tool MCP server Cedar schema fragments.
+pub(crate) const META_MCP_SCHEMAS: &str = "dbox.mcp.schemas.v1";
+/// Durable log metadata key storing per-group scoped allowlist rules.
+pub(crate) const META_SCOPED_SETS: &str = "dbox.scoped_sets.v1";
 
 const DEFAULT_AUDIT_LIMIT: usize = 50;
 const MAX_AUDIT_LIMIT: usize = 500;
@@ -172,6 +176,7 @@ enum LogCmd {
         u64,
         Option<u64>,
         i64,
+        Option<Vec<u8>>,
         Option<Vec<u8>>,
         Option<Vec<u8>>,
         Option<Vec<u8>>,
@@ -471,7 +476,14 @@ impl BatchLog {
         history_bytes: Option<Vec<u8>>,
         documents_bytes: Option<Vec<u8>>,
     ) -> Result<(), String> {
-        self.set_bundle(source, generation, last_ts_ns, history_bytes, documents_bytes, None)
+        self.set_bundle(
+            source,
+            generation,
+            last_ts_ns,
+            history_bytes,
+            documents_bytes,
+            None,
+        )
     }
 
     /// Atomically persists a unified Security Model Bundle `(source, generation, last_ts_ns,
@@ -516,6 +528,32 @@ impl BatchLog {
         documents_bytes: Option<Vec<u8>>,
         registry_bytes: Option<Vec<u8>>,
     ) -> Result<(), BundleCommitError> {
+        self.set_bundle_cas_with_schemas(
+            source,
+            generation,
+            expected_generation,
+            last_ts_ns,
+            history_bytes,
+            documents_bytes,
+            registry_bytes,
+            None,
+        )
+    }
+
+    /// Atomically persists a unified Security Model Bundle including optional `META_MCP_SCHEMAS`
+    /// inside the serialized `LogWriter` `redb` transaction with an optional generation CAS check.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_bundle_cas_with_schemas(
+        &self,
+        source: impl Into<String>,
+        generation: u64,
+        expected_generation: Option<u64>,
+        last_ts_ns: i64,
+        history_bytes: Option<Vec<u8>>,
+        documents_bytes: Option<Vec<u8>>,
+        registry_bytes: Option<Vec<u8>>,
+        mcp_schemas_bytes: Option<Vec<u8>>,
+    ) -> Result<(), BundleCommitError> {
         let (tx, rx) = mpsc::channel();
         {
             let guard = lock(&self.inner.tx);
@@ -530,6 +568,7 @@ impl BatchLog {
                     history_bytes,
                     documents_bytes,
                     registry_bytes,
+                    mcp_schemas_bytes,
                     tx,
                 ))
                 .map_err(|_| BundleCommitError::Storage("log writer stopped".into()))?;
@@ -740,6 +779,7 @@ impl LogWriter {
                     history_bytes,
                     documents_bytes,
                     registry_bytes,
+                    mcp_schemas_bytes,
                     tx,
                 ) => {
                     let ts = ts.max(self.high_water);
@@ -752,6 +792,7 @@ impl LogWriter {
                         history_bytes.as_deref(),
                         documents_bytes.as_deref(),
                         registry_bytes.as_deref(),
+                        mcp_schemas_bytes.as_deref(),
                     );
                     match &result {
                         Ok(()) => {
@@ -1528,6 +1569,10 @@ pub(crate) struct RecoveredState {
     pub(crate) registry: Option<Vec<u8>>,
     /// Persisted file completion records read independently of event retention.
     pub(crate) completions: Option<Vec<u8>>,
+    /// Persisted per-tool MCP server Cedar schema fragments read independently of event retention.
+    pub(crate) mcp_schemas: Option<Vec<u8>>,
+    /// Persisted per-group scoped allowlist rules read independently of event retention.
+    pub(crate) scoped_sets: Option<Vec<u8>>,
 }
 
 fn read_meta_be8(log: &DurableLog, key: &str) -> Result<Option<[u8; 8]>, String> {
@@ -2093,6 +2138,12 @@ pub(crate) fn recover_from_log_at(
     let completions = log
         .get_meta(META_COMPLETIONS)
         .map_err(|err| format!("failed to read `{META_COMPLETIONS}` metadata: {err}"))?;
+    let mcp_schemas = log
+        .get_meta(META_MCP_SCHEMAS)
+        .map_err(|err| format!("failed to read `{META_MCP_SCHEMAS}` metadata: {err}"))?;
+    let scoped_sets = log
+        .get_meta(META_SCOPED_SETS)
+        .map_err(|err| format!("failed to read `{META_SCOPED_SETS}` metadata: {err}"))?;
     let mut max_ts_ns = committed_last_ts_ns.unwrap_or(0);
 
     let cutoff = now_ns.saturating_sub(config.retention_ns.max(0));
@@ -2185,6 +2236,8 @@ pub(crate) fn recover_from_log_at(
         resource_groups,
         registry,
         completions,
+        mcp_schemas,
+        scoped_sets,
     })
 }
 
@@ -2207,6 +2260,7 @@ fn persist_policy_meta(
         history_bytes,
         documents_bytes,
         registry_bytes,
+        None,
     )
     .map_err(|err| match err {
         BundleCommitError::GenerationConflict { expected, actual } => {
@@ -2226,6 +2280,7 @@ fn persist_policy_meta_cas(
     history_bytes: Option<&[u8]>,
     documents_bytes: Option<&[u8]>,
     registry_bytes: Option<&[u8]>,
+    mcp_schemas_bytes: Option<&[u8]>,
 ) -> Result<(), BundleCommitError> {
     if let Some(expected) = expected_generation {
         let actual = read_meta_be8(log, META_POLICY_GENERATION)
@@ -2237,7 +2292,7 @@ fn persist_policy_meta_cas(
     }
     let generation_bytes = generation.to_be_bytes();
     let last_ts_bytes = last_ts_ns.to_be_bytes();
-    let mut writes = Vec::with_capacity(6);
+    let mut writes = Vec::with_capacity(7);
     writes.push(Write::Meta {
         key: META_POLICY_SOURCE,
         value: source.as_bytes(),
@@ -2268,9 +2323,15 @@ fn persist_policy_meta_cas(
             value: registry,
         });
     }
-    log.commit(&writes)
-        .map(|_| ())
-        .map_err(|err| BundleCommitError::Storage(format!("failed to commit policy metadata: {err}")))
+    if let Some(mcp_schemas) = mcp_schemas_bytes {
+        writes.push(Write::Meta {
+            key: META_MCP_SCHEMAS,
+            value: mcp_schemas,
+        });
+    }
+    log.commit(&writes).map(|_| ()).map_err(|err| {
+        BundleCommitError::Storage(format!("failed to commit policy metadata: {err}"))
+    })
 }
 
 /// Derives the sibling audit `redb` path from the main PDP `db_path`.

@@ -279,8 +279,7 @@ impl FileCompletionStore {
         let mut next = read_lock(&self.state).clone();
         let mut indices = Vec::new();
         for (idx, rec) in next.records.iter().enumerate() {
-            if rec.workspace_id != workspace_id
-                || rec.review_status == FileReviewStatus::Superseded
+            if rec.workspace_id != workspace_id || rec.review_status == FileReviewStatus::Superseded
             {
                 continue;
             }
@@ -364,9 +363,8 @@ impl FileCompletionStore {
             rec.object_version = new_object_version;
             rec.effective_conf = new_label.conf.iter().cloned().collect();
             rec.effective_integ = new_label.integ.iter().cloned().collect();
-            rec.effective_conf_classes = project_label_classes(&new_label.conf)
-                .into_iter()
-                .collect();
+            rec.effective_conf_classes =
+                project_label_classes(&new_label.conf).into_iter().collect();
             rec.effective_integ_classes = project_label_classes(&new_label.integ)
                 .into_iter()
                 .collect();

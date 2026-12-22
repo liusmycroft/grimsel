@@ -62,8 +62,7 @@ fn longest_prefix_mapping_and_boundary_safety() {
     assert_eq!(snap_main.bytes, b"main content");
     assert_eq!(snap_main.sha256, sha256_hex(b"main content"));
 
-    let snap_special =
-        read_sandbox_snapshot(&cfg.watch, "/workspace/outbox/special/b.md").unwrap();
+    let snap_special = read_sandbox_snapshot(&cfg.watch, "/workspace/outbox/special/b.md").unwrap();
     assert_eq!(snap_special.bytes, b"special content");
 
     // Prefix sibling `/workspace/outbox2` must NOT match `/workspace/outbox`.
@@ -91,8 +90,8 @@ fn rejects_path_traversal_and_non_normalized_paths() {
         r"/workspace/outbox\..\outside.txt",
     ];
     for bad in bad_paths {
-        let err = read_sandbox_snapshot(&cfg.watch, bad)
-            .expect_err(&format!("must reject path '{bad}'"));
+        let err =
+            read_sandbox_snapshot(&cfg.watch, bad).expect_err(&format!("must reject path '{bad}'"));
         assert!(
             matches!(err, RedactorError::FileRejected(_)),
             "expected FileRejected for '{bad}', got {err:?}"
@@ -175,12 +174,7 @@ fn rejects_fifo_named_pipe_and_unix_socket_without_blocking() {
     let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
     // SAFETY: c_fifo is a valid NUL-terminated path for mkfifo.
     let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
-    assert_eq!(
-        rc,
-        0,
-        "mkfifo failed: {}",
-        std::io::Error::last_os_error()
-    );
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
 
     // Also create a Unix domain socket inside host_dir.
     let sock_path = main_dir.join("control.sock");
@@ -237,9 +231,11 @@ fn enforces_max_file_bytes_limit_and_sha256_verification() {
     assert_eq!(exact.bytes.len(), 64);
     verify_sha256(&exact.sha256, &exact.sha256.to_uppercase()).unwrap();
 
-    let mismatch = verify_sha256(&exact.sha256, &"0".repeat(64))
-        .expect_err("wrong sha256 must fail closed");
-    assert!(matches!(mismatch, RedactorError::FileRejected(ref m) if m == "content sha256 mismatch"));
+    let mismatch =
+        verify_sha256(&exact.sha256, &"0".repeat(64)).expect_err("wrong sha256 must fail closed");
+    assert!(
+        matches!(mismatch, RedactorError::FileRejected(ref m) if m == "content sha256 mismatch")
+    );
 
     let oversize = read_sandbox_snapshot(&cfg.watch, "/workspace/outbox/oversized.txt")
         .expect_err("file > max_file_bytes must fail closed");

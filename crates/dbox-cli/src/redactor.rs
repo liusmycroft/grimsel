@@ -18,9 +18,9 @@ fn build_runtime() -> Result<tokio::runtime::Runtime> {
 fn map_redactor_err(err: dbox_redactor::RedactorError) -> CliError {
     match err {
         dbox_redactor::RedactorError::Config(msg) => CliError::Validation(msg),
-        dbox_redactor::RedactorError::MissingAgentKey(var) => {
-            CliError::Validation(format!("missing or empty agent key in environment variable '{var}'"))
-        }
+        dbox_redactor::RedactorError::MissingAgentKey(var) => CliError::Validation(format!(
+            "missing or empty agent key in environment variable '{var}'"
+        )),
         dbox_redactor::RedactorError::FileRejected(msg) => CliError::Validation(msg),
         dbox_redactor::RedactorError::HttpTransport(msg) => CliError::Http(msg),
         dbox_redactor::RedactorError::HttpStatus { status, message } => {
@@ -140,7 +140,10 @@ pub fn format_redactor_status(status: &DaemonStatus, json: bool) -> Result<Strin
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "<in-memory>".to_string())
     ));
-    out.push_str(&format!("last_completion:   {}\n", status.last_completion_id));
+    out.push_str(&format!(
+        "last_completion:   {}\n",
+        status.last_completion_id
+    ));
     out.push_str(&format!(
         "processed_cached:  {}\n",
         status.processed_versions_count

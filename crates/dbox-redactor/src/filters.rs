@@ -256,10 +256,7 @@ impl FilterPipeline {
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
-        let normalized = collapsed
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let normalized = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
         truncate_chars(&normalized, MAX_SCRUBBED_REASON_CHARS)
     }
 
@@ -318,7 +315,8 @@ impl FilterPipeline {
             let finding = self.run_script_filter(script, bytes, ctx).await?;
             let passed = finding.passed;
             if !passed && first_rejection.is_none() {
-                first_rejection = Some(format!("script:{}: {}", finding.filter_id, finding.message));
+                first_rejection =
+                    Some(format!("script:{}: {}", finding.filter_id, finding.message));
             }
             findings.push(finding);
             if !passed && mode == EvaluateMode::FailFast {
@@ -368,7 +366,10 @@ impl FilterPipeline {
         cmd.env("GRIMSEL_REVIEW_PATH", &ctx.path);
         cmd.env("GRIMSEL_REVIEW_WORKSPACE", &ctx.workspace_id);
         cmd.env("GRIMSEL_REVIEW_OBJECT_REF", &ctx.object_ref);
-        cmd.env("GRIMSEL_REVIEW_OBJECT_VERSION", ctx.object_version.to_string());
+        cmd.env(
+            "GRIMSEL_REVIEW_OBJECT_VERSION",
+            ctx.object_version.to_string(),
+        );
         cmd.env("GRIMSEL_REVIEW_SHA256", &ctx.content_sha256);
 
         cmd.stdin(if script.pass_stdin {
@@ -450,12 +451,12 @@ impl FilterPipeline {
                 Err(abort) => Ok::<_, io::Error>(Err(abort)),
                 Ok(wait_res) => {
                     let status = wait_res?;
-                    let stdout_res = stdout_task
-                        .await
-                        .map_err(|err| io::Error::other(format!("stdout reader join error: {err}")))??;
-                    let stderr_res = stderr_task
-                        .await
-                        .map_err(|err| io::Error::other(format!("stderr reader join error: {err}")))??;
+                    let stdout_res = stdout_task.await.map_err(|err| {
+                        io::Error::other(format!("stdout reader join error: {err}"))
+                    })??;
+                    let stderr_res = stderr_task.await.map_err(|err| {
+                        io::Error::other(format!("stderr reader join error: {err}"))
+                    })??;
                     if let Some(handle) = stdin_task {
                         let _ = handle.await;
                     }
@@ -675,10 +676,7 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-fn extract_structured_json_reason(
-    stdout: &[u8],
-    scrub: impl Fn(&str) -> String,
-) -> Option<String> {
+fn extract_structured_json_reason(stdout: &[u8], scrub: impl Fn(&str) -> String) -> Option<String> {
     let parsed: ScriptJsonDecision = serde_json::from_slice(stdout).ok()?;
     if parsed.allow {
         return None;

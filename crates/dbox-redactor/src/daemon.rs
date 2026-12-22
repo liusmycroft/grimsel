@@ -199,10 +199,7 @@ impl RedactorDaemon {
     /// On startup, `event: lagged`, or SSE disconnect/EOF, the daemon backfills via
     /// `GET /v1/operations/completions` from its durable cursor before reconnecting SSE,
     /// ensuring zero missed completions.
-    pub async fn run(
-        &mut self,
-        mut shutdown: watch::Receiver<bool>,
-    ) -> Result<(), RedactorError> {
+    pub async fn run(&mut self, mut shutdown: watch::Receiver<bool>) -> Result<(), RedactorError> {
         let backoff = Duration::from_millis(self.config.server.reconnect_backoff_ms);
         let poll_interval = Duration::from_secs(self.config.server.poll_interval_secs);
 

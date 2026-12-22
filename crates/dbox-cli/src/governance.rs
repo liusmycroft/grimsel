@@ -173,11 +173,7 @@ fn require_non_empty_id(kind: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn build_endpoint_url(
-    base_url: &str,
-    segments: &[&str],
-    query: &[(&str, &str)],
-) -> Result<String> {
+fn build_endpoint_url(base_url: &str, segments: &[&str], query: &[(&str, &str)]) -> Result<String> {
     let mut url = Url::parse(base_url)
         .map_err(|err| CliError::Validation(format!("invalid PDP URL '{base_url}': {err}")))?;
     {
@@ -549,10 +545,7 @@ enum AuthHintKind {
     AdminOrAgent,
 }
 
-fn decode_response<T: for<'de> Deserialize<'de>>(
-    resp: HttpResponse,
-    has_token: bool,
-) -> Result<T> {
+fn decode_response<T: for<'de> Deserialize<'de>>(resp: HttpResponse, has_token: bool) -> Result<T> {
     decode_response_with_hint(resp, has_token, AuthHintKind::AdminOnly)
 }
 
@@ -787,7 +780,11 @@ pub fn policy_bundle(
 ) -> Result<GetPoliciesResponse> {
     let url = build_endpoint_url(&target.base_url, &["v1", "policies"], &[])?;
     let resp = client.get(&url, target.bearer())?;
-    decode_response_with_hint(resp, target.admin_token.is_some(), AuthHintKind::AdminOrAgent)
+    decode_response_with_hint(
+        resp,
+        target.admin_token.is_some(),
+        AuthHintKind::AdminOrAgent,
+    )
 }
 
 pub fn policy_history(
@@ -796,7 +793,11 @@ pub fn policy_history(
 ) -> Result<PolicyHistoryResponse> {
     let url = build_endpoint_url(&target.base_url, &["v1", "policies", "history"], &[])?;
     let resp = client.get(&url, target.bearer())?;
-    decode_response_with_hint(resp, target.admin_token.is_some(), AuthHintKind::AdminOrAgent)
+    decode_response_with_hint(
+        resp,
+        target.admin_token.is_some(),
+        AuthHintKind::AdminOrAgent,
+    )
 }
 
 pub fn policy_history_version(
@@ -805,9 +806,17 @@ pub fn policy_history_version(
     generation: u64,
 ) -> Result<PolicyHistoryVersionResponse> {
     let gen_str = generation.to_string();
-    let url = build_endpoint_url(&target.base_url, &["v1", "policies", "history", &gen_str], &[])?;
+    let url = build_endpoint_url(
+        &target.base_url,
+        &["v1", "policies", "history", &gen_str],
+        &[],
+    )?;
     let resp = client.get(&url, target.bearer())?;
-    decode_response_with_hint(resp, target.admin_token.is_some(), AuthHintKind::AdminOrAgent)
+    decode_response_with_hint(
+        resp,
+        target.admin_token.is_some(),
+        AuthHintKind::AdminOrAgent,
+    )
 }
 
 pub fn policy_rollback(
@@ -831,10 +840,7 @@ pub fn policy_rollback(
 // Role API operations
 // ---------------------------------------------------------------------------
 
-pub fn role_list(
-    client: &dyn HttpClient,
-    target: &GovernanceTarget,
-) -> Result<ListRolesResponse> {
+pub fn role_list(client: &dyn HttpClient, target: &GovernanceTarget) -> Result<ListRolesResponse> {
     let url = build_endpoint_url(&target.base_url, &["v1", "roles"], &[])?;
     let resp = client.get(&url, target.bearer())?;
     decode_response(resp, target.admin_token.is_some())
@@ -941,15 +947,14 @@ pub fn load_resource_group_file(path: &Path) -> Result<UpsertResourceGroupReques
                 path.display()
             ))
         }),
-        _ => serde_json::from_str::<UpsertResourceGroupRequest>(&raw)
-            .or_else(|json_err| {
-                toml::from_str::<UpsertResourceGroupRequest>(&raw).map_err(|toml_err| {
-                    CliError::Validation(format!(
-                        "failed to parse '{}' as JSON ({json_err}) or TOML ({toml_err})",
-                        path.display()
-                    ))
-                })
-            }),
+        _ => serde_json::from_str::<UpsertResourceGroupRequest>(&raw).or_else(|json_err| {
+            toml::from_str::<UpsertResourceGroupRequest>(&raw).map_err(|toml_err| {
+                CliError::Validation(format!(
+                    "failed to parse '{}' as JSON ({json_err}) or TOML ({toml_err})",
+                    path.display()
+                ))
+            })
+        }),
     }
 }
 
@@ -1134,10 +1139,16 @@ fn load_struct_from_file<T: for<'de> Deserialize<'de>>(path: &Path, label: &str)
         .map(str::to_ascii_lowercase);
     match ext.as_deref() {
         Some("toml") => toml::from_str::<T>(&raw).map_err(|err| {
-            CliError::Validation(format!("invalid TOML {label} in '{}': {err}", path.display()))
+            CliError::Validation(format!(
+                "invalid TOML {label} in '{}': {err}",
+                path.display()
+            ))
         }),
         Some("json") => serde_json::from_str::<T>(&raw).map_err(|err| {
-            CliError::Validation(format!("invalid JSON {label} in '{}': {err}", path.display()))
+            CliError::Validation(format!(
+                "invalid JSON {label} in '{}': {err}",
+                path.display()
+            ))
         }),
         _ => serde_json::from_str::<T>(&raw).or_else(|json_err| {
             toml::from_str::<T>(&raw).map_err(|toml_err| {
@@ -1462,6 +1473,7 @@ pub fn delegate_issue(
         origin: opts.origin.clone(),
         origin_group: opts.origin_group.clone(),
         task_id: opts.task_id.clone(),
+        parent_task_id: None,
         to_agent: opts.to_agent.clone(),
         to_group: opts.to_group.clone(),
         scopes: opts.scopes.clone(),
@@ -1618,7 +1630,11 @@ pub fn completions_list(
         &query,
     )?;
     let resp = client.get(&url, target.bearer())?;
-    decode_response_with_hint(resp, target.admin_token.is_some(), AuthHintKind::AdminOrAgent)
+    decode_response_with_hint(
+        resp,
+        target.admin_token.is_some(),
+        AuthHintKind::AdminOrAgent,
+    )
 }
 
 pub fn completion_patch_status(
@@ -1641,7 +1657,11 @@ pub fn completion_patch_status(
         &[],
     )?;
     let resp = client.patch_json(&url, &body, target.bearer())?;
-    decode_response_with_hint(resp, target.admin_token.is_some(), AuthHintKind::AdminOrAgent)
+    decode_response_with_hint(
+        resp,
+        target.admin_token.is_some(),
+        AuthHintKind::AdminOrAgent,
+    )
 }
 
 pub fn operation_trace(
@@ -1652,7 +1672,11 @@ pub fn operation_trace(
     require_non_empty_id("request ID", request_id)?;
     let url = build_endpoint_url(&target.base_url, &["v1", "operations", request_id], &[])?;
     let resp = client.get(&url, target.bearer())?;
-    decode_response_with_hint(resp, target.admin_token.is_some(), AuthHintKind::AdminOrAgent)
+    decode_response_with_hint(
+        resp,
+        target.admin_token.is_some(),
+        AuthHintKind::AdminOrAgent,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1749,7 +1773,11 @@ pub fn format_policy_detail(doc: &PolicyDocumentDetail, json: bool) -> Result<St
     Ok(out)
 }
 
-pub fn format_policy_put(resp: &PutPolicyDocumentResponse, verb: &str, json: bool) -> Result<String> {
+pub fn format_policy_put(
+    resp: &PutPolicyDocumentResponse,
+    verb: &str,
+    json: bool,
+) -> Result<String> {
     if json {
         return format_json(resp);
     }
@@ -1942,10 +1970,7 @@ pub fn format_role_list(resp: &ListRolesResponse, json: bool) -> Result<String> 
                 out.push_str(&format!("  parents=[{}]", role.parent_roles.join(", ")));
             }
             if !role.assigned_agents.is_empty() {
-                out.push_str(&format!(
-                    "  agents=[{}]",
-                    role.assigned_agents.join(", ")
-                ));
+                out.push_str(&format!("  agents=[{}]", role.assigned_agents.join(", ")));
             }
             if !role.description.is_empty() {
                 out.push_str(&format!("  — {}", role.description));
@@ -2095,7 +2120,11 @@ pub fn format_resource_delete(resp: &DeleteResourceGroupResponse, json: bool) ->
     ))
 }
 
-pub fn format_registry_get(resp: &GetRegistryResponse, raw_toml: bool, json: bool) -> Result<String> {
+pub fn format_registry_get(
+    resp: &GetRegistryResponse,
+    raw_toml: bool,
+    json: bool,
+) -> Result<String> {
     if json {
         return format_json(resp);
     }
@@ -2199,7 +2228,10 @@ pub fn format_registry_agents(agents: &[AgentRegistryEntry], json: bool) -> Resu
     Ok(out)
 }
 
-pub fn format_registry_resources(resources: &[ResourceRegistryEntry], json: bool) -> Result<String> {
+pub fn format_registry_resources(
+    resources: &[ResourceRegistryEntry],
+    json: bool,
+) -> Result<String> {
     if json {
         return format_json(&resources);
     }
@@ -2339,7 +2371,10 @@ pub fn format_key_create(resp: &CreateKeyResponse, json: bool) -> Result<String>
     out.push_str(&format!("  Agent ID:           {}\n", resp.agent_id));
     out.push_str(&format!("  Workspace:          {}\n", resp.workspace_id));
     if !resp.roles.is_empty() {
-        out.push_str(&format!("  Roles:              [{}]\n", resp.roles.join(", ")));
+        out.push_str(&format!(
+            "  Roles:              [{}]\n",
+            resp.roles.join(", ")
+        ));
     }
     out.push_str(&format!(
         "  Require delegation: {}\n",
@@ -2751,8 +2786,8 @@ mod tests {
         assert_eq!(url, "http://localhost:7070");
 
         // Invalid scheme is rejected
-        let err = resolve_pdp_url_with_env(Some("ftp://example.com"), &layout, |_| None)
-            .unwrap_err();
+        let err =
+            resolve_pdp_url_with_env(Some("ftp://example.com"), &layout, |_| None).unwrap_err();
         assert!(matches!(err, CliError::Validation(_)));
     }
 
@@ -3010,7 +3045,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(del_resp.deleted_id, "10-role-coder");
-        assert!(format_policy_delete(&del_resp, false).unwrap().contains("Deleted policy document"));
+        assert!(
+            format_policy_delete(&del_resp, false)
+                .unwrap()
+                .contains("Deleted policy document")
+        );
 
         // validate (POST) with replay diff
         client.on(
@@ -3085,12 +3124,20 @@ mod tests {
         );
         let bundle = policy_bundle(&client, &target).unwrap();
         assert_eq!(bundle.generation, 7);
-        assert!(format_policy_bundle(&bundle, false).unwrap().contains("compiled bundle"));
+        assert!(
+            format_policy_bundle(&bundle, false)
+                .unwrap()
+                .contains("compiled bundle")
+        );
 
         // Inspect recorded HTTP calls, URLs, methods, and request bodies
         let calls = client.calls();
         assert_eq!(calls.len(), 8);
-        assert!(calls.iter().all(|c| c.bearer.as_deref() == Some("adm-secret")));
+        assert!(
+            calls
+                .iter()
+                .all(|c| c.bearer.as_deref() == Some("adm-secret"))
+        );
         assert_eq!(calls[0].url, "http://127.0.0.1:8080/v1/policies/documents");
         assert_eq!(
             calls[1].url,
@@ -3110,7 +3157,10 @@ mod tests {
         assert_eq!(put_body["expected_generation"], 4);
         assert_eq!(put_body["bindings"]["roles"], json!(["coder"]));
         assert_eq!(put_body["bindings"]["workspaces"], json!(["pay-service"]));
-        assert_eq!(put_body["bindings"]["resource_tags"], json!(["res:migrations"]));
+        assert_eq!(
+            put_body["bindings"]["resource_tags"],
+            json!(["res:migrations"])
+        );
 
         let enable_call = &calls[3];
         assert_eq!(enable_call.method, "PATCH");
@@ -3222,7 +3272,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(saved.role_id, "coder");
-        assert!(format_role_summary(&saved, false).unwrap().contains("parents: reviewer"));
+        assert!(
+            format_role_summary(&saved, false)
+                .unwrap()
+                .contains("parents: reviewer")
+        );
 
         client.on(
             "PUT",
@@ -3318,9 +3372,15 @@ mod tests {
         assert_eq!(deleted.detached_bindings, 1);
 
         let calls = client.calls();
-        assert_eq!(calls[1].body.as_ref().unwrap()["parent_roles"], json!(["reviewer"]));
+        assert_eq!(
+            calls[1].body.as_ref().unwrap()["parent_roles"],
+            json!(["reviewer"])
+        );
         assert_eq!(calls[2].body.as_ref().unwrap()["group_id"], "prod-service");
-        assert_eq!(calls[2].body.as_ref().unwrap()["roles"], json!(["reviewer"]));
+        assert_eq!(
+            calls[2].body.as_ref().unwrap()["roles"],
+            json!(["reviewer"])
+        );
         assert_eq!(calls[3].body.as_ref().unwrap()["roles"], json!([]));
     }
 
@@ -3384,7 +3444,11 @@ tool_pattern = "delete_*"
         );
         let g1 = resource_put(&client, &target, "prod-migrations", &json_file).unwrap();
         assert_eq!(g1.id, "prod-migrations");
-        assert!(format_resource_group(&g1, false).unwrap().contains("fs_path pattern=/workspace/migrations/*"));
+        assert!(
+            format_resource_group(&g1, false)
+                .unwrap()
+                .contains("fs_path pattern=/workspace/migrations/*")
+        );
 
         client.on(
             "PUT",
@@ -3403,7 +3467,11 @@ tool_pattern = "delete_*"
         );
         let g2 = resource_put(&client, &target, "restricted-mcp", &toml_file).unwrap();
         assert_eq!(g2.id, "restricted-mcp");
-        assert!(format_resource_group(&g2, false).unwrap().contains("tool=delete_*"));
+        assert!(
+            format_resource_group(&g2, false)
+                .unwrap()
+                .contains("tool=delete_*")
+        );
 
         client.on(
             "GET",
@@ -3413,7 +3481,11 @@ tool_pattern = "delete_*"
         );
         let listed = resource_list(&client, &target).unwrap();
         assert_eq!(listed.groups.len(), 2);
-        assert!(format_resource_list(&listed, false).unwrap().contains("prod-migrations"));
+        assert!(
+            format_resource_list(&listed, false)
+                .unwrap()
+                .contains("prod-migrations")
+        );
 
         client.on(
             "GET",
@@ -3439,11 +3511,21 @@ tool_pattern = "delete_*"
         );
         let deleted = resource_delete(&client, &target, "prod-migrations").unwrap();
         assert!(deleted.deleted);
-        assert!(format_resource_delete(&deleted, false).unwrap().contains("prod-migrations"));
+        assert!(
+            format_resource_delete(&deleted, false)
+                .unwrap()
+                .contains("prod-migrations")
+        );
 
         let calls = client.calls();
-        assert_eq!(calls[1].body.as_ref().unwrap()["matchers"][0]["kind"], "mcp_server");
-        assert_eq!(calls[1].body.as_ref().unwrap()["matchers"][0]["tool_pattern"], "delete_*");
+        assert_eq!(
+            calls[1].body.as_ref().unwrap()["matchers"][0]["kind"],
+            "mcp_server"
+        );
+        assert_eq!(
+            calls[1].body.as_ref().unwrap()["matchers"][0]["tool_pattern"],
+            "delete_*"
+        );
     }
 
     #[test]
@@ -3502,15 +3584,20 @@ tool_pattern = "delete_*"
         assert!(err.to_string().contains("bad -> coder -> bad"));
 
         // Non-JSON 500 error still surfaces status + body snippet
-        client.on_raw("GET", "http://127.0.0.1:8080/v1/policies", 500, "internal panic");
+        client.on_raw(
+            "GET",
+            "http://127.0.0.1:8080/v1/policies",
+            500,
+            "internal panic",
+        );
         let err = policy_bundle(&client, &test_target()).unwrap_err();
         assert!(err.to_string().contains("HTTP 500: internal panic"));
     }
 
     #[test]
     fn bundled_layered_policy_pack_has_unique_ids_and_valid_roles_toml() {
-        let policies_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../deploy/dbox-server/policies");
+        let policies_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/dbox-server/policies");
         let expected_dw_files = [
             "00-global-guardrails.dw",
             "10-role-coder.dw",
@@ -3550,17 +3637,24 @@ tool_pattern = "delete_*"
         }
 
         // Validate bundled unified two-block registry.toml
-        let registry_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../deploy/dbox-server/registry.toml");
+        let registry_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/dbox-server/registry.toml");
         let registry_raw = fs::read_to_string(&registry_path).unwrap();
         let registry_cfg: RegistryConfig = toml::from_str(&registry_raw)
             .expect("deploy/dbox-server/registry.toml must deserialize cleanly");
         assert!(registry_cfg.roles.contains_key("coder"));
-        assert!(registry_cfg
-            .agents
-            .iter()
-            .any(|a| a.roles.iter().any(|r| r == "env-redactor")));
-        assert!(registry_cfg.agents.iter().any(|a| a.id == "agent-deliverer-1"));
+        assert!(
+            registry_cfg
+                .agents
+                .iter()
+                .any(|a| a.roles.iter().any(|r| r == "env-redactor"))
+        );
+        assert!(
+            registry_cfg
+                .agents
+                .iter()
+                .any(|a| a.id == "agent-deliverer-1")
+        );
         assert!(registry_cfg.resources.iter().any(|r| r.id == "outbox"));
         assert!(registry_cfg.resources.iter().any(|r| r.id == "vault"));
 
@@ -3699,7 +3793,10 @@ url_path_pattern = "/v1/**"
             .iter()
             .find(|g| g.id == "prod-migrations")
             .unwrap();
-        assert_eq!(migrations.spec.matchers[0].pattern, "/workspace/migrations/**");
+        assert_eq!(
+            migrations.spec.matchers[0].pattern,
+            "/workspace/migrations/**"
+        );
         let internal_net = parsed
             .resource_groups
             .iter()
@@ -3852,8 +3949,16 @@ url_path_pattern = "/v1/**"
         let reg = registry_get(&client, &target).unwrap();
         assert_eq!(reg.generation, 4);
         assert_eq!(reg.registry.agents[0].id, "agent-a");
-        assert!(format_registry_get(&reg, true, false).unwrap().contains("[roles]"));
-        assert!(format_registry_get(&reg, false, false).unwrap().contains("Model: 111122223333"));
+        assert!(
+            format_registry_get(&reg, true, false)
+                .unwrap()
+                .contains("[roles]")
+        );
+        assert!(
+            format_registry_get(&reg, false, false)
+                .unwrap()
+                .contains("Model: 111122223333")
+        );
 
         let tmp = TempDir::new().unwrap();
         let reg_file = tmp.path().join("registry.toml");
@@ -3883,7 +3988,11 @@ url_path_pattern = "/v1/**"
         )
         .unwrap();
         assert_eq!(applied.generation, 5);
-        assert!(format_registry_put(&applied, "Applied", false).unwrap().contains("generation=5"));
+        assert!(
+            format_registry_put(&applied, "Applied", false)
+                .unwrap()
+                .contains("generation=5")
+        );
 
         // 2. Registry agent/resource/role CRUD + rollback
         client.on(
@@ -3894,7 +4003,11 @@ url_path_pattern = "/v1/**"
         );
         let agents = registry_agent_list(&client, &target).unwrap();
         assert_eq!(agents.len(), 1);
-        assert!(format_registry_agents(&agents, false).unwrap().contains("require_delegation=true"));
+        assert!(
+            format_registry_agents(&agents, false)
+                .unwrap()
+                .contains("require_delegation=true")
+        );
 
         client.on(
             "PUT",
@@ -3937,7 +4050,11 @@ url_path_pattern = "/v1/**"
         );
         let del_agent = registry_agent_delete(&client, &target, "agent-b").unwrap();
         assert!(del_agent.deleted);
-        assert!(format_registry_delete(&del_agent, "agent", false).unwrap().contains("agent-b"));
+        assert!(
+            format_registry_delete(&del_agent, "agent", false)
+                .unwrap()
+                .contains("agent-b")
+        );
 
         client.on(
             "GET",
@@ -3947,7 +4064,11 @@ url_path_pattern = "/v1/**"
         );
         let resources = registry_resource_list(&client, &target).unwrap();
         assert_eq!(resources[0].matchers, vec!["fs:/**/.env"]);
-        assert!(format_registry_resources(&resources, false).unwrap().contains("secret:env"));
+        assert!(
+            format_registry_resources(&resources, false)
+                .unwrap()
+                .contains("secret:env")
+        );
 
         client.on(
             "PUT",
@@ -3988,7 +4109,11 @@ url_path_pattern = "/v1/**"
                 "registry_hash": "ffff000011112222"
             }),
         );
-        assert!(registry_resource_delete(&client, &target, "shared-kv").unwrap().deleted);
+        assert!(
+            registry_resource_delete(&client, &target, "shared-kv")
+                .unwrap()
+                .deleted
+        );
 
         client.on(
             "GET",
@@ -4038,7 +4163,11 @@ url_path_pattern = "/v1/**"
             },
         )
         .unwrap();
-        assert!(format_registry_role_put(&saved_role, false).unwrap().contains("coder"));
+        assert!(
+            format_registry_role_put(&saved_role, false)
+                .unwrap()
+                .contains("coder")
+        );
 
         client.on(
             "DELETE",
@@ -4052,7 +4181,11 @@ url_path_pattern = "/v1/**"
                 "registry_hash": "1111222233334444"
             }),
         );
-        assert!(registry_role_delete(&client, &target, "coder").unwrap().deleted);
+        assert!(
+            registry_role_delete(&client, &target, "coder")
+                .unwrap()
+                .deleted
+        );
 
         client.on(
             "POST",
@@ -4082,7 +4215,11 @@ url_path_pattern = "/v1/**"
         )
         .unwrap();
         assert_eq!(rb.restored_from, 4);
-        assert!(format_registry_rollback(&rb, false).unwrap().contains("generation 4"));
+        assert!(
+            format_registry_rollback(&rb, false)
+                .unwrap()
+                .contains("generation 4")
+        );
 
         // 3. GET /v1/verification/bundle (using real dbox-server DocumentSpan field names)
         client.on(
@@ -4160,7 +4297,11 @@ url_path_pattern = "/v1/**"
         )
         .unwrap();
         assert_eq!(created_key.key_id, "key_01");
-        assert!(format_key_create(&created_key, false).unwrap().contains(dummy_agent_key));
+        assert!(
+            format_key_create(&created_key, false)
+                .unwrap()
+                .contains(dummy_agent_key)
+        );
 
         client.on(
             "GET",
@@ -4192,7 +4333,11 @@ url_path_pattern = "/v1/**"
         );
         let revoked = key_revoke(&client, &target, "key_01").unwrap();
         assert!(revoked.revoked);
-        assert!(format_key_revoke(&revoked, false).unwrap().contains("key_01"));
+        assert!(
+            format_key_revoke(&revoked, false)
+                .unwrap()
+                .contains("key_01")
+        );
 
         // 5. POST /v1/approvals
         client.on(
@@ -4228,7 +4373,11 @@ url_path_pattern = "/v1/**"
         )
         .unwrap();
         assert_eq!(effective_approval(&apr), "apr_signed_v2");
-        assert!(format_approval_issue(&apr, false).unwrap().contains("apr_signed_v2"));
+        assert!(
+            format_approval_issue(&apr, false)
+                .unwrap()
+                .contains("apr_signed_v2")
+        );
 
         // 6. /v1/operations/completions* & /v1/operations/{request_id}
         client.on(
@@ -4269,7 +4418,11 @@ url_path_pattern = "/v1/**"
         )
         .unwrap();
         assert_eq!(comps.completions.len(), 1);
-        assert!(format_completions_list(&comps, false).unwrap().contains("/workspace/outbox/report.txt"));
+        assert!(
+            format_completions_list(&comps, false)
+                .unwrap()
+                .contains("/workspace/outbox/report.txt")
+        );
 
         client.on(
             "PATCH",
@@ -4304,7 +4457,11 @@ url_path_pattern = "/v1/**"
         )
         .unwrap();
         assert_eq!(patched.review_status, FileReviewStatus::Rejected);
-        assert!(format_completion_record(&patched, false).unwrap().contains("detected secret"));
+        assert!(
+            format_completion_record(&patched, false)
+                .unwrap()
+                .contains("detected secret")
+        );
 
         client.on(
             "GET",
@@ -4338,7 +4495,11 @@ url_path_pattern = "/v1/**"
         );
         let trace = operation_trace(&client, &target, "req-7").unwrap();
         assert_eq!(trace.state, OperationLifecycleState::Settled);
-        assert!(format_operation_trace(&trace, false).unwrap().contains("Settled"));
+        assert!(
+            format_operation_trace(&trace, false)
+                .unwrap()
+                .contains("Settled")
+        );
     }
 
     #[test]
@@ -4499,7 +4660,11 @@ url_path_pattern = "/v1/**"
             },
         )
         .unwrap();
-        assert!(format_approval_redeem(&decl, false).unwrap().contains("declassification"));
+        assert!(
+            format_approval_redeem(&decl, false)
+                .unwrap()
+                .contains("declassification")
+        );
 
         client.on(
             "POST",
@@ -4535,12 +4700,19 @@ url_path_pattern = "/v1/**"
             },
         )
         .unwrap();
-        assert!(format_approval_redeem(&end, false).unwrap().contains("endorsement"));
+        assert!(
+            format_approval_redeem(&end, false)
+                .unwrap()
+                .contains("endorsement")
+        );
 
         // 4. Client-side review_status validation (including Clean) & strict deny_unknown_fields on registry apply
         assert!(parse_review_status("BogusStatus").is_err());
         assert!(parse_patch_review_status("Approved").is_err());
-        assert_eq!(parse_review_status("clean").unwrap(), FileReviewStatus::Clean);
+        assert_eq!(
+            parse_review_status("clean").unwrap(),
+            FileReviewStatus::Clean
+        );
         assert_eq!(
             parse_patch_review_status("Clean").unwrap(),
             FileReviewStatus::Clean
@@ -4579,7 +4751,8 @@ url_path_pattern = "/v1/**"
             base_url: "http://127.0.0.1:8080".into(),
             admin_token: None,
         };
-        let err = completions_list(&client, &no_tok, &CompletionsListOptions::default()).unwrap_err();
+        let err =
+            completions_list(&client, &no_tok, &CompletionsListOptions::default()).unwrap_err();
         assert!(err.to_string().contains("GRIMSEL_AGENT_KEY"), "{err}");
 
         // 6. Server-side CAS check on registry delete sends expected_generation/updated_by/note
@@ -4611,6 +4784,9 @@ url_path_pattern = "/v1/**"
             "expected HTTP 409 conflict error, got: {cas_err}"
         );
         assert!(cas_err.to_string().contains("409"), "{cas_err}");
-        assert!(cas_err.to_string().contains("POLICY_GENERATION_CONFLICT"), "{cas_err}");
+        assert!(
+            cas_err.to_string().contains("POLICY_GENERATION_CONFLICT"),
+            "{cas_err}"
+        );
     }
 }

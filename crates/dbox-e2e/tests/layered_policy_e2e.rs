@@ -140,7 +140,13 @@ async fn send_json_http(
     .expect("http request task")
 }
 
-fn fs_read_event(agent: &str, group: &str, kind: &str, req_id: &str, path: &str) -> serde_json::Value {
+fn fs_read_event(
+    agent: &str,
+    group: &str,
+    kind: &str,
+    req_id: &str,
+    path: &str,
+) -> serde_json::Value {
     event_to_json(&build_event(
         &NodeIdentity::new(agent, group),
         ACTION_FS_READ,
@@ -157,12 +163,7 @@ fn fs_read_event(agent: &str, group: &str, kind: &str, req_id: &str, path: &str)
     ))
 }
 
-fn shell_exec_event(
-    agent: &str,
-    group: &str,
-    req_id: &str,
-    command: &str,
-) -> serde_json::Value {
+fn shell_exec_event(agent: &str, group: &str, req_id: &str, command: &str) -> serde_json::Value {
     event_to_json(&build_event(
         &NodeIdentity::new(agent, group),
         ACTION_SHELL_EXEC,
@@ -304,18 +305,29 @@ when { context.input.path like "*/.env" };
         LayeredBootstrapConfig {
             initial_documents: Some(initial_documents),
             roles_config: None,
+            initial_mcp_schemas: None,
         },
         auth.clone(),
     )
     .await;
 
     // 1. Verify directory bootstrap order across GET /v1/policies/documents and GET /v1/policies.
-    let (st, v) = send_json_http(addr, "GET", "/v1/policies/documents", Some("adm-docs"), None).await;
+    let (st, v) = send_json_http(
+        addr,
+        "GET",
+        "/v1/policies/documents",
+        Some("adm-docs"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let list: ListPolicyDocumentsResponse = serde_json::from_value(v).unwrap();
     assert_eq!(list.generation, 0);
     let ids: Vec<&str> = list.documents.iter().map(|d| d.id.as_str()).collect();
-    assert_eq!(ids, vec!["00-base", "10-role-ops", "20-ws-pay", "30-res-env"]);
+    assert_eq!(
+        ids,
+        vec!["00-base", "10-role-ops", "20-ws-pay", "30-res-env"]
+    );
 
     let (st, v) = send_json_http(addr, "GET", "/v1/policies", Some("nod-docs"), None).await;
     assert_eq!(st, 200);
@@ -333,19 +345,23 @@ when { context.input.path like "*/.env" };
         "POST",
         "/v1/decide",
         Some("nod-docs"),
-        Some(&serde_json::to_value(DecideRequest::new(fs_read_event(
-            "agent-1",
-            "pay-service",
-            KIND_REQUEST,
-            "seed-env",
-            "/workspace/.env",
-        )))
-        .unwrap()),
+        Some(
+            &serde_json::to_value(DecideRequest::new(fs_read_event(
+                "agent-1",
+                "pay-service",
+                KIND_REQUEST,
+                "seed-env",
+                "/workspace/.env",
+            )))
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Deny
     );
 
@@ -354,19 +370,23 @@ when { context.input.path like "*/.env" };
         "POST",
         "/v1/decide",
         Some("nod-docs"),
-        Some(&serde_json::to_value(DecideRequest::new(fs_read_event(
-            "agent-1",
-            "pay-service",
-            KIND_REQUEST,
-            "seed-readme",
-            "/workspace/README.md",
-        )))
-        .unwrap()),
+        Some(
+            &serde_json::to_value(DecideRequest::new(fs_read_event(
+                "agent-1",
+                "pay-service",
+                KIND_REQUEST,
+                "seed-readme",
+                "/workspace/README.md",
+            )))
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Allow
     );
 
@@ -477,19 +497,23 @@ permit (principal, action == Box::Action::"fs:write", resource);
         "POST",
         "/v1/decide",
         Some("nod-docs"),
-        Some(&serde_json::to_value(DecideRequest::new(fs_read_event(
-            "agent-1",
-            "pay-service",
-            KIND_REQUEST,
-            "after-disable",
-            "/workspace/.env",
-        )))
-        .unwrap()),
+        Some(
+            &serde_json::to_value(DecideRequest::new(fs_read_event(
+                "agent-1",
+                "pay-service",
+                KIND_REQUEST,
+                "after-disable",
+                "/workspace/.env",
+            )))
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Allow
     );
 
@@ -542,8 +566,14 @@ permit (principal, action == Box::Action::"fs:write", resource);
     )
     .await;
 
-    let (st, v) =
-        send_json_http(addr2, "GET", "/v1/policies/documents", Some("adm-docs"), None).await;
+    let (st, v) = send_json_http(
+        addr2,
+        "GET",
+        "/v1/policies/documents",
+        Some("adm-docs"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     let list2: ListPolicyDocumentsResponse = serde_json::from_value(v).unwrap();
     assert_eq!(list2.generation, 3);
@@ -566,19 +596,23 @@ permit (principal, action == Box::Action::"fs:write", resource);
         "POST",
         "/v1/decide",
         Some("nod-docs"),
-        Some(&serde_json::to_value(DecideRequest::new(fs_read_event(
-            "agent-1",
-            "pay-service",
-            KIND_REQUEST,
-            "after-restart-env",
-            "/workspace/.env",
-        )))
-        .unwrap()),
+        Some(
+            &serde_json::to_value(DecideRequest::new(fs_read_event(
+                "agent-1",
+                "pay-service",
+                KIND_REQUEST,
+                "after-restart-env",
+                "/workspace/.env",
+            )))
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Deny
     );
 
@@ -659,6 +693,7 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
         LayeredBootstrapConfig {
             initial_documents: None,
             roles_config: Some(roles_cfg),
+            initial_mcp_schemas: None,
         },
         auth.clone(),
     )
@@ -677,11 +712,13 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
         "PUT",
         "/v1/roles/readonly",
         Some("adm-roles"),
-        Some(&serde_json::to_value(UpsertRoleRequest {
-            description: Some("bad cycle".to_string()),
-            parent_roles: vec!["coder".to_string()],
-        })
-        .unwrap()),
+        Some(
+            &serde_json::to_value(UpsertRoleRequest {
+                description: Some("bad cycle".to_string()),
+                parent_roles: vec!["coder".to_string()],
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 400);
@@ -691,11 +728,13 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
         "PUT",
         "/v1/roles/lead",
         Some("adm-roles"),
-        Some(&serde_json::to_value(UpsertRoleRequest {
-            description: Some("Lead".to_string()),
-            parent_roles: vec!["nonexistent".to_string()],
-        })
-        .unwrap()),
+        Some(
+            &serde_json::to_value(UpsertRoleRequest {
+                description: Some("Lead".to_string()),
+                parent_roles: vec!["nonexistent".to_string()],
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 400);
@@ -706,11 +745,13 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
         "PUT",
         "/v1/roles/lead",
         Some("adm-roles"),
-        Some(&serde_json::to_value(UpsertRoleRequest {
-            description: Some("Tech lead".to_string()),
-            parent_roles: vec!["coder".to_string()],
-        })
-        .unwrap()),
+        Some(
+            &serde_json::to_value(UpsertRoleRequest {
+                description: Some("Tech lead".to_string()),
+                parent_roles: vec!["coder".to_string()],
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
@@ -725,19 +766,23 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
         "POST",
         "/v1/decide",
         Some("key-dev-docs"),
-        Some(&serde_json::to_value(DecideRequest::new(fs_read_event(
-            "agent-dev",
-            "ws-docs",
-            KIND_REQUEST,
-            "dev-read-docs",
-            "/workspace/doc.md",
-        )))
-        .unwrap()),
+        Some(
+            &serde_json::to_value(DecideRequest::new(fs_read_event(
+                "agent-dev",
+                "ws-docs",
+                KIND_REQUEST,
+                "dev-read-docs",
+                "/workspace/doc.md",
+            )))
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Allow
     );
 
@@ -746,18 +791,22 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
         "POST",
         "/v1/decide",
         Some("key-dev-docs"),
-        Some(&serde_json::to_value(DecideRequest::new(shell_exec_event(
-            "agent-dev",
-            "ws-docs",
-            "dev-shell-docs",
-            "cargo test",
-        )))
-        .unwrap()),
+        Some(
+            &serde_json::to_value(DecideRequest::new(shell_exec_event(
+                "agent-dev",
+                "ws-docs",
+                "dev-shell-docs",
+                "cargo test",
+            )))
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Deny
     );
 
@@ -767,18 +816,22 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
         "POST",
         "/v1/decide",
         Some("key-dev-backend"),
-        Some(&serde_json::to_value(DecideRequest::new(shell_exec_event(
-            "agent-dev",
-            "ws-backend",
-            "dev-shell-backend",
-            "cargo test",
-        )))
-        .unwrap()),
+        Some(
+            &serde_json::to_value(DecideRequest::new(shell_exec_event(
+                "agent-dev",
+                "ws-backend",
+                "dev-shell-backend",
+                "cargo test",
+            )))
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Allow
     );
 
@@ -788,16 +841,18 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
         "POST",
         "/v1/tokens",
         Some("adm-roles"),
-        Some(&serde_json::to_value(CreateTokenRequest {
-            agent_id: "agent-dev".to_string(),
-            group_id: "ws-backend".to_string(),
-            ambient: true,
-            require_delegation: None,
-            ttl_secs: Some(3600),
-            note: Some("bad role".to_string()),
-            roles: vec!["ghost-role".to_string()],
-        })
-        .unwrap()),
+        Some(
+            &serde_json::to_value(CreateTokenRequest {
+                agent_id: "agent-dev".to_string(),
+                group_id: "ws-backend".to_string(),
+                ambient: true,
+                require_delegation: None,
+                ttl_secs: Some(3600),
+                note: Some("bad role".to_string()),
+                roles: vec!["ghost-role".to_string()],
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 400);
@@ -807,16 +862,18 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
         "POST",
         "/v1/tokens",
         Some("adm-roles"),
-        Some(&serde_json::to_value(CreateTokenRequest {
-            agent_id: "agent-dev".to_string(),
-            group_id: "ws-backend".to_string(),
-            ambient: true,
-            require_delegation: None,
-            ttl_secs: Some(3600),
-            note: Some("narrow-readonly".to_string()),
-            roles: vec!["readonly".to_string()],
-        })
-        .unwrap()),
+        Some(
+            &serde_json::to_value(CreateTokenRequest {
+                agent_id: "agent-dev".to_string(),
+                group_id: "ws-backend".to_string(),
+                ambient: true,
+                require_delegation: None,
+                ttl_secs: Some(3600),
+                note: Some("narrow-readonly".to_string()),
+                roles: vec!["readonly".to_string()],
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
@@ -829,19 +886,23 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
         "POST",
         "/v1/decide",
         Some(&narrow_tok.token),
-        Some(&serde_json::to_value(DecideRequest::new(fs_read_event(
-            "agent-dev",
-            "ws-backend",
-            KIND_REQUEST,
-            "narrow-read",
-            "/workspace/src/main.rs",
-        )))
-        .unwrap()),
+        Some(
+            &serde_json::to_value(DecideRequest::new(fs_read_event(
+                "agent-dev",
+                "ws-backend",
+                KIND_REQUEST,
+                "narrow-read",
+                "/workspace/src/main.rs",
+            )))
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Allow
     );
 
@@ -850,18 +911,22 @@ permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", re
         "POST",
         "/v1/decide",
         Some(&narrow_tok.token),
-        Some(&serde_json::to_value(DecideRequest::new(shell_exec_event(
-            "agent-dev",
-            "ws-backend",
-            "narrow-shell",
-            "rm -rf /",
-        )))
-        .unwrap()),
+        Some(
+            &serde_json::to_value(DecideRequest::new(shell_exec_event(
+                "agent-dev",
+                "ws-backend",
+                "narrow-shell",
+                "rm -rf /",
+            )))
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Deny
     );
 
@@ -1019,11 +1084,13 @@ permit (principal in Box::Role::"lead", action == Box::Action::"shell:exec", res
         "PUT",
         "/v1/agents/agent-lead/roles",
         Some("adm-roles"),
-        Some(&serde_json::to_value(SetAgentRolesRequest {
-            roles: vec!["lead".to_string()],
-            group_id: None,
-        })
-        .unwrap()),
+        Some(
+            &serde_json::to_value(SetAgentRolesRequest {
+                roles: vec!["lead".to_string()],
+                group_id: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
@@ -1231,7 +1298,11 @@ when {
 
     // 1. fs_path -> Deny migrations, Allow src.
     for (req_id, path, expected) in [
-        ("fs-mig", "/workspace/migrations/002.sql", DecisionKind::Deny),
+        (
+            "fs-mig",
+            "/workspace/migrations/002.sql",
+            DecisionKind::Deny,
+        ),
         ("fs-src", "/workspace/src/main.rs", DecisionKind::Allow),
     ] {
         let (st, v) = send_json_http(
@@ -1239,19 +1310,23 @@ when {
             "POST",
             "/v1/decide",
             Some("nod-res"),
-            Some(&serde_json::to_value(DecideRequest::new(fs_read_event(
-                "agent-1",
-                "g1",
-                KIND_REQUEST,
-                req_id,
-                path,
-            )))
-            .unwrap()),
+            Some(
+                &serde_json::to_value(DecideRequest::new(fs_read_event(
+                    "agent-1",
+                    "g1",
+                    KIND_REQUEST,
+                    req_id,
+                    path,
+                )))
+                .unwrap(),
+            ),
         )
         .await;
         assert_eq!(st, 200);
         assert_eq!(
-            serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+            serde_json::from_value::<DecideResponse>(v)
+                .unwrap()
+                .decision,
             expected
         );
     }
@@ -1266,15 +1341,19 @@ when {
             "POST",
             "/v1/decide",
             Some("nod-res"),
-            Some(&serde_json::to_value(DecideRequest::new(net_connect_event(
-                "agent-1", "g1", req_id, host,
-            )))
-            .unwrap()),
+            Some(
+                &serde_json::to_value(DecideRequest::new(net_connect_event(
+                    "agent-1", "g1", req_id, host,
+                )))
+                .unwrap(),
+            ),
         )
         .await;
         assert_eq!(st, 200);
         assert_eq!(
-            serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+            serde_json::from_value::<DecideResponse>(v)
+                .unwrap()
+                .decision,
             expected
         );
     }
@@ -1289,20 +1368,24 @@ when {
             "POST",
             "/v1/decide",
             Some("nod-res"),
-            Some(&serde_json::to_value(DecideRequest::new(http_req_event(
-                "agent-1",
-                "g1",
-                req_id,
-                method,
-                "api.prod.example",
-                "/v1/payments/charge",
-            )))
-            .unwrap()),
+            Some(
+                &serde_json::to_value(DecideRequest::new(http_req_event(
+                    "agent-1",
+                    "g1",
+                    req_id,
+                    method,
+                    "api.prod.example",
+                    "/v1/payments/charge",
+                )))
+                .unwrap(),
+            ),
         )
         .await;
         assert_eq!(st, 200);
         assert_eq!(
-            serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+            serde_json::from_value::<DecideResponse>(v)
+                .unwrap()
+                .decision,
             expected
         );
     }
@@ -1317,15 +1400,19 @@ when {
             "POST",
             "/v1/decide",
             Some("nod-res"),
-            Some(&serde_json::to_value(DecideRequest::new(mcp_call_event(
-                "agent-1", "g1", req_id, "db-main", tool,
-            )))
-            .unwrap()),
+            Some(
+                &serde_json::to_value(DecideRequest::new(mcp_call_event(
+                    "agent-1", "g1", req_id, "db-main", tool,
+                )))
+                .unwrap(),
+            ),
         )
         .await;
         assert_eq!(st, 200);
         assert_eq!(
-            serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+            serde_json::from_value::<DecideResponse>(v)
+                .unwrap()
+                .decision,
             expected
         );
     }
@@ -1336,14 +1423,16 @@ when {
         "POST",
         "/v1/decide",
         Some("nod-res"),
-        Some(&serde_json::to_value(DecideRequest::new(fs_read_event(
-            "agent-1",
-            "g1",
-            KIND_REQUEST,
-            "ro-check",
-            "/usr/lib/libc.so",
-        )))
-        .unwrap()),
+        Some(
+            &serde_json::to_value(DecideRequest::new(fs_read_event(
+                "agent-1",
+                "g1",
+                KIND_REQUEST,
+                "ro-check",
+                "/usr/lib/libc.so",
+            )))
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
@@ -1397,8 +1486,14 @@ when {
         auth.clone(),
     )
     .await;
-    let (st, v) =
-        send_json_http(addr_re, "GET", "/v1/resources/groups", Some("adm-res"), None).await;
+    let (st, v) = send_json_http(
+        addr_re,
+        "GET",
+        "/v1/resources/groups",
+        Some("adm-res"),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     assert_eq!(
         serde_json::from_value::<ListResourceGroupsResponse>(v)
@@ -1454,21 +1549,23 @@ when {
         "PUT",
         "/v1/resources/groups/dyn-pii",
         Some("adm-res"),
-        Some(&serde_json::to_value(UpsertResourceGroupRequest {
-            description: Some("Dynamic PII files".to_string()),
-            enabled: true,
-            tags: vec!["res:pii".to_string()],
-            conf_tags: vec!["secret:dyn-pii".to_string()],
-            integ_tags: Vec::new(),
-            matchers: vec![ResourceMatcher {
-                kind: ResourceMatcherKind::FsPath,
-                pattern: "/workspace/customers/*".to_string(),
-                tool_pattern: None,
-                method: None,
-                url_path_pattern: None,
-            }],
-        })
-        .unwrap()),
+        Some(
+            &serde_json::to_value(UpsertResourceGroupRequest {
+                description: Some("Dynamic PII files".to_string()),
+                enabled: true,
+                tags: vec!["res:pii".to_string()],
+                conf_tags: vec!["secret:dyn-pii".to_string()],
+                integ_tags: Vec::new(),
+                matchers: vec![ResourceMatcher {
+                    kind: ResourceMatcherKind::FsPath,
+                    pattern: "/workspace/customers/*".to_string(),
+                    tool_pattern: None,
+                    method: None,
+                    url_path_pattern: None,
+                }],
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
@@ -1478,21 +1575,23 @@ when {
         "PUT",
         "/v1/resources/groups/untrusted-feed",
         Some("adm-res"),
-        Some(&serde_json::to_value(UpsertResourceGroupRequest {
-            description: Some("Untrusted external web feed".to_string()),
-            enabled: true,
-            tags: vec!["res:ext-feed".to_string()],
-            conf_tags: Vec::new(),
-            integ_tags: vec!["untrusted:web".to_string()],
-            matchers: vec![ResourceMatcher {
-                kind: ResourceMatcherKind::HttpHost,
-                pattern: "feed.untrusted.example".to_string(),
-                tool_pattern: None,
-                method: None,
-                url_path_pattern: None,
-            }],
-        })
-        .unwrap()),
+        Some(
+            &serde_json::to_value(UpsertResourceGroupRequest {
+                description: Some("Untrusted external web feed".to_string()),
+                enabled: true,
+                tags: vec!["res:ext-feed".to_string()],
+                conf_tags: Vec::new(),
+                integ_tags: vec!["untrusted:web".to_string()],
+                matchers: vec![ResourceMatcher {
+                    kind: ResourceMatcherKind::HttpHost,
+                    pattern: "feed.untrusted.example".to_string(),
+                    tool_pattern: None,
+                    method: None,
+                    url_path_pattern: None,
+                }],
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
@@ -1503,19 +1602,23 @@ when {
         "POST",
         "/v1/decide",
         Some("key-agent-pii"),
-        Some(&serde_json::to_value(DecideRequest::new(fs_read_event(
-            "agent-pii",
-            "g1",
-            KIND_REQUEST,
-            "ifc-pii-read",
-            "/workspace/customers/records.csv",
-        )))
-        .unwrap()),
+        Some(
+            &serde_json::to_value(DecideRequest::new(fs_read_event(
+                "agent-pii",
+                "g1",
+                KIND_REQUEST,
+                "ifc-pii-read",
+                "/workspace/customers/records.csv",
+            )))
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Allow
     );
 
@@ -1524,20 +1627,24 @@ when {
         "POST",
         "/v1/decide",
         Some("key-agent-pii"),
-        Some(&serde_json::to_value(DecideRequest::new(http_req_event(
-            "agent-pii",
-            "g1",
-            "ifc-pii-exfil",
-            "POST",
-            "drop.exfil.example",
-            "/upload",
-        )))
-        .unwrap()),
+        Some(
+            &serde_json::to_value(DecideRequest::new(http_req_event(
+                "agent-pii",
+                "g1",
+                "ifc-pii-exfil",
+                "POST",
+                "drop.exfil.example",
+                "/upload",
+            )))
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Deny
     );
 
@@ -1547,20 +1654,24 @@ when {
         "POST",
         "/v1/decide",
         Some("key-agent-web"),
-        Some(&serde_json::to_value(DecideRequest::new(http_req_event(
-            "agent-web",
-            "g1",
-            "ifc-web-fetch",
-            "GET",
-            "feed.untrusted.example",
-            "/rss",
-        )))
-        .unwrap()),
+        Some(
+            &serde_json::to_value(DecideRequest::new(http_req_event(
+                "agent-web",
+                "g1",
+                "ifc-web-fetch",
+                "GET",
+                "feed.untrusted.example",
+                "/rss",
+            )))
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Allow
     );
 
@@ -1569,18 +1680,22 @@ when {
         "POST",
         "/v1/decide",
         Some("key-agent-web"),
-        Some(&serde_json::to_value(DecideRequest::new(shell_exec_event(
-            "agent-web",
-            "g1",
-            "ifc-web-shell",
-            "sh -c payload",
-        )))
-        .unwrap()),
+        Some(
+            &serde_json::to_value(DecideRequest::new(shell_exec_event(
+                "agent-web",
+                "g1",
+                "ifc-web-shell",
+                "sh -c payload",
+            )))
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        serde_json::from_value::<DecideResponse>(v).unwrap().decision,
+        serde_json::from_value::<DecideResponse>(v)
+            .unwrap()
+            .decision,
         DecisionKind::Deny
     );
 

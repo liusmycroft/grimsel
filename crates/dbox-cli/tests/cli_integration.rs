@@ -32,7 +32,9 @@ use dbox_cli::paths::{
     DEFAULT_POLICY_FILES, DEFAULT_REGISTRY_TOML, HomeLayout, StarterPackMetadata,
     compute_starter_pack_combined_sha256,
 };
-use dbox_cli::state::{BackupSnapshot, GrimselState, OpenHandsAttachMode, OpenHandsState, OwnershipState, PaseoState};
+use dbox_cli::state::{
+    BackupSnapshot, GrimselState, OpenHandsAttachMode, OpenHandsState, OwnershipState, PaseoState,
+};
 use dbox_cli::sys::{CommandOutput, CommandRunner, RealCommandRunner, parse_semver};
 
 fn fast_health() -> HealthWaitConfig {
@@ -420,7 +422,10 @@ fn credentials_generated_with_0600_and_idempotent_reuse() {
     assert!(admin_hex.bytes().all(|b| b.is_ascii_hexdigit()));
     let env_raw = fs::read_to_string(layout1.credentials_path()).unwrap();
     assert!(env_raw.contains(&format!("GRIMSEL_ADMIN_KEY={ADMIN_KEY_PREFIX}")));
-    assert!(env_raw.contains(&format!("GRIMSEL_ANALYZER_API_TOKEN={}", c1.effective_analyzer_api_token())));
+    assert!(env_raw.contains(&format!(
+        "GRIMSEL_ANALYZER_API_TOKEN={}",
+        c1.effective_analyzer_api_token()
+    )));
     assert!(!env_raw.contains("DBOX_NODE_TOKEN"));
     let deleg_hex = c1
         .delegation_key
@@ -572,7 +577,12 @@ fn openhands_compose_has_no_hardcoded_secrets_persistent_state_file_and_local_mo
     assert!(!prod_yaml.contains("--node-token"));
     assert!(!prod_yaml.contains("--ifc-config"));
     assert!(layout.registry_path().is_file());
-    assert!(layout.policies_dir().join("00-global-guardrails.dw").is_file());
+    assert!(
+        layout
+            .policies_dir()
+            .join("00-global-guardrails.dw")
+            .is_file()
+    );
     assert!(layout.policies_dir().join("12-role-redactor.dw").is_file());
     assert!(layout.policies_dir().join("13-role-deliverer.dw").is_file());
     assert!(layout.redactor_config_path().is_file());
@@ -1087,7 +1097,10 @@ fn paseo_install_extracts_runtime_switches_symlink_writes_0600_pairing_and_never
     assert_eq!(pairing.dbox_url, "http://127.0.0.1:8080");
     assert_eq!(pairing.web_console_url, "http://127.0.0.1:8000");
     assert!(pairing.admin_token.starts_with(ADMIN_KEY_PREFIX));
-    assert_eq!(pairing.admin_key.as_deref(), Some(pairing.admin_token.as_str()));
+    assert_eq!(
+        pairing.admin_key.as_deref(),
+        Some(pairing.admin_token.as_str())
+    );
     assert!(Path::new(&pairing.runtime_manifest_path).is_file());
     assert!(Path::new(&pairing.wrapper_path).is_file());
 
@@ -1838,7 +1851,10 @@ fn ureq_http_client_patch_json_and_governance_toggle_over_real_tcp() {
                 .to_string(),
             )
         }
-        _ => (404, r#"{"error":{"code":"NOT_FOUND","message":"missing"}}"#.into()),
+        _ => (
+            404,
+            r#"{"error":{"code":"NOT_FOUND","message":"missing"}}"#.into(),
+        ),
     });
 
     let client = UreqHttpClient::new();
@@ -1916,7 +1932,8 @@ fn binary_cli_registry_key_approval_and_operations_roundtrip_over_real_tcp() {
     let bin = env!("CARGO_BIN_EXE_grimsel");
     let dir = TempDir::new().unwrap();
 
-    let srv = TinyHttpServer::start(|method, path, _body| match (method, path) {
+    let srv = TinyHttpServer::start(|method, path, _body| {
+        match (method, path) {
         ("GET", "/v1/registry") => (
             200,
             json!({
@@ -2024,6 +2041,7 @@ fn binary_cli_registry_key_approval_and_operations_roundtrip_over_real_tcp() {
             .to_string(),
         ),
         _ => (404, r#"{"error":{"code":"NOT_FOUND","message":"missing"}}"#.into()),
+    }
     });
 
     // 1. grimsel registry get --json
@@ -2194,7 +2212,10 @@ fn binary_cli_redactor_test_and_status() {
                 .to_string(),
             )
         } else {
-            (404, r#"{"error":{"code":"NOT_FOUND","message":"missing"}}"#.into())
+            (
+                404,
+                r#"{"error":{"code":"NOT_FOUND","message":"missing"}}"#.into(),
+            )
         }
     });
 
@@ -2417,17 +2438,44 @@ fn upgrade_preserves_hybrid_paseo_openhands_topology_and_custom_state_dir() {
                 body: String::new(),
             })
         }
-        fn post_json(&self, _: &str, _: &Value, _: Option<&str>) -> dbox_cli::error::Result<HttpResponse> {
-            Ok(HttpResponse { status: 404, body: String::new() })
+        fn post_json(
+            &self,
+            _: &str,
+            _: &Value,
+            _: Option<&str>,
+        ) -> dbox_cli::error::Result<HttpResponse> {
+            Ok(HttpResponse {
+                status: 404,
+                body: String::new(),
+            })
         }
-        fn put_json(&self, _: &str, _: &Value, _: Option<&str>) -> dbox_cli::error::Result<HttpResponse> {
-            Ok(HttpResponse { status: 404, body: String::new() })
+        fn put_json(
+            &self,
+            _: &str,
+            _: &Value,
+            _: Option<&str>,
+        ) -> dbox_cli::error::Result<HttpResponse> {
+            Ok(HttpResponse {
+                status: 404,
+                body: String::new(),
+            })
         }
-        fn patch_json(&self, _: &str, _: &Value, _: Option<&str>) -> dbox_cli::error::Result<HttpResponse> {
-            Ok(HttpResponse { status: 404, body: String::new() })
+        fn patch_json(
+            &self,
+            _: &str,
+            _: &Value,
+            _: Option<&str>,
+        ) -> dbox_cli::error::Result<HttpResponse> {
+            Ok(HttpResponse {
+                status: 404,
+                body: String::new(),
+            })
         }
         fn delete(&self, _: &str, _: Option<&str>) -> dbox_cli::error::Result<HttpResponse> {
-            Ok(HttpResponse { status: 404, body: String::new() })
+            Ok(HttpResponse {
+                status: 404,
+                body: String::new(),
+            })
         }
         fn download_bytes(&self, _: &str) -> dbox_cli::error::Result<Vec<u8>> {
             Ok(Vec::new())
@@ -2476,7 +2524,10 @@ fn upgrade_preserves_hybrid_paseo_openhands_topology_and_custom_state_dir() {
 
     let state = OwnershipState::load(&layout).unwrap();
     assert_eq!(state.grimsel.as_ref().unwrap().managed_by_stack, "grimsel");
-    assert_eq!(state.openhands.as_ref().unwrap().include_grimsel, Some(false));
+    assert_eq!(
+        state.openhands.as_ref().unwrap().include_grimsel,
+        Some(false)
+    );
 
     // 3. Run `grimsel upgrade` -> must keep OpenHands compose free of duplicate Grimsel services.
     let bundle_v2 = create_runtime_tarball(dir.path(), "0.2.0", 1);
@@ -2547,18 +2598,19 @@ fn paseo_external_grimsel_url_uses_supplied_admin_key_and_fails_closed_without_a
     let runner = MockRunner::new();
     let expected_external_key = concat!("grk_", "adm_", "external_supplied");
     let expected_auth = format!("Bearer {expected_external_key}");
-    let srv = TinyHttpServer::start_with_auth(move |method, path, auth, _body| match (method, path)
-    {
-        ("GET", "/v1/health") => (200, r#"{"ok":true}"#.into()),
-        ("GET", "/v1/keys") if auth == Some(expected_auth.as_str()) => {
-            (200, r#"{"keys":[]}"#.into())
-        }
-        ("GET", "/v1/keys") => (
-            401,
-            r#"{"error":{"code":"UNAUTHORIZED","message":"missing or invalid admin key"}}"#.into(),
-        ),
-        _ => (404, r#"{"error":"not found"}"#.into()),
-    });
+    let srv =
+        TinyHttpServer::start_with_auth(move |method, path, auth, _body| match (method, path) {
+            ("GET", "/v1/health") => (200, r#"{"ok":true}"#.into()),
+            ("GET", "/v1/keys") if auth == Some(expected_auth.as_str()) => {
+                (200, r#"{"keys":[]}"#.into())
+            }
+            ("GET", "/v1/keys") => (
+                401,
+                r#"{"error":{"code":"UNAUTHORIZED","message":"missing or invalid admin key"}}"#
+                    .into(),
+            ),
+            _ => (404, r#"{"error":"not found"}"#.into()),
+        });
     let client = UreqHttpClient::new();
 
     // 1. Without --admin-key on a fresh host, connecting to an external Grimsel server
@@ -2678,7 +2730,13 @@ fn openhands_attach_kubernetes_exits_nonzero_when_admission_fails() {
     let out = std::process::Command::new(bin)
         .env("GRIMSEL_HOME", dir.path().join("home"))
         .env("PATH", path_env)
-        .args(["openhands", "attach", "--kubernetes", "--namespace", "grimsel-bad"])
+        .args([
+            "openhands",
+            "attach",
+            "--kubernetes",
+            "--namespace",
+            "grimsel-bad",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -2736,7 +2794,9 @@ fn level_a_attach_fails_and_preserves_prior_state_when_profile_or_spec_writes_fa
         ("GET", "/api/v1/agent-profiles") => (200, r#"[]"#.into()),
         ("GET", "/api/v1/canvas-extensions") => (200, r#"[]"#.into()),
         ("POST", "/api/v1/sandbox-specs") => (201, r#"{"id":"grimsel-box-openhands"}"#.into()),
-        ("POST", "/api/v1/agent-profiles") | ("PUT", _) => (500, r#"{"error":"profile store down"}"#.into()),
+        ("POST", "/api/v1/agent-profiles") | ("PUT", _) => {
+            (500, r#"{"error":"profile store down"}"#.into())
+        }
         _ => (404, r#"{"error":"not found"}"#.into()),
     });
     let client = UreqHttpClient::new();
@@ -2779,7 +2839,8 @@ fn level_a_attach_fails_and_preserves_prior_state_when_profile_or_spec_writes_fa
         ("GET", "/v1/analyzer/health") => (200, r#"{"ok":true}"#.into()),
         ("GET", "/api/v1/sandbox-specs") => (200, r#"[]"#.into()),
         ("GET", "/api/v1/agent-profiles") => (200, r#"[]"#.into()),
-        ("POST", "/api/v1/sandbox-specs") | ("PUT", "/api/v1/sandbox-specs/grimsel-box-openhands") => {
+        ("POST", "/api/v1/sandbox-specs")
+        | ("PUT", "/api/v1/sandbox-specs/grimsel-box-openhands") => {
             (403, r#"{"error":"spec forbidden"}"#.into())
         }
         ("POST", "/api/v1/agent-profiles") => (201, r#"{"ok":true}"#.into()),
@@ -2811,7 +2872,10 @@ fn level_a_attach_fails_and_preserves_prior_state_when_profile_or_spec_writes_fa
         err2.to_string().contains("confirmed sandbox spec=false"),
         "expected sandbox spec failure, got: {err2}"
     );
-    assert_eq!(OwnershipState::load(&layout).unwrap().openhands.as_ref(), Some(&prior_oh));
+    assert_eq!(
+        OwnershipState::load(&layout).unwrap().openhands.as_ref(),
+        Some(&prior_oh)
+    );
 }
 
 #[test]
@@ -2882,7 +2946,11 @@ fn upgrade_recovers_older_inplace_custom_bind_and_refuses_ambiguous_migration() 
     );
     let updated_state = OwnershipState::load(&layout).unwrap();
     assert_eq!(
-        updated_state.openhands.unwrap().openhands_state_dir.as_deref(),
+        updated_state
+            .openhands
+            .unwrap()
+            .openhands_state_dir
+            .as_deref(),
         Some(custom_bind_dir.as_path())
     );
 
@@ -2950,8 +3018,8 @@ fn upgrade_preserves_external_paseo_pairing_for_external_only_and_mixed_topologi
     let runner = MockRunner::new();
     let http = MockHttpClient::default();
     let manifest_v1 = ReleaseManifest::load_embedded().unwrap();
-    let rt_v1 =
-        install_runtime_bundle(&layout_ext, &runner, &http, &manifest_v1, Some(&bundle_v1)).unwrap();
+    let rt_v1 = install_runtime_bundle(&layout_ext, &runner, &http, &manifest_v1, Some(&bundle_v1))
+        .unwrap();
 
     let ext_pairing_path = layout_ext.paseo_pairing_path();
     let ext_pairing_before = PaseoPairingFile {
@@ -3053,7 +3121,8 @@ fn upgrade_preserves_external_paseo_pairing_for_external_only_and_mixed_topologi
     fs::write(&local_compose, local_yaml).unwrap();
 
     let mix_rt_v1 =
-        install_runtime_bundle(&layout_mix, &runner, &http, &manifest_v1, Some(&bundle_v1)).unwrap();
+        install_runtime_bundle(&layout_mix, &runner, &http, &manifest_v1, Some(&bundle_v1))
+            .unwrap();
     let mix_pairing_path = layout_mix.paseo_pairing_path();
     let mix_pairing_before = PaseoPairingFile {
         schema_version: 1,
@@ -3099,7 +3168,12 @@ fn upgrade_preserves_external_paseo_pairing_for_external_only_and_mixed_topologi
     };
     mix_state.save(&layout_mix).unwrap();
 
-    http.set("GET", "http://127.0.0.1:8080/v1/health", 200, r#"{"ok":true}"#);
+    http.set(
+        "GET",
+        "http://127.0.0.1:8080/v1/health",
+        200,
+        r#"{"ok":true}"#,
+    );
     let up_mix = run_upgrade(
         &layout_mix,
         &runner,
@@ -3152,7 +3226,8 @@ fn upgrade_starter_pack_diff_migrates_stock_and_preserves_customizations() {
     let layout_stock = HomeLayout::from_root(dir_stock.path().join("home"));
     layout_stock.ensure_default_configs().unwrap();
 
-    let old_registry = "[roles]\ncoder = []\n\n[[agents]]\nid = \"agent-coder-1\"\nroles = [\"coder\"]\n";
+    let old_registry =
+        "[roles]\ncoder = []\n\n[[agents]]\nid = \"agent-coder-1\"\nroles = [\"coder\"]\n";
     let old_coder_dw = "permit(principal in Box::Role::\"coder\", action == Box::Action::\"fs:read\", resource);\n";
     fs::write(layout_stock.registry_path(), old_registry).unwrap();
     fs::write(

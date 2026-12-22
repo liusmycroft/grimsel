@@ -236,10 +236,7 @@ impl ReleaseManifest {
             &mut next.images.grimsel_box_openhands,
         ] {
             let has_independent_tag = img.tag != prev_ver;
-            let has_pinned_digest = img
-                .digest
-                .as_deref()
-                .is_some_and(|d| !d.trim().is_empty());
+            let has_pinned_digest = img.digest.as_deref().is_some_and(|d| !d.trim().is_empty());
             if !has_independent_tag && !has_pinned_digest && img.tag != ver {
                 img.tag = ver.clone();
             }
@@ -390,11 +387,20 @@ mod tests {
         // Selecting the exact finalized version preserves ALL tags and ALL 5 digests untouched.
         let same = manifest.with_version_override("v0.2.0");
         assert_eq!(same, manifest);
-        assert_eq!(same.images.grimsel_server.digest.as_deref(), Some(d_srv.as_str()));
+        assert_eq!(
+            same.images.grimsel_server.digest.as_deref(),
+            Some(d_srv.as_str())
+        );
         assert_eq!(same.images.grimsel_analyzer_service.tag, "0.5.1");
-        assert_eq!(same.images.grimsel_analyzer_service.digest.as_deref(), Some(d_an.as_str()));
+        assert_eq!(
+            same.images.grimsel_analyzer_service.digest.as_deref(),
+            Some(d_an.as_str())
+        );
         assert_eq!(same.images.grimsel_box_openhands.tag, "0.4.2");
-        assert_eq!(same.images.grimsel_box_openhands.digest.as_deref(), Some(d_box.as_str()));
+        assert_eq!(
+            same.images.grimsel_box_openhands.digest.as_deref(),
+            Some(d_box.as_str())
+        );
 
         // Overriding to a different version updates core Grimsel images while preserving
         // independently versioned external tags + pinned digests.
@@ -407,8 +413,14 @@ mod tests {
         assert_eq!(bumped.images.grimsel_docker_proxy.tag, "0.3.0");
         assert_eq!(bumped.images.grimsel_docker_proxy.digest, None);
         assert_eq!(bumped.images.grimsel_analyzer_service.tag, "0.5.1");
-        assert_eq!(bumped.images.grimsel_analyzer_service.digest.as_deref(), Some(d_an.as_str()));
+        assert_eq!(
+            bumped.images.grimsel_analyzer_service.digest.as_deref(),
+            Some(d_an.as_str())
+        );
         assert_eq!(bumped.images.grimsel_box_openhands.tag, "0.4.2");
-        assert_eq!(bumped.images.grimsel_box_openhands.digest.as_deref(), Some(d_box.as_str()));
+        assert_eq!(
+            bumped.images.grimsel_box_openhands.digest.as_deref(),
+            Some(d_box.as_str())
+        );
     }
 }

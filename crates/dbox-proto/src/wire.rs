@@ -324,6 +324,9 @@ pub struct RequestEnvelope {
     /// Explicit task identifier scoping delegation and taint state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// Optional parent task identifier linking a subtask to its enclosing parent task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
     /// Filesystem object identity metadata (`dev`, `inode`, `gen`) for `fs:*` actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_meta: Option<FileObjectMeta>,
@@ -346,11 +349,7 @@ pub struct RequestEnvelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed_enum_size: Option<u32>,
     /// Closed-enum symbol sent over `typed_channel` (validated against `TypedChannel.enum_values`).
-    #[serde(
-        default,
-        alias = "enum_value",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, alias = "enum_value", skip_serializing_if = "Option::is_none")]
     pub typed_enum_value: Option<String>,
     /// Lowercase hex SHA-256 digest of the real file contents for T4 declassify/endorse binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -375,6 +374,7 @@ impl RequestEnvelope {
         let Self {
             delegation_permit,
             task_id,
+            parent_task_id,
             file_meta,
             move_id,
             move_src,
@@ -390,6 +390,7 @@ impl RequestEnvelope {
         } = self;
         delegation_permit.is_none()
             && task_id.is_none()
+            && parent_task_id.is_none()
             && file_meta.is_none()
             && move_id.is_none()
             && move_src.is_none()
@@ -520,7 +521,11 @@ pub struct RecordResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventsQuery {
     /// Optional filter on the event resource (`workspace_id` / `group_id`).
-    #[serde(default, alias = "workspace_id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "workspace_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub group_id: Option<String>,
     /// Optional filter on the event principal (`agent_id`).
     pub agent_id: Option<String>,
@@ -572,10 +577,17 @@ pub struct IssueDelegationRequest {
     /// Original initiating subject (user or root agent).
     pub origin: String,
     /// Optional workspace/group identifier of `origin` for non-temporal Cedar re-evaluation.
-    #[serde(default, alias = "origin_workspace", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "origin_workspace",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub origin_group: Option<String>,
     /// Task identifier binding the delegation chain lifecycle.
     pub task_id: String,
+    /// Optional parent task identifier linking this subtask to its enclosing parent task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
     /// First-hop delegate agent identifier.
     pub to_agent: String,
     /// First-hop delegate workspace/group identifier.
@@ -614,6 +626,14 @@ pub struct IssueDelegationResponse {
     pub nonce: String,
     /// Expiration timestamp of the root permit in Unix nanoseconds.
     pub expires_at_ns: i64,
+}
+
+/// Optional request body for `POST /v1/task/{id}/close`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseTaskRequest {
+    /// Optional parent task identifier specifying the merge target for active subtask taint labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
 }
 
 /// Response body for `POST /v1/task/{id}/close`.
@@ -679,11 +699,7 @@ pub struct DeclassifyRequest {
     pub release_approval: Option<String>,
     /// Optional chained-HMAC Delegation Permit required for non-ambient principals
     /// (accepts legacy alias `"delegation"`).
-    #[serde(
-        default,
-        alias = "delegation",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, alias = "delegation", skip_serializing_if = "Option::is_none")]
     pub delegation_permit: Option<String>,
 }
 
@@ -736,11 +752,7 @@ pub struct EndorseRequest {
     pub release_approval: Option<String>,
     /// Optional chained-HMAC Delegation Permit required for non-ambient principals
     /// (accepts legacy alias `"delegation"`).
-    #[serde(
-        default,
-        alias = "delegation",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, alias = "delegation", skip_serializing_if = "Option::is_none")]
     pub delegation_permit: Option<String>,
 }
 
@@ -1019,7 +1031,11 @@ pub struct AuditDecisionsQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,
     /// Optional workspace/group scope filter.
-    #[serde(default, alias = "workspace_id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "workspace_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub group_id: Option<String>,
     /// Optional agent principal filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1063,7 +1079,11 @@ pub struct AuditStreamQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,
     /// Optional workspace/group scope filter.
-    #[serde(default, alias = "workspace_id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "workspace_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub group_id: Option<String>,
     /// Optional agent principal filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1127,7 +1147,11 @@ pub struct HeartbeatResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentsQuery {
     /// Optional filter on `workspace_id` / `group_id`.
-    #[serde(default, alias = "workspace_id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "workspace_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub group_id: Option<String>,
     /// Optional online status filter (`"online"` or `"offline"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1631,7 +1655,11 @@ pub struct ValidatePolicyRequest {
     #[serde(default)]
     pub replay_diff: bool,
     /// Optional workspace/group scope filter for shadow replay diff.
-    #[serde(default, alias = "workspace_id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "workspace_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub group_id: Option<String>,
     /// Maximum number of diff samples to return (default 50, max 500).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1782,7 +1810,9 @@ pub struct SchemaResponse {
 // ---------------------------------------------------------------------------
 
 /// Governance layer assigned to a named Dogwood policy document.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum PolicyLayer {
     /// Mandatory global guardrails compiled first.
@@ -2022,7 +2052,11 @@ pub struct ValidatePolicyDocumentRequest {
     #[serde(default)]
     pub replay_diff: bool,
     /// Optional workspace/group scope filter for shadow replay diff.
-    #[serde(default, alias = "workspace_id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "workspace_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub group_id: Option<String>,
     /// Maximum number of diff samples to return (default 50, max 500).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2743,6 +2777,145 @@ pub struct OperationTraceResponse {
     pub release_audits: Vec<ReleaseAuditItem>,
 }
 
+/// Persisted or bootstrap MCP Cedar schema fragment for one external MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSchemaEntry {
+    /// Logical MCP server name (for example `"orders-mcp"`).
+    pub server: String,
+    /// Canonical Cedar namespace declared by `schema_cedar` (for example `"orders_mcp"`).
+    pub namespace: String,
+    /// Raw Cedar schema fragment declaring the server's per-tool actions.
+    pub schema_cedar: String,
+}
+
+/// Request body for `PUT /v1/schema/mcp/{server}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutMcpSchemaRequest {
+    /// Cedar schema fragment declaring the server's namespace and per-tool actions.
+    pub schema_cedar: String,
+    /// Optional explicit Cedar namespace override (defaults to the namespace declared in `schema_cedar`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// Optional CAS precondition requiring the active policy generation to match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+}
+
+/// Response body for `PUT /v1/schema/mcp/{server}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutMcpSchemaResponse {
+    /// Registered MCP server name.
+    pub server: String,
+    /// Canonical Cedar namespace composed into the active schema.
+    pub namespace: String,
+    /// Newly activated security model generation number.
+    pub generation: u64,
+    /// Updated SHA-256 hash of the composed `(action_schema, event_schema)`.
+    pub schema_hash: String,
+    /// Updated unified Security Model Bundle hash.
+    pub model_hash: String,
+    /// Number of retained historical events replayed into the rebuilt authorizers.
+    pub replayed_events: usize,
+}
+
+/// Response body for `DELETE /v1/schema/mcp/{server}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteMcpSchemaResponse {
+    /// Removed MCP server name.
+    pub server: String,
+    /// Whether the server schema entry was removed.
+    pub deleted: bool,
+    /// Newly activated security model generation number.
+    pub generation: u64,
+    /// Updated SHA-256 hash of the composed `(action_schema, event_schema)`.
+    pub schema_hash: String,
+    /// Updated unified Security Model Bundle hash.
+    pub model_hash: String,
+    /// Number of retained historical events replayed into the rebuilt authorizers.
+    pub replayed_events: usize,
+}
+
+/// Response body for `GET /v1/schema/mcp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListMcpSchemasResponse {
+    /// Active registered MCP server schema fragments, ordered by `server`.
+    #[serde(default)]
+    pub schemas: Vec<McpSchemaEntry>,
+    /// Current SHA-256 hash of the composed `(action_schema, event_schema)`.
+    pub schema_hash: String,
+    /// Current unified Security Model Bundle hash.
+    pub model_hash: String,
+    /// Current security model generation number.
+    pub generation: u64,
+}
+
+/// One row-level `(target, optional channel)` binding evaluated against structured event
+/// input fields inside a [`ScopedSetRule`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ScopedPair {
+    /// Allowed target identifier for this row.
+    pub target: String,
+    /// Optional allowed channel identifier paired with `target` on this row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// Optional event `input` field name inspected for `target` (defaults to `"target"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_field: Option<String>,
+    /// Optional event `input` field name inspected for `channel` (defaults to `"channel"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_field: Option<String>,
+}
+
+/// One group-scoped allowlist rule mapping `(scope_key, optional role)` to allowed targets,
+/// channels, and optional row-level `(target, channel)` pairs projected into `context.dbox`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedSetRule {
+    /// Action or MCP resource scope pattern (for example `"mcp:notify-mcp/send_alert"` or `"*"`).
+    pub scope_key: String,
+    /// Optional role restricting which principals receive this rule (`None` matches any principal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Allowed target identifiers projected into `context.dbox.scoped_targets`.
+    #[serde(default)]
+    pub targets: Vec<String>,
+    /// Allowed channel identifiers projected into `context.dbox.scoped_channels`.
+    #[serde(default)]
+    pub channels: Vec<String>,
+    /// Optional row-level `(target, channel)` bindings preventing cross-row Cartesian matching.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairs: Vec<ScopedPair>,
+    /// Enables ASCII case-insensitive matching and case-folded projection of matched input values.
+    #[serde(default)]
+    pub case_insensitive: bool,
+}
+
+/// Request body for `PUT /v1/groups/{group_id}/scoped-sets`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutGroupScopedSetsRequest {
+    /// Complete list of scoped allowlist rules replacing the group's current entries.
+    #[serde(default)]
+    pub rules: Vec<ScopedSetRule>,
+}
+
+/// Response body for `GET` and `PUT /v1/groups/{group_id}/scoped-sets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupScopedSetsResponse {
+    /// Target group/workspace identifier.
+    pub group_id: String,
+    /// Active scoped allowlist rules for `group_id`.
+    #[serde(default)]
+    pub rules: Vec<ScopedSetRule>,
+}
+
+/// Response body for `DELETE /v1/groups/{group_id}/scoped-sets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteGroupScopedSetsResponse {
+    /// Target group/workspace identifier.
+    pub group_id: String,
+    /// Whether an existing entry for `group_id` was removed.
+    pub deleted: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2884,6 +3057,7 @@ mod tests {
             RequestEnvelope {
                 delegation_permit: Some("tok".to_string()),
                 task_id: Some("t1".to_string()),
+                parent_task_id: Some("t-parent".to_string()),
                 file_meta: Some(FileObjectMeta::new(1, 2, 3)),
                 move_id: Some("m1".to_string()),
                 move_src: Some("/a".to_string()),
@@ -3291,5 +3465,52 @@ mod tests {
         assert_eq!(q_alias.expected_generation, Some(5));
         assert_eq!(q_alias.updated_by.as_deref(), Some("cli-admin"));
         assert_eq!(q_alias.note.as_deref(), Some("cleanup"));
+
+        // New DTOs: CloseTaskRequest, McpSchemaEntry/PutMcpSchemaRequest, ScopedSetRule.
+        let close_req: CloseTaskRequest =
+            serde_json::from_str(r#"{"parent_task_id":"task-root"}"#).unwrap();
+        assert_eq!(close_req.parent_task_id.as_deref(), Some("task-root"));
+        assert_eq!(
+            serde_json::from_str::<CloseTaskRequest>("{}").unwrap(),
+            CloseTaskRequest::default()
+        );
+
+        let mcp_req = PutMcpSchemaRequest {
+            schema_cedar: "namespace orders_mcp {}".to_string(),
+            namespace: Some("orders_mcp".to_string()),
+            expected_generation: Some(2),
+        };
+        let mcp_wire = serde_json::to_string(&mcp_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PutMcpSchemaRequest>(&mcp_wire).unwrap(),
+            mcp_req
+        );
+
+        let scoped_req = PutGroupScopedSetsRequest {
+            rules: vec![ScopedSetRule {
+                scope_key: "mcp:notify-mcp/send_alert".to_string(),
+                role: Some("notifier".to_string()),
+                targets: vec!["alice@acme.example".to_string()],
+                channels: vec!["email".to_string()],
+                pairs: vec![ScopedPair {
+                    target: "alice@acme.example".to_string(),
+                    channel: Some("email".to_string()),
+                    target_field: Some("recipient".to_string()),
+                    channel_field: Some("channel".to_string()),
+                }],
+                case_insensitive: true,
+            }],
+        };
+        let scoped_wire = serde_json::to_string(&scoped_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PutGroupScopedSetsRequest>(&scoped_wire).unwrap(),
+            scoped_req
+        );
+        // Legacy JSON omitting `pairs` and `case_insensitive` still deserializes cleanly.
+        let legacy_rule: ScopedSetRule =
+            serde_json::from_str(r#"{"scope_key":"*","targets":["alice"],"channels":["email"]}"#)
+                .unwrap();
+        assert!(legacy_rule.pairs.is_empty());
+        assert!(!legacy_rule.case_insensitive);
     }
 }

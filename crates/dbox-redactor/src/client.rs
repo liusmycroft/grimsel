@@ -111,7 +111,9 @@ impl RedactorClient {
             .send()
             .await
             .map_err(|err| {
-                RedactorError::HttpTransport(format!("GET /v1/operations/completions failed: {err}"))
+                RedactorError::HttpTransport(format!(
+                    "GET /v1/operations/completions failed: {err}"
+                ))
             })?;
 
         let status_code = resp.status();
@@ -370,7 +372,9 @@ impl SseParser {
                             "invalid SSE completion JSON payload: {err}"
                         ))
                     })?;
-                let parsed_id = event_id.as_deref().and_then(|s| s.trim().parse::<u64>().ok());
+                let parsed_id = event_id
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u64>().ok());
                 Ok(Some(CompletionStreamEvent::Completion {
                     id: parsed_id,
                     record: Box::new(record),
@@ -490,4 +494,3 @@ mod tests {
         assert!(sse.next_event().await.unwrap().is_none());
     }
 }
-

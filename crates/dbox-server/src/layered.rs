@@ -7,8 +7,8 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dbox_proto::{
     AgentRoleBinding, ApiError, DocumentSpan, ListResourceGroupsResponse, ListRolesResponse,
-    PolicyBindings, PolicyDocumentDetail, PolicyDocumentSummary, PolicyLayer, PolicyRuleInfo,
-    ResourceGroup, ResourceMatcher, ResourceMatcherKind, RoleSummary,
+    McpSchemaEntry, PolicyBindings, PolicyDocumentDetail, PolicyDocumentSummary, PolicyLayer,
+    PolicyRuleInfo, ResourceGroup, ResourceMatcher, ResourceMatcherKind, RoleSummary,
     ValidatePolicyDocumentRequest, error_code, normalize_host, normalize_pattern_path, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
@@ -200,6 +200,8 @@ pub struct LayeredBootstrapConfig {
     pub initial_documents: Option<Vec<InitialPolicyDocument>>,
     /// Initial roles, agent role bindings, and dynamic resource groups loaded from `--roles-config`.
     pub roles_config: Option<RolesBootstrapConfig>,
+    /// Optional initial per-tool MCP server Cedar schema fragments loaded from `--mcp-schema-dir`.
+    pub initial_mcp_schemas: Option<Vec<McpSchemaEntry>>,
 }
 
 /// Bootstrap role definition parsed from `--roles-config` TOML.
@@ -383,10 +385,7 @@ fn collect_dw_files(
                 collect_dw_files(root, &path, depth + 1, out)?;
             }
         } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("dw") {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_path_buf();
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
             out.push((rel, path));
         }
     }
@@ -1143,9 +1142,10 @@ impl RoleStore {
                 }
             }
             if !binding.roles.is_empty() {
-                state
-                    .bindings
-                    .insert((binding.agent_id.clone(), binding.group_id.clone()), binding);
+                state.bindings.insert(
+                    (binding.agent_id.clone(), binding.group_id.clone()),
+                    binding,
+                );
             }
         }
         Ok(Some(Self {
@@ -1205,12 +1205,15 @@ impl RoleStore {
             }
             if !role_set.is_empty() {
                 let key = (agent_id.clone(), group_id.clone());
-                let entry = state.bindings.entry(key).or_insert_with(|| PersistedRoleBinding {
-                    agent_id,
-                    group_id,
-                    roles: Vec::new(),
-                    updated_at_ns: now_ns,
-                });
+                let entry = state
+                    .bindings
+                    .entry(key)
+                    .or_insert_with(|| PersistedRoleBinding {
+                        agent_id,
+                        group_id,
+                        roles: Vec::new(),
+                        updated_at_ns: now_ns,
+                    });
                 let mut merged: BTreeSet<String> = entry.roles.iter().cloned().collect();
                 merged.extend(role_set);
                 entry.roles = merged.into_iter().collect();
@@ -1390,7 +1393,9 @@ fn build_validated_resource_group(
     if tags.is_empty() && conf_tags.is_empty() && integ_tags.is_empty() {
         return Err(ApiError::new(
             error_code::INVALID_EVENT_PAYLOAD,
-            format!("resource group `{id}` must specify at least one tag across tags, conf_tags, or integ_tags"),
+            format!(
+                "resource group `{id}` must specify at least one tag across tags, conf_tags, or integ_tags"
+            ),
         ));
     }
     let mut normalized_matchers = Vec::with_capacity(matchers.len());
@@ -1783,7 +1788,13 @@ tool_pattern = "drop_*"
             .expect_err("relative fs_path matcher must be rejected");
             assert_eq!(err.error.code, error_code::INVALID_EVENT_PAYLOAD);
         }
-        for ok_fs in ["/workspace/migrations/*", "~/proj/*", "~", "*.env", "**/*.sql"] {
+        for ok_fs in [
+            "/workspace/migrations/*",
+            "~/proj/*",
+            "~",
+            "*.env",
+            "**/*.sql",
+        ] {
             assert!(
                 validate_and_normalize_matcher(ResourceMatcher {
                     kind: ResourceMatcherKind::FsPath,
@@ -1907,7 +1918,9 @@ tool_pattern = "drop_*"
                 max_bits: None,
             }],
         };
-        let compiled = reg.compile().expect("migrated resource must compile cleanly");
+        let compiled = reg
+            .compile()
+            .expect("migrated resource must compile cleanly");
         let cls = compiled.classify_fs_path("/workspace/secrets/a.env");
         assert!(cls.tags.conf.contains("secret:env:prod"));
         assert!(cls.tags.meta_conf.contains("meta:path:env"));

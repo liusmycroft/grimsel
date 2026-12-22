@@ -14,7 +14,7 @@ use crate::delegation::{
 use crate::event::{
     ACTION_FS_DELETE, ACTION_FS_MOVE, ACTION_FS_OTHER, ACTION_FS_READ, ACTION_FS_WRITE,
     ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_NET_CONNECT, ACTION_WEBSOCKET_CONNECT,
-    FS_READ_OPERATION_TYPE,
+    FS_READ_OPERATION_TYPE, extract_namespaced_mcp_action, mcp_action_namespace_pattern,
 };
 use crate::taint::{
     DEFAULT_MAX_OBJECTS, DEFAULT_MAX_TASK_TTL_SECS, DEFAULT_SPREAD_ALERT_THRESHOLD, SourceRule,
@@ -132,8 +132,8 @@ pub struct RegistryConfig {
 impl RegistryConfig {
     /// Parses a `registry.toml` string and runs strict compile-time validation.
     pub fn from_toml_str(src: &str) -> Result<Self, String> {
-        let cfg: Self = toml::from_str(src)
-            .map_err(|err| format!("failed to parse registry.toml: {err}"))?;
+        let cfg: Self =
+            toml::from_str(src).map_err(|err| format!("failed to parse registry.toml: {err}"))?;
         let _ = cfg.compile()?;
         Ok(cfg)
     }
@@ -220,8 +220,12 @@ impl RegistryConfig {
             })
             .collect();
         canon_legacy.sort_by(|a, b| {
-            (&a.match_spec, &a.conf, &a.integ, &a.meta_conf)
-                .cmp(&(&b.match_spec, &b.conf, &b.integ, &b.meta_conf))
+            (&a.match_spec, &a.conf, &a.integ, &a.meta_conf).cmp(&(
+                &b.match_spec,
+                &b.conf,
+                &b.integ,
+                &b.meta_conf,
+            ))
         });
         #[derive(Serialize)]
         struct CanonicalRegistryWithLegacy<'a> {
@@ -407,9 +411,7 @@ impl PeerEndpoint {
     /// Returns `true` if `(host, port)` matches this peer endpoint.
     pub fn matches(&self, host: &str, port: Option<u16>) -> bool {
         let req_host = normalize_host(host);
-        !self.host.is_empty()
-            && self.host == req_host
-            && (self.port.is_none() || self.port == port)
+        !self.host.is_empty() && self.host == req_host && (self.port.is_none() || self.port == port)
     }
 }
 
@@ -524,6 +526,29 @@ impl McpSelector {
     /// Returns `true` when `(server, tool)` matches this selector.
     pub fn matches(&self, server: &str, tool: Option<&str>) -> bool {
         if !glob_match(&self.server_pattern, server) {
+            return false;
+        }
+        match self.tool_pattern.as_deref() {
+            None => true,
+            Some(pat) => tool.is_some_and(|t| glob_match(pat, t)),
+        }
+    }
+
+    /// Returns `true` when a normalized Cedar namespace `server_ns` (or an optional mapped
+    /// raw server name `server_alias`) and `tool` match this selector.
+    pub fn matches_namespaced(
+        &self,
+        server_ns: &str,
+        server_alias: Option<&str>,
+        tool: Option<&str>,
+    ) -> bool {
+        let server_matches = server_alias.is_some_and(|s| glob_match(&self.server_pattern, s))
+            || glob_match(&self.server_pattern, server_ns)
+            || glob_match(
+                &mcp_action_namespace_pattern(&self.server_pattern),
+                server_ns,
+            );
+        if !server_matches {
             return false;
         }
         match self.tool_pattern.as_deref() {
@@ -663,14 +688,21 @@ impl ResourceClassification {
     /// Builds the full-content [`TaintLabel`] (`conf ∪ meta_conf`, `integ`).
     pub fn content_label(&self) -> TaintLabel {
         TaintLabel::from_tags(
-            self.tags.conf.iter().chain(self.tags.meta_conf.iter()).cloned(),
+            self.tags
+                .conf
+                .iter()
+                .chain(self.tags.meta_conf.iter())
+                .cloned(),
             self.tags.integ.iter().cloned(),
         )
     }
 
     /// Builds the metadata-only [`TaintLabel`] (`meta_conf`, `∅`).
     pub fn metadata_label(&self) -> TaintLabel {
-        TaintLabel::from_tags(self.tags.meta_conf.iter().cloned(), std::iter::empty::<String>())
+        TaintLabel::from_tags(
+            self.tags.meta_conf.iter().cloned(),
+            std::iter::empty::<String>(),
+        )
     }
 
     /// Returns `true` when no resource matched.
@@ -904,9 +936,7 @@ impl WorldClassifier {
             }
             let is_wildcard = is_wildcard_agent_id(&id);
             if is_wildcard && agent.endpoint.is_some() {
-                return Err(format!(
-                    "wildcard agent '{id}' cannot declare `endpoint`"
-                ));
+                return Err(format!("wildcard agent '{id}' cannot declare `endpoint`"));
             }
             if agent.workspace.is_some() && !agent.workspaces.is_empty() {
                 return Err(format!(
@@ -938,10 +968,7 @@ impl WorldClassifier {
                     global_roles.insert(role);
                 }
                 for (raw_ws, raw_roles) in &agent.workspaces {
-                    let ws = validate_identifier(
-                        raw_ws,
-                        &format!("agents[{idx}].workspaces key"),
-                    )?;
+                    let ws = validate_identifier(raw_ws, &format!("agents[{idx}].workspaces key"))?;
                     let ws_set = workspace_roles.entry(ws.clone()).or_default();
                     for raw_role in raw_roles {
                         let role = validate_identifier(
@@ -978,9 +1005,7 @@ impl WorldClassifier {
                     for existing in &peers {
                         if existing.agent_id != id
                             && existing.host == host
-                            && (existing.port.is_none()
-                                || port.is_none()
-                                || existing.port == port)
+                            && (existing.port.is_none() || port.is_none() || existing.port == port)
                         {
                             return Err(format!(
                                 "duplicate endpoint ownership: endpoint '{raw_ep}' conflicts with agent '{}'",
@@ -1308,9 +1333,7 @@ impl WorldClassifier {
                     .collect();
                 let direct: BTreeSet<String> =
                     reg_direct.intersection(&bound_set).cloned().collect();
-                let key_effective = self
-                    .role_graph
-                    .expand(bound_set.iter().map(String::as_str));
+                let key_effective = self.role_graph.expand(bound_set.iter().map(String::as_str));
                 let effective: BTreeSet<String> = reg_effective
                     .intersection(&key_effective)
                     .cloned()
@@ -1358,8 +1381,7 @@ impl WorldClassifier {
                 }
                 for (k, v) in &scope.selectors {
                     if k == "path"
-                        && normalize_pattern_path(v)
-                            .is_ok_and(|pat| glob_match(&pat, &norm))
+                        && normalize_pattern_path(v).is_ok_and(|pat| glob_match(&pat, &norm))
                     {
                         return true;
                     }
@@ -1418,12 +1440,14 @@ impl WorldClassifier {
         }
         let peer = self.find_peer(host, port).cloned();
         let store_path = path.unwrap_or("/");
-        let external_store = self.find_external_store(host, port, store_path).map(|store| {
-            let op = method
-                .map(|m| store.classify_method(m))
-                .unwrap_or(StoreOp::Other);
-            (store.clone(), op)
-        });
+        let external_store = self
+            .find_external_store(host, port, store_path)
+            .map(|store| {
+                let op = method
+                    .map(|m| store.classify_method(m))
+                    .unwrap_or(StoreOp::Other);
+                (store.clone(), op)
+            });
         HttpClassification {
             resource,
             peer,
@@ -1453,6 +1477,24 @@ impl WorldClassifier {
         let mut out = ResourceClassification::default();
         for sel in &self.mcp_selectors {
             if sel.matches(server, tool) {
+                out.tags.extend_from(&sel.tags);
+                out.matched_resource_ids.insert(sel.resource_id.clone());
+            }
+        }
+        out
+    }
+
+    /// Classifies a per-tool namespaced MCP invocation (`<ServerNs>::Action::"<tool>"`)
+    /// using an optional registered `server_alias` mapping and normalized namespace matching.
+    pub fn classify_mcp_namespaced(
+        &self,
+        server_ns: &str,
+        server_alias: Option<&str>,
+        tool: Option<&str>,
+    ) -> ResourceClassification {
+        let mut out = ResourceClassification::default();
+        for sel in &self.mcp_selectors {
+            if sel.matches_namespaced(server_ns, server_alias, tool) {
                 out.tags.extend_from(&sel.tags);
                 out.matched_resource_ids.insert(sel.resource_id.clone());
             }
@@ -1502,6 +1544,18 @@ impl WorldClassifier {
         action: &str,
         event: &Event,
         envelope: Option<&RequestEnvelope>,
+    ) -> EventClassification {
+        self.classify_event_with_mcp_servers(action, event, envelope, None)
+    }
+
+    /// Uniformly classifies any Dogwood event with an optional `namespace -> server` lookup
+    /// table for per-tool namespaced MCP actions (`<ServerNs>::Action::"<tool>"`).
+    pub fn classify_event_with_mcp_servers(
+        &self,
+        action: &str,
+        event: &Event,
+        envelope: Option<&RequestEnvelope>,
+        mcp_namespace_to_server: Option<&BTreeMap<String, String>>,
     ) -> EventClassification {
         let mut out = EventClassification::default();
 
@@ -1568,7 +1622,17 @@ impl WorldClassifier {
                     out.res_tags.extend(cls.tags.res_tags);
                 }
             }
-            _ => {}
+            _ => {
+                if let Some((server_ns, tool)) = extract_namespaced_mcp_action(event) {
+                    let server_alias = mcp_namespace_to_server
+                        .and_then(|map| map.get(server_ns))
+                        .map(String::as_str);
+                    let cls = self.classify_mcp_namespaced(server_ns, server_alias, Some(tool));
+                    out.content_label.join_in_place(&cls.content_label());
+                    out.metadata_label.join_in_place(&cls.metadata_label());
+                    out.res_tags.extend(cls.tags.res_tags);
+                }
+            }
         }
 
         for src in &self.legacy_sources {
@@ -1640,7 +1704,7 @@ impl Default for RuntimeControlsConfig {
             max_objects: DEFAULT_MAX_OBJECTS,
             max_task_ttl_secs: DEFAULT_MAX_TASK_TTL_SECS,
             spread_alert_threshold: DEFAULT_SPREAD_ALERT_THRESHOLD,
-            risk_threshold: 2,
+            risk_threshold: 3,
             risk_window_secs: 3_600,
             egress_budget_max_bytes: None,
             egress_budget_window_secs: None,
@@ -1688,9 +1752,7 @@ impl RuntimeControlsConfig {
             return Err("runtime_controls.heartbeat_ttl_secs must be greater than 0".to_string());
         }
         if self.policy_history_limit == 0 {
-            return Err(
-                "runtime_controls.policy_history_limit must be greater than 0".to_string(),
-            );
+            return Err("runtime_controls.policy_history_limit must be greater than 0".to_string());
         }
         match (self.egress_budget_max_bytes, self.egress_budget_window_secs) {
             (Some(_), Some(budget_win)) => {
@@ -1761,7 +1823,9 @@ pub fn parse_legacy_ifc_toml(toml_src: &str) -> Result<LegacyIfcMigration, Strin
         let n = v
             .as_integer()
             .and_then(|i| usize::try_from(i).ok())
-            .ok_or_else(|| "legacy IFC config `max_objects` must be a positive integer".to_string())?;
+            .ok_or_else(|| {
+                "legacy IFC config `max_objects` must be a positive integer".to_string()
+            })?;
         out.runtime_controls.max_objects = n;
     }
     if let Some(v) = table.get("max_task_ttl_secs") {
@@ -2066,7 +2130,9 @@ fn validate_identifier(raw: &str, label: &str) -> Result<String, String> {
         return Err(format!("{label} must not be empty"));
     }
     if trimmed.chars().any(char::is_control) {
-        return Err(format!("{label} '{trimmed}' must not contain control characters"));
+        return Err(format!(
+            "{label} '{trimmed}' must not contain control characters"
+        ));
     }
     Ok(trimmed.to_string())
 }
@@ -2229,9 +2295,10 @@ fn parse_resource_matcher(
             };
 
             let (host_port_part, path_part) = split_http_host_and_path(target);
-            let (host_pattern, port) = parse_host_port_shorthand(host_port_part).map_err(|err| {
-                format!("resource '{resource_id}' invalid http matcher '{raw}': {err}")
-            })?;
+            let (host_pattern, port) =
+                parse_host_port_shorthand(host_port_part).map_err(|err| {
+                    format!("resource '{resource_id}' invalid http matcher '{raw}': {err}")
+                })?;
             let path_pattern = match path_part {
                 Some(p) => {
                     let norm = normalize_pattern_path(p).map_err(|err| {
@@ -2476,7 +2543,10 @@ fn try_scope_to_shorthand(scope: &DelegationScope) -> Option<String> {
                 None => None,
             };
             let norm_host = normalize_host(host);
-            Some(format!("net:{}", format_endpoint_shorthand(&norm_host, port)))
+            Some(format!(
+                "net:{}",
+                format_endpoint_shorthand(&norm_host, port)
+            ))
         }
         ACTION_HTTP_REQUEST => {
             let host = get_sel("host")?;
@@ -2947,7 +3017,10 @@ shared = true
                 "prod-pay {method} must attach res:restricted-mcp"
             );
             assert!(
-                pay_cls.content_label.integ.contains("untrusted:mcp:prod-pay"),
+                pay_cls
+                    .content_label
+                    .integ
+                    .contains("untrusted:mcp:prod-pay"),
                 "prod-pay {method} must attach untrusted:mcp:prod-pay"
             );
 
@@ -3038,7 +3111,10 @@ require_delegation = false
             paseo_dev.effective_roles,
             BTreeSet::from(["reviewer".to_string()])
         );
-        assert!(wc.resolve_roles("paseo-grimsel-agent-1", "prod", None).is_empty());
+        assert!(
+            wc.resolve_roles("paseo-grimsel-agent-1", "prod", None)
+                .is_empty()
+        );
 
         // Wildcard agent with `endpoint` must fail closed at compile time.
         let bad_ep = r#"
@@ -3125,7 +3201,7 @@ read_methods = ["GET"]
         assert!(RegistryConfig::from_toml_str(non_shared_read_methods).is_err());
 
         let defaults = RuntimeControlsConfig::default();
-        assert_eq!(defaults.risk_threshold, 2);
+        assert_eq!(defaults.risk_threshold, 3);
         assert_eq!(defaults.risk_window_secs, 3_600);
     }
 
@@ -3225,5 +3301,76 @@ workspaces = { "prod-svc" = ["reveiwer"] }
             "strict error must name agent and role, got: {strict_err}"
         );
         assert!(typo_cfg.compile_strict().is_err());
+    }
+
+    #[test]
+    fn classify_event_maps_namespaced_mcp_actions_to_registry_selectors() {
+        let cfg = RegistryConfig::from_toml_str(
+            r#"
+[[resources]]
+id = "orders-write"
+match = ["mcp:orders-mcp/create_order"]
+tags = ["res:order_sink", "secret:billing"]
+
+[[resources]]
+id = "external-feed"
+match = ["mcp:notify-mcp/fetch_*"]
+tags = ["untrusted:external_feed", "res:feed_source"]
+"#,
+        )
+        .unwrap();
+        let classifier = cfg.compile().unwrap();
+        let id = crate::event::NodeIdentity::new("alice", "acme");
+
+        let create_ev = crate::event::build_namespaced_event(
+            &id,
+            &["orders_mcp", "Action"],
+            "create_order",
+            crate::event::KIND_REQUEST,
+            "req-cls-1",
+            Value::Object(BTreeMap::new()),
+            None,
+        );
+        let cls = classifier.classify_event("create_order", &create_ev, None);
+        assert!(cls.res_tags.contains("res:order_sink"));
+        assert!(cls.content_label.conf.contains("secret:billing"));
+
+        let feed_ev = crate::event::build_namespaced_event(
+            &id,
+            &["notify_mcp", "Action"],
+            "fetch_digest",
+            crate::event::KIND_REQUEST,
+            "req-cls-2",
+            Value::Object(BTreeMap::new()),
+            None,
+        );
+        let feed_cls = classifier.classify_event("fetch_digest", &feed_ev, None);
+        assert!(feed_cls.res_tags.contains("res:feed_source"));
+        assert!(
+            feed_cls
+                .content_label
+                .integ
+                .contains("untrusted:external_feed")
+        );
+
+        let mut ns_map = BTreeMap::new();
+        ns_map.insert("custom_ns".to_string(), "orders-mcp".to_string());
+        let mapped_ev = crate::event::build_namespaced_event(
+            &id,
+            &["custom_ns", "Action"],
+            "create_order",
+            crate::event::KIND_REQUEST,
+            "req-cls-3",
+            Value::Object(BTreeMap::new()),
+            None,
+        );
+        let mapped_cls = classifier.classify_event_with_mcp_servers(
+            "create_order",
+            &mapped_ev,
+            None,
+            Some(&ns_map),
+        );
+        assert!(mapped_cls.res_tags.contains("res:order_sink"));
+        assert!(mapped_cls.content_label.conf.contains("secret:billing"));
     }
 }

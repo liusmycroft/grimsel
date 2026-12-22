@@ -2027,6 +2027,7 @@ async fn path_param_json_errors_and_security_boundary_regressions() {
                 origin: "user-root".to_string(),
                 origin_group: Some("group-1".to_string()),
                 task_id: "task-strict-1".to_string(),
+                parent_task_id: None,
                 to_agent: "svc-strict".to_string(),
                 to_group: "group-1".to_string(),
                 scopes: vec!["fs:read".to_string()],

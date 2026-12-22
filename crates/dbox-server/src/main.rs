@@ -11,8 +11,8 @@ use dbox_server::{
     DEFAULT_MAX_RETAINED_BYTES, DEFAULT_MAX_RETAINED_EVENTS, DEFAULT_POLICY_HISTORY_LIMIT,
     DelegationConfig, EgressBudgetConfig, HttpOptions, LayeredBootstrapConfig, LegacyIfcMigration,
     PdpConfig, PdpService, RegistryConfig, RetentionConfig, RoRuntimeCacheConfig,
-    RolesBootstrapConfig, RuntimeControlsConfig, RuntimeOptions, ScopedToken,
-    SecurityBenchOptions, SecurityConfig, build_router_with_options, load_policy_dir,
+    RolesBootstrapConfig, RuntimeControlsConfig, RuntimeOptions, ScopedToken, SecurityBenchOptions,
+    SecurityConfig, build_router_with_options, load_mcp_schema_dir, load_policy_dir,
     parse_legacy_ifc_config_toml, parse_registry_config_toml, parse_roles_config_toml,
 };
 
@@ -32,6 +32,7 @@ const ENV_GRIMSEL_IFC_CONFIG: &str = "GRIMSEL_IFC_CONFIG";
 const ENV_IFC_CONFIG: &str = "DBOX_IFC_CONFIG";
 const ENV_GRIMSEL_POLICY_DIR: &str = "GRIMSEL_POLICY_DIR";
 const ENV_POLICY_DIR: &str = "DBOX_POLICY_DIR";
+const ENV_GRIMSEL_MCP_SCHEMA_DIR: &str = "GRIMSEL_MCP_SCHEMA_DIR";
 const ENV_GRIMSEL_ROLES_CONFIG: &str = "GRIMSEL_ROLES_CONFIG";
 const ENV_ROLES_CONFIG: &str = "DBOX_ROLES_CONFIG";
 const ENV_GRIMSEL_APPROVAL_KEY: &str = "GRIMSEL_APPROVAL_KEY";
@@ -78,6 +79,10 @@ struct Cli {
     /// Optional directory of layered Dogwood (.dw) policy documents (mutually exclusive with --policy; falls back to GRIMSEL_POLICY_DIR / DBOX_POLICY_DIR)
     #[arg(long = "policy-dir", value_name = "DIR")]
     policy_dir: Option<PathBuf>,
+
+    /// Optional directory of per-tool MCP Cedar schema fragments (*.cedarschema; falls back to GRIMSEL_MCP_SCHEMA_DIR)
+    #[arg(long = "mcp-schema-dir", value_name = "DIR")]
+    mcp_schema_dir: Option<PathBuf>,
 
     /// Path to unified 2-block World Registry TOML file (falls back to GRIMSEL_REGISTRY)
     #[arg(long = "registry", value_name = "PATH")]
@@ -215,6 +220,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ENV_POLICY_DIR,
         &env_lookup,
     )?;
+    let mcp_schema_dir =
+        resolve_optional_path_with(cli.mcp_schema_dir, ENV_GRIMSEL_MCP_SCHEMA_DIR, &env_lookup)?;
     let registry_path = resolve_optional_path_with(cli.registry, ENV_REGISTRY, &env_lookup)?;
     let runtime_controls_path =
         resolve_optional_path_with(cli.runtime_controls, ENV_RUNTIME_CONTROLS, &env_lookup)?;
@@ -245,12 +252,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .retention_secs
         .or_else(|| rc_overrides.as_ref().and_then(|o| o.retention_secs))
         .unwrap_or(DEFAULT_RETENTION_SECS);
-    let egress_budget_bytes = cli
-        .egress_budget_bytes
-        .or_else(|| rc_overrides.as_ref().and_then(|o| o.egress_budget_max_bytes));
+    let egress_budget_bytes = cli.egress_budget_bytes.or_else(|| {
+        rc_overrides
+            .as_ref()
+            .and_then(|o| o.egress_budget_max_bytes)
+    });
     let egress_budget_window_secs = cli
         .egress_budget_window_secs
-        .or_else(|| rc_overrides.as_ref().and_then(|o| o.egress_budget_window_secs))
+        .or_else(|| {
+            rc_overrides
+                .as_ref()
+                .and_then(|o| o.egress_budget_window_secs)
+        })
         .unwrap_or(DEFAULT_EGRESS_BUDGET_WINDOW_SECS);
     let egress_budget = resolve_egress_budget(
         egress_budget_bytes,
@@ -277,10 +290,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(dir) => Some(load_policy_dir(dir)?),
         None => None,
     };
+    let initial_mcp_schemas = match &mcp_schema_dir {
+        Some(dir) => Some(load_mcp_schema_dir(dir)?),
+        None => None,
+    };
     let roles_config = load_roles_config_from_path(roles_config_path.as_deref())?;
     let layered = LayeredBootstrapConfig {
         initial_documents,
         roles_config,
+        initial_mcp_schemas,
     };
 
     if !cli.non_ambient_agents.is_empty() {
@@ -419,17 +437,14 @@ fn is_valid_delegation_kid(kid: &str) -> bool {
 }
 
 fn looks_like_padded_base64(spec: &str) -> bool {
-    spec.len() >= 16
-        && spec.len().is_multiple_of(4)
-        && spec.ends_with('=')
-        && {
-            let body = spec.trim_end_matches('=');
-            let pad = spec.len() - body.len();
-            (pad == 1 || pad == 2)
-                && body.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_')
-                })
-        }
+    spec.len() >= 16 && spec.len().is_multiple_of(4) && spec.ends_with('=') && {
+        let body = spec.trim_end_matches('=');
+        let pad = spec.len() - body.len();
+        (pad == 1 || pad == 2)
+            && body
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_'))
+    }
 }
 
 fn parse_delegation_key_spec(spec: &str) -> Result<(String, Vec<u8>), String> {
@@ -524,9 +539,7 @@ fn lookup_env_pair(
         Err(std::env::VarError::NotPresent) => match lookup(legacy) {
             Ok(raw) => {
                 if !raw.trim().is_empty() {
-                    eprintln!(
-                        "dbox-server: warning: {legacy} is deprecated; migrate to {primary}"
-                    );
+                    eprintln!("dbox-server: warning: {legacy} is deprecated; migrate to {primary}");
                 }
                 Ok(Some((legacy, raw)))
             }
@@ -920,8 +933,12 @@ fn load_roles_config_from_path(
     let Some(path) = path else {
         return Ok(None);
     };
-    let raw = std::fs::read_to_string(path)
-        .map_err(|err| format!("failed to read roles config file `{}`: {err}", path.display()))?;
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        format!(
+            "failed to read roles config file `{}`: {err}",
+            path.display()
+        )
+    })?;
     parse_roles_config_toml(&raw).map(Some)
 }
 
@@ -1281,7 +1298,9 @@ fn resolve_agent_keys_with(
         Ok(raw) => parse_scoped_tokens_csv(&raw, ENV_AGENT_KEYS)?,
         Err(std::env::VarError::NotPresent) => Vec::new(),
         Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(format!("invalid {ENV_AGENT_KEYS}: value is not valid UTF-8"));
+            return Err(format!(
+                "invalid {ENV_AGENT_KEYS}: value is not valid UTF-8"
+            ));
         }
     };
     match lookup(ENV_SCOPED_TOKENS) {
@@ -1792,7 +1811,8 @@ mod tests {
         assert_eq!(
             resolve_egress_budget(
                 cli.egress_budget_bytes,
-                cli.egress_budget_window_secs.unwrap_or(DEFAULT_EGRESS_BUDGET_WINDOW_SECS),
+                cli.egress_budget_window_secs
+                    .unwrap_or(DEFAULT_EGRESS_BUDGET_WINDOW_SECS),
                 cli.egress_budget_overhead_bytes,
                 cli.retention_secs.unwrap_or(DEFAULT_RETENTION_SECS),
             ),
@@ -2226,7 +2246,7 @@ roles = ["coder"]
         std::fs::write(&full_rc, &exported).unwrap();
         let parsed_full = load_runtime_controls_overrides(&full_rc)
             .expect("14-field RuntimeControlsConfig export must be accepted by --runtime-controls");
-        assert_eq!(parsed_full.risk_threshold, Some(2));
+        assert_eq!(parsed_full.risk_threshold, Some(3));
         assert_eq!(parsed_full.risk_window_secs, Some(3_600));
         assert_eq!(parsed_full.audit_retention_days, Some(30));
 
@@ -2296,7 +2316,10 @@ roles = ["coder"]
             &fake_env(&[(ENV_GRIMSEL_DELEGATION_KEY, "k1=env-secret")]),
         )
         .unwrap();
-        assert_eq!(cli_override, vec![("k1".to_string(), b"cli-secret".to_vec())]);
+        assert_eq!(
+            cli_override,
+            vec![("k1".to_string(), b"cli-secret".to_vec())]
+        );
         assert_eq!(
             resolve_approval_key_pair_with(
                 None,

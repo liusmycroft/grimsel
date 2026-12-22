@@ -56,8 +56,7 @@ pub struct LocalStarterPackDiskSnapshot {
     pub combined_sha256: Option<String>,
 }
 
-pub const DEFAULT_REGISTRY_TOML: &str =
-    include_str!("../../../deploy/dbox-server/registry.toml");
+pub const DEFAULT_REGISTRY_TOML: &str = include_str!("../../../deploy/dbox-server/registry.toml");
 pub const DEFAULT_REDACTOR_EXAMPLE_TOML: &str =
     include_str!("../../../deploy/dbox-server/redactor.example.toml");
 pub const DEFAULT_POLICY_FILES: &[(&str, &str)] = &[
