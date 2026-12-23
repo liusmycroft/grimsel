@@ -238,8 +238,8 @@ impl ScopedSetStore {
     ///   is `pair_matched` set to `true` and the matched raw input case-form inserted into
     ///   `targets` / `channels`.
     /// - When a matching rule declares `targets` / `channels` without `pairs` and sets
-    ///   `case_insensitive = true`, any matching string `input` value is case-folded into
-    ///   `targets` / `channels` while `pair_matched` remains `false`.
+    ///   `case_insensitive = true`, any matching top-level string or 1-D string-array `input`
+    ///   element is case-folded into `targets` / `channels` while `pair_matched` remains `false`.
     pub(crate) fn project_for_event(
         &self,
         group_id: &str,
@@ -351,8 +351,16 @@ fn collect_event_input_strings(event: &Event) -> Vec<String> {
         .or_else(|| event.request_context_path(&key));
     if let Some(Value::Object(map)) = input_val {
         for v in map.values() {
-            if let Value::String(s) = v {
-                out.push(s.clone());
+            match v {
+                Value::String(s) => out.push(s.clone()),
+                Value::Array(items) => {
+                    for item in items {
+                        if let Value::String(s) = item {
+                            out.push(s.clone());
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -670,6 +678,217 @@ mod tests {
 
         // Corrupt persisted payload fails closed.
         assert!(ScopedSetStore::open_recovered(Some(b"{bad".to_vec())).is_err());
+    }
+
+    #[test]
+    fn case_insensitive_set_input_projects_raw_case_for_contains_all() {
+        use dbox_proto::McpSchemaEntry;
+        use dogwood_language::{
+            Authorizer, Decision, IdSource, MirrorRule, ParsedPolicySet, Validator,
+        };
+
+        use crate::schema::{
+            DboxContextInput, build_dbox_context_value, compose_box_and_mcp_schemas,
+        };
+
+        let make_batch_event = |req_id: &str, recipients: &[&str]| {
+            let mut map = BTreeMap::new();
+            map.insert(
+                "recipients".to_string(),
+                Value::Array(
+                    recipients
+                        .iter()
+                        .map(|r| Value::String((*r).to_string()))
+                        .collect(),
+                ),
+            );
+            build_namespaced_event(
+                &NodeIdentity::new("agent-a", "acme"),
+                &["notify_mcp", "Action"],
+                "send_batch",
+                KIND_REQUEST,
+                req_id,
+                Value::Object(map),
+                None,
+            )
+        };
+
+        let notify_frag = r#"
+namespace notify_mcp {
+  type SendBatchInput = {
+    recipients: Set<String>
+  };
+  action "send_batch" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: { input: SendBatchInput }
+  };
+}
+"#;
+        let schemas = compose_box_and_mcp_schemas(&[McpSchemaEntry {
+            server: "notify-mcp".to_string(),
+            namespace: "notify_mcp".to_string(),
+            schema_cedar: notify_frag.to_string(),
+        }])
+        .expect("compose notify schema");
+        let policy_src = r#"
+@id("permit_send_batch_when_all_recipients_allowed")
+permit (
+    principal,
+    action == notify_mcp::Action::"send_batch",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.scoped_targets.containsAll(context.input.recipients)
+};
+"#;
+        let parsed = ParsedPolicySet::parse(policy_src, &schemas.service)
+            .expect("parse policy")
+            .with_ids(IdSource::Annotation)
+            .expect("assign ids");
+        let lowered = parsed.lower(&schemas.policy).expect("lower policy");
+        assert!(Validator::new().validate(&lowered).validation_passed());
+        let mut authorizer = Authorizer::builder(lowered)
+            .mirror_rule(MirrorRule::Strict)
+            .build()
+            .expect("build authorizer");
+
+        let eval_with_proj = |auth: &mut Authorizer, ev: Event, proj: &ScopedSetProjection| {
+            let empty = BTreeSet::new();
+            let enriched = ev
+                .into_builder()
+                .request_context_field(
+                    "dbox",
+                    build_dbox_context_value(&DboxContextInput {
+                        delegation: None,
+                        direct_roles: &empty,
+                        conf: &empty,
+                        integ: &empty,
+                        payload_conf: &empty,
+                        payload_integ: &empty,
+                        res_conf: None,
+                        res_integ: None,
+                        res_tags: None,
+                        scoped_targets: Some(&proj.targets),
+                        scoped_channels: Some(&proj.channels),
+                        scoped_pair_matched: proj.pair_matched,
+                        transition: None,
+                        risk: 0,
+                    }),
+                )
+                .build();
+            auth.submit(&enriched).unwrap().unwrap().decision()
+        };
+
+        let scope = vec!["mcp:notify-mcp/send_batch".to_string()];
+        let roles = BTreeSet::new();
+
+        // 1. `case_insensitive: true`: mixed-case 1-D array elements matching registered targets
+        // are projected in their raw input case so Cedar `containsAll` allows the call.
+        let store_ci = ScopedSetStore::new();
+        store_ci
+            .put(
+                "acme",
+                vec![ScopedSetRule {
+                    scope_key: "mcp:notify-mcp/send_batch".to_string(),
+                    role: None,
+                    targets: vec![
+                        "alice@example.com".to_string(),
+                        "bob@example.com".to_string(),
+                    ],
+                    channels: Vec::new(),
+                    pairs: Vec::new(),
+                    case_insensitive: true,
+                }],
+            )
+            .expect("put ci rule");
+
+        let ev_mixed = make_batch_event("req-ci-allow", &["Alice@Example.com", "BOB@EXAMPLE.COM"]);
+        let proj_mixed = store_ci.project_for_event("acme", &scope, &roles, &ev_mixed);
+        assert!(proj_mixed.targets.contains("Alice@Example.com"));
+        assert!(proj_mixed.targets.contains("BOB@EXAMPLE.COM"));
+        assert!(!proj_mixed.pair_matched);
+        assert_eq!(
+            eval_with_proj(&mut authorizer, ev_mixed, &proj_mixed),
+            Decision::Allow
+        );
+
+        // 2. Unregistered values are never back-filled and fail closed (`Decision::Deny`).
+        let ev_unreg = make_batch_event("req-ci-unreg", &["Eve@Example.com"]);
+        let proj_unreg = store_ci.project_for_event("acme", &scope, &roles, &ev_unreg);
+        assert!(!proj_unreg.targets.contains("Eve@Example.com"));
+        assert_eq!(
+            eval_with_proj(&mut authorizer, ev_unreg, &proj_unreg),
+            Decision::Deny
+        );
+
+        let ev_partial =
+            make_batch_event("req-ci-partial", &["Alice@Example.com", "Eve@Example.com"]);
+        let proj_partial = store_ci.project_for_event("acme", &scope, &roles, &ev_partial);
+        assert!(proj_partial.targets.contains("Alice@Example.com"));
+        assert!(!proj_partial.targets.contains("Eve@Example.com"));
+        assert_eq!(
+            eval_with_proj(&mut authorizer, ev_partial, &proj_partial),
+            Decision::Deny
+        );
+
+        // 3. Nested arrays are ignored (bounded to top-level scalar String and 1-D Array<String>).
+        let mut nested_map = BTreeMap::new();
+        nested_map.insert(
+            "nested".to_string(),
+            Value::Array(vec![Value::Array(vec![Value::String(
+                "Alice@Example.com".to_string(),
+            )])]),
+        );
+        let ev_nested = build_namespaced_event(
+            &NodeIdentity::new("agent-a", "acme"),
+            &["notify_mcp", "Action"],
+            "send_batch",
+            KIND_REQUEST,
+            "req-ci-nested",
+            Value::Object(nested_map),
+            None,
+        );
+        let proj_nested = store_ci.project_for_event("acme", &scope, &roles, &ev_nested);
+        assert!(!proj_nested.targets.contains("Alice@Example.com"));
+
+        // 4. `case_insensitive: false`: exact case matching is strictly preserved.
+        let store_cs = ScopedSetStore::new();
+        store_cs
+            .put(
+                "acme",
+                vec![ScopedSetRule {
+                    scope_key: "mcp:notify-mcp/send_batch".to_string(),
+                    role: None,
+                    targets: vec![
+                        "alice@example.com".to_string(),
+                        "bob@example.com".to_string(),
+                    ],
+                    channels: Vec::new(),
+                    pairs: Vec::new(),
+                    case_insensitive: false,
+                }],
+            )
+            .expect("put cs rule");
+
+        let ev_cs_mixed =
+            make_batch_event("req-cs-deny", &["Alice@Example.com", "BOB@EXAMPLE.COM"]);
+        let proj_cs_mixed = store_cs.project_for_event("acme", &scope, &roles, &ev_cs_mixed);
+        assert!(!proj_cs_mixed.targets.contains("Alice@Example.com"));
+        assert!(!proj_cs_mixed.targets.contains("BOB@EXAMPLE.COM"));
+        assert_eq!(
+            eval_with_proj(&mut authorizer, ev_cs_mixed, &proj_cs_mixed),
+            Decision::Deny
+        );
+
+        let ev_cs_exact =
+            make_batch_event("req-cs-allow", &["alice@example.com", "bob@example.com"]);
+        let proj_cs_exact = store_cs.project_for_event("acme", &scope, &roles, &ev_cs_exact);
+        assert_eq!(
+            eval_with_proj(&mut authorizer, ev_cs_exact, &proj_cs_exact),
+            Decision::Allow
+        );
     }
 
     #[test]
