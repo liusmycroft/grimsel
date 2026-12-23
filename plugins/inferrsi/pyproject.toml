@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grimsel-inferrsi"
+version = "0.1.0"
+description = "Zero-dependency Grimsel security gateway adapter and lifecycle hook plugin for InferRSI."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=7.0",
+  'tomli>=2.0; python_version < "3.11"',
+]
+
+[project.scripts]
+grimsel-inferrsi-hook = "grimsel_inferrsi.hook:main"
+grimsel-inferrsi-run = "grimsel_inferrsi.launcher:main"
+
+[project.entry-points."inferrsi.confinement_backends"]
+grimsel-box = "grimsel_inferrsi.backend:GrimselBoxBackend"
+
+[tool.setuptools]
+packages = [
+  "grimsel_inferrsi",
+  "grimsel_inferrsi._templates",
+  "grimsel_inferrsi._templates.policies",
+]
+
+[tool.setuptools.package-dir]
+"grimsel_inferrsi" = "src/grimsel_inferrsi"
+"grimsel_inferrsi._templates" = "templates"
+"grimsel_inferrsi._templates.policies" = "templates/policies"
+
+[tool.setuptools.package-data]
+"grimsel_inferrsi._templates" = ["*.toml"]
+"grimsel_inferrsi._templates.policies" = ["*.dw"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

@@ -46,6 +46,11 @@ use dbox_cli::redactor::{
     format_redactor_status, format_redactor_test, run_redactor_start, run_redactor_status,
     run_redactor_test,
 };
+use dbox_cli::rsi::{
+    DEFAULT_RSI_WORKSPACE, RsiDetachOptions, RsiInitOptions, RsiStatusOptions, format_rsi_detach,
+    format_rsi_init, format_rsi_status, run_rsi_detach, run_rsi_init, run_rsi_status,
+};
+use dbox_cli::state::RsiDirOverrides;
 use dbox_cli::sys::RealCommandRunner;
 
 #[derive(Debug, Parser)]
@@ -66,6 +71,9 @@ enum Commands {
 
     /// Pair Grimsel + Grimsel Box runtime with Paseo, or detach
     Paseo(PaseoCommand),
+
+    /// Initialize, inspect, or detach InferRSI security gateway workflows
+    Rsi(RsiCommand),
 
     /// Show health and integration status of Grimsel, OpenHands, and Paseo
     Status {
@@ -307,6 +315,169 @@ enum PaseoSubcommand {
         /// Preview detach actions without modifying files or containers
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct RsiCommand {
+    #[command(subcommand)]
+    action: RsiSubcommand,
+}
+
+#[derive(Debug, Args)]
+struct RsiInitArgs {
+    /// Target InferRSI workspace / group identifier
+    #[arg(
+        long,
+        visible_alias = "group",
+        alias = "workspace-id",
+        alias = "group-id",
+        default_value = DEFAULT_RSI_WORKSPACE
+    )]
+    workspace: String,
+
+    /// Grimsel PDP base URL (defaults to GRIMSEL_URL, GRIMSEL_PDP_URL, state.json, or http://127.0.0.1:8080)
+    #[arg(
+        long = "pdp-url",
+        alias = "url",
+        alias = "server-url",
+        alias = "grimsel-url",
+        alias = "pdp"
+    )]
+    pdp_url: Option<String>,
+
+    /// Grimsel Admin Key (defaults to GRIMSEL_ADMIN_KEY, DBOX_ADMIN_TOKEN, or local credentials)
+    #[arg(long = "admin-key", alias = "key", alias = "token")]
+    admin_key: Option<String>,
+
+    /// Output directory for rendered templates and rsi.env (defaults to $GRIMSEL_HOME/rsi/<workspace>)
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
+
+    /// Custom POSIX directory for the mutable target repository
+    #[arg(long)]
+    target_dir: Option<String>,
+
+    /// Custom POSIX directory for untrusted candidate artifacts
+    #[arg(long)]
+    candidates_dir: Option<String>,
+
+    /// Custom POSIX directory for the frozen evaluation harness
+    #[arg(long)]
+    harness_dir: Option<String>,
+
+    /// Custom POSIX directory for curated optimization knowledge
+    #[arg(long)]
+    knowledge_dir: Option<String>,
+
+    /// Custom POSIX directory for promoted delivery artifacts
+    #[arg(long)]
+    delivery_dir: Option<String>,
+
+    /// Custom POSIX directory for private credentials and weights
+    #[arg(long)]
+    private_dir: Option<String>,
+
+    /// Lifetime in seconds for minted RSI role Agent Keys (default: 86400)
+    #[arg(long = "ttl-secs", visible_alias = "ttl")]
+    ttl_secs: Option<u64>,
+
+    /// Optional explicit path to grimsel-analyzer binary for formal preflight
+    #[arg(long)]
+    analyzer_bin: Option<PathBuf>,
+
+    /// Skip grimsel-analyzer formal validation and perimeter preflight
+    #[arg(long)]
+    skip_analyzer: bool,
+
+    /// Materialize rendered templates locally without contacting dbox-server or minting keys
+    #[arg(long)]
+    offline: bool,
+
+    /// Overwrite existing rendered files in the output directory
+    #[arg(long)]
+    force: bool,
+
+    /// Replace the server's entire Global Registry and disable conflicting stock guardrails instead of merging additively
+    #[arg(long)]
+    replace_model: bool,
+
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum RsiSubcommand {
+    /// Render InferRSI templates, run formal preflight, apply policies, and mint scoped Agent Keys
+    Init(Box<RsiInitArgs>),
+
+    /// Inspect local InferRSI files, 0600 env permissions, and live PDP health and key status
+    Status {
+        /// Target InferRSI workspace identifier (defaults to configured workspace or "default")
+        #[arg(
+            long,
+            visible_alias = "group",
+            alias = "workspace-id",
+            alias = "group-id"
+        )]
+        workspace: Option<String>,
+
+        /// Grimsel PDP base URL override
+        #[arg(
+            long = "pdp-url",
+            alias = "url",
+            alias = "server-url",
+            alias = "grimsel-url",
+            alias = "pdp"
+        )]
+        pdp_url: Option<String>,
+
+        /// Grimsel Admin Key override for querying live key status
+        #[arg(long = "admin-key", alias = "key", alias = "token")]
+        admin_key: Option<String>,
+
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Revoke recorded InferRSI Agent Keys, clean managed files, and clear workspace state
+    Detach {
+        /// Target InferRSI workspace identifier (defaults to configured workspace or "default")
+        #[arg(
+            long,
+            visible_alias = "group",
+            alias = "workspace-id",
+            alias = "group-id"
+        )]
+        workspace: Option<String>,
+
+        /// Grimsel PDP base URL override
+        #[arg(
+            long = "pdp-url",
+            alias = "url",
+            alias = "server-url",
+            alias = "grimsel-url",
+            alias = "pdp"
+        )]
+        pdp_url: Option<String>,
+
+        /// Grimsel Admin Key override for key revocation
+        #[arg(long = "admin-key", alias = "key", alias = "token")]
+        admin_key: Option<String>,
+
+        /// Keep generated template and env files in the output directory
+        #[arg(long)]
+        keep_files: bool,
+
+        /// Skip revoking recorded Agent Keys on dbox-server
+        #[arg(long)]
+        skip_revoke: bool,
+
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1516,6 +1687,78 @@ fn run() -> Result<ExitCode> {
                 }
                 if let Some(ref reason) = report.grimsel_preserved_reason {
                     println!("  Grimsel preserved: {reason}");
+                }
+            }
+        },
+        Commands::Rsi(cmd) => match cmd.action {
+            RsiSubcommand::Init(args) => {
+                let json = args.json;
+                let report = run_rsi_init(
+                    &layout,
+                    &runner,
+                    &client,
+                    &RsiInitOptions {
+                        workspace: args.workspace,
+                        pdp_url: args.pdp_url,
+                        admin_key: args.admin_key,
+                        output_dir: args.output_dir,
+                        custom_dirs: RsiDirOverrides {
+                            target_dir: args.target_dir,
+                            candidates_dir: args.candidates_dir,
+                            harness_dir: args.harness_dir,
+                            knowledge_dir: args.knowledge_dir,
+                            delivery_dir: args.delivery_dir,
+                            private_dir: args.private_dir,
+                        },
+                        ttl_secs: args.ttl_secs,
+                        analyzer_bin: args.analyzer_bin,
+                        skip_analyzer: args.skip_analyzer,
+                        offline: args.offline,
+                        force: args.force,
+                        replace_model: args.replace_model,
+                    },
+                )?;
+                print!("{}", format_rsi_init(&report, json)?);
+            }
+            RsiSubcommand::Status {
+                workspace,
+                pdp_url,
+                admin_key,
+                json,
+            } => {
+                let report = run_rsi_status(
+                    &layout,
+                    &client,
+                    &RsiStatusOptions {
+                        workspace,
+                        pdp_url,
+                        admin_key,
+                    },
+                )?;
+                print!("{}", format_rsi_status(&report, json)?);
+            }
+            RsiSubcommand::Detach {
+                workspace,
+                pdp_url,
+                admin_key,
+                keep_files,
+                skip_revoke,
+                json,
+            } => {
+                let report = run_rsi_detach(
+                    &layout,
+                    &client,
+                    &RsiDetachOptions {
+                        workspace,
+                        pdp_url,
+                        admin_key,
+                        keep_files,
+                        skip_revoke,
+                    },
+                )?;
+                print!("{}", format_rsi_detach(&report, json)?);
+                if report.partial_cleanup {
+                    return Ok(ExitCode::FAILURE);
                 }
             }
         },
@@ -2909,5 +3152,101 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn parse_rsi_subcommands() {
+        let cli = Cli::try_parse_from([
+            "grimsel",
+            "rsi",
+            "init",
+            "--workspace",
+            "infer-opt",
+            "--pdp-url",
+            "http://127.0.0.1:8080",
+            "--admin-key",
+            concat!("grk_", "adm_", "testkey"),
+            "--output-dir",
+            "/tmp/rsi-out",
+            "--target-dir",
+            "/data/target",
+            "--candidates-dir",
+            "/data/candidates",
+            "--harness-dir",
+            "/data/harness",
+            "--knowledge-dir",
+            "/data/knowledge",
+            "--delivery-dir",
+            "/data/delivery",
+            "--private-dir",
+            "/data/private",
+            "--ttl-secs",
+            "43200",
+            "--analyzer-bin",
+            "/usr/local/bin/grimsel-analyzer",
+            "--skip-analyzer",
+            "--offline",
+            "--force",
+            "--replace-model",
+            "--json",
+        ])
+        .expect("rsi init should parse");
+
+        match cli.command {
+            Commands::Rsi(cmd) => match cmd.action {
+                RsiSubcommand::Init(args) => {
+                    assert_eq!(args.workspace, "infer-opt");
+                    assert_eq!(args.pdp_url.as_deref(), Some("http://127.0.0.1:8080"));
+                    assert_eq!(args.ttl_secs, Some(43200));
+                    assert_eq!(args.target_dir.as_deref(), Some("/data/target"));
+                    assert_eq!(args.candidates_dir.as_deref(), Some("/data/candidates"));
+                    assert_eq!(args.harness_dir.as_deref(), Some("/data/harness"));
+                    assert_eq!(args.knowledge_dir.as_deref(), Some("/data/knowledge"));
+                    assert_eq!(args.delivery_dir.as_deref(), Some("/data/delivery"));
+                    assert_eq!(args.private_dir.as_deref(), Some("/data/private"));
+                    assert!(args.skip_analyzer);
+                    assert!(args.offline);
+                    assert!(args.force);
+                    assert!(args.replace_model);
+                    assert!(args.json);
+                }
+                other => panic!("unexpected rsi action: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for argv in [
+            vec!["grimsel", "rsi", "init"],
+            vec!["grimsel", "rsi", "status"],
+            vec![
+                "grimsel",
+                "rsi",
+                "status",
+                "--workspace",
+                "infer-opt",
+                "--pdp-url",
+                "http://127.0.0.1:8080",
+                "--admin-key",
+                concat!("grk_", "adm_", "testkey"),
+                "--json",
+            ],
+            vec!["grimsel", "rsi", "detach"],
+            vec![
+                "grimsel",
+                "rsi",
+                "detach",
+                "--workspace",
+                "infer-opt",
+                "--pdp-url",
+                "http://127.0.0.1:8080",
+                "--admin-key",
+                concat!("grk_", "adm_", "testkey"),
+                "--keep-files",
+                "--skip-revoke",
+                "--json",
+            ],
+        ] {
+            Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
+        }
     }
 }

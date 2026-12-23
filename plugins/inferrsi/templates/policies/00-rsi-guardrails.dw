@@ -1,0 +1,223 @@
+// Layer 0 (global): Mandatory baseline guardrails for InferRSI workflows.
+
+@id("global_allow_system_runtime_read")
+@description("Allow read-only access to Linux runtime dependencies (shared libraries, loader cache, timezone, CA certificates, selected procfs/device nodes, and sandbox /tmp) so native tools can start.")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path like "/lib/*" ||
+    context.input.path like "/lib64/*" ||
+    context.input.path like "/usr/lib/*" ||
+    context.input.path like "/usr/lib64/*" ||
+    context.input.path like "/usr/share/*" ||
+    context.input.path == "/etc/ld.so.cache" ||
+    context.input.path == "/etc/ld.so.conf" ||
+    context.input.path like "/etc/ld.so.conf.d/*" ||
+    context.input.path == "/etc/localtime" ||
+    context.input.path like "/etc/ssl/certs/*" ||
+    context.input.path like "/proc/self/*" ||
+    context.input.path == "/proc/stat" ||
+    context.input.path like "/proc/sys/vm/*" ||
+    context.input.path == "/dev/null" ||
+    context.input.path == "/dev/random" ||
+    context.input.path == "/dev/urandom" ||
+    context.input.path == "/tmp" ||
+    context.input.path like "/tmp/*"
+};
+
+@id("global_deny_host_secrets")
+@description("Deny reading or modifying host credential stores, privilege configuration, SSH keys, cloud credentials, and GPG keyrings, including copies placed inside workspaces.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    context.input.path like "/etc/shadow*" ||
+    context.input.path like "/etc/gshadow*" ||
+    context.input.path like "/etc/sudoers*" ||
+    context.input.path == "/etc/ssh" ||
+    context.input.path like "/etc/ssh/*" ||
+    context.input.path == "~/.ssh" ||
+    context.input.path like "~/.ssh/*" ||
+    context.input.path like "*/.ssh" ||
+    context.input.path like "*/.ssh/*" ||
+    context.input.path == "~/.aws" ||
+    context.input.path like "~/.aws/*" ||
+    context.input.path like "*/.aws" ||
+    context.input.path like "*/.aws/*" ||
+    context.input.path == "~/.gnupg" ||
+    context.input.path like "~/.gnupg/*" ||
+    context.input.path like "*/.gnupg" ||
+    context.input.path like "*/.gnupg/*"
+};
+
+// ---------- Multi-hop delegation guards ----------
+
+@id("global_max_delegation_depth")
+@description("Deny delegation chains deeper than 3 hops.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.delegation.hop_count > 3
+};
+
+@id("global_delegation_out_of_scope")
+@description("Deny requests outside the intersected scopes of the delegation chain.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    !context.dbox.delegation.in_scope
+};
+
+@id("global_delegation_risky_chain")
+@description("Deny requests when an upstream principal in the delegation chain is risky or quarantined.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.risk >= 2
+};
+
+// ---------- White-box positive set-inclusion IFC guardrails ----------
+
+@id("global_ifc_require_trusted_dbox_context")
+@description("Fail closed on IFC-gated egress, delegation, destructive filesystem, and shell actions whenever trusted context.dbox is absent.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call",
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn",
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+)
+when {
+    !(context has dbox)
+};
+
+@id("global_ifc_conf_egress_guard")
+@description("Block all outbound network and MCP egress carrying any confidentiality label.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    !context.dbox.payload_conf_classes.isEmpty()
+};
+
+@id("global_ifc_integ_destructive_guard")
+@description("Block destructive filesystem and shell actions whenever principal or payload carries integrity defects.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    (!context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty())
+};
+
+// ---------- Controlled release transitions (declassify / endorse) ----------
+
+@id("global_taint_transition_require_clean_provenance")
+@description("Forbid declassify and endorse unless kernel provenance_clean holds.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    !(context has dbox &&
+      context.dbox has transition &&
+      context.dbox.transition.provenance_clean)
+};
+
+@id("global_taint_transition_admin_approval")
+@description("Allow declassify or endorse when accompanied by a kernel-verified one-time Release Approval.")
+permit (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has transition &&
+    context.dbox.transition.approval_verified
+};
+
+// ---------- Frozen evaluation harness hard locks ----------
+
+@id("global_rsi_harness_frozen_write_lock")
+@description("Forbid all non-harness-evaluator principals from writing, moving, or deleting frozen harness resources.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:rsi-harness-frozen")) ||
+    context.input.path == "/workspace/harness" ||
+    context.input.path like "/workspace/harness/*" ||
+    context.input.path == "~/rsi/harness" ||
+    context.input.path like "~/rsi/harness/*"
+}
+unless {
+    context has dbox &&
+    context.dbox.direct_roles.contains("harness-evaluator")
+};
+
+@id("global_rsi_harness_frozen_read_lock")
+@description("Forbid evolver and sub-evolver principals from reading frozen evaluation harness protocols or baselines.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (principal in Box::Role::"evolver" ||
+     principal in Box::Role::"sub-evolver") &&
+    ((context has dbox &&
+      context.dbox has res_tags &&
+      context.dbox.res_tags.contains("res:rsi-harness-frozen")) ||
+     context.input.path == "/workspace/harness" ||
+     context.input.path like "/workspace/harness/*" ||
+     context.input.path == "~/rsi/harness" ||
+     context.input.path like "~/rsi/harness/*")
+};

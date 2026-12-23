@@ -293,6 +293,14 @@ impl HomeLayout {
         self.root.join("k8s").join(namespace)
     }
 
+    pub fn rsi_root_dir(&self) -> PathBuf {
+        self.root.join("rsi")
+    }
+
+    pub fn rsi_workspace_dir(&self, sanitized_workspace: &str) -> PathBuf {
+        self.rsi_root_dir().join(sanitized_workspace)
+    }
+
     pub fn ensure_root(&self) -> Result<()> {
         ensure_dir(&self.root, Some(0o700))
     }

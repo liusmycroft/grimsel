@@ -11,5 +11,6 @@ pub mod openhands;
 pub mod paseo;
 pub mod paths;
 pub mod redactor;
+pub mod rsi;
 pub mod state;
 pub mod sys;

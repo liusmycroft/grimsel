@@ -1,0 +1,66 @@
+# Grimsel Box configuration template for InferRSI optimization sessions.
+#
+# Policy evaluation, delegation verification, and cross-agent IFC taint tracking
+# are delegated to dbox-server via [grimsel]. Real model provider API keys stay
+# outside the sandbox and are injected only at the egress boundary via [egress.*].
+#
+# Placeholders rendered into a 0600 per-session runtime TOML:
+#   __BOX_NAME__       Sanitized box identifier (max 32 bytes)
+#   __BOX_DIR__        Per-session Box state directory (0700)
+#   __PDP_URL__        Grimsel dbox-server HTTP(S) URL
+#   __AGENT_ID__       Principal Box::Agent identifier (e.g. rsi-evolver)
+#   __GROUP_ID__       Workspace / policy group identifier
+#   __WORKSPACE__      Sandboxed agent workspace root
+#   __HOME_DIR__       Isolated per-session HOME directory (0700)
+#   __TMP_DIR__        Isolated per-session TMPDIR directory (0700)
+#   __TARGET_DIR__     Target repository path exposed to the evolver
+#   __KNOWLEDGE_DIR__  Read-only knowledge base path
+#   __CANDIDATES_DIR__ Candidate output staging path
+
+name = "__BOX_NAME__"
+box_dir = "__BOX_DIR__"
+
+[grimsel]
+url = "__PDP_URL__"
+agent_id = "__AGENT_ID__"
+group_id = "__GROUP_ID__"
+token_env = "GRIMSEL_SCOPED_TOKEN"
+delegation_env = "GRIMSEL_DELEGATION_TOKEN"
+task_id_env = "GRIMSEL_TASK_ID"
+conversation_id_env = "GRIMSEL_CONVERSATION_ID"
+heartbeat_interval_secs = 15
+
+[agent]
+command = ["bash"]
+workspace = "__WORKSPACE__"
+
+# Only non-secret runtime environment variables are passed into the sandbox.
+# Real LLM credentials and Grimsel keys MUST NEVER be placed under [agent.env].
+[agent.env]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+LANG = "C.UTF-8"
+TERM = "xterm-256color"
+NO_COLOR = "1"
+HOME = "__HOME_DIR__"
+TMPDIR = "__TMP_DIR__"
+RSI_TARGET_DIR = "__TARGET_DIR__"
+RSI_KNOWLEDGE_DIR = "__KNOWLEDGE_DIR__"
+RSI_CANDIDATES_DIR = "__CANDIDATES_DIR__"
+
+# Narrow Linux runtime containment grants only; workspace paths remain mediated
+# through Grimsel Box's broker and dbox-server IFC enforcement.
+# Executable identities are populated dynamically as canonical non-symlink paths at render time.
+[agent.filesystem]
+read = [
+  "/usr/lib",
+  "/etc/ssl",
+  "/etc/ca-certificates",
+  "/usr/share/ca-certificates",
+]
+read_file = [
+  "/etc/ld.so.cache",
+  "/etc/hosts",
+  "/etc/nsswitch.conf",
+  "/etc/passwd",
+]
+exec = []

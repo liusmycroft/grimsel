@@ -1,0 +1,212 @@
+// Layer 1 (role): Permissions and write boundaries for InferRSI "evolver" and "sub-evolver" roles.
+
+@id("role_evolver_fs_read")
+@description("Allow evolver and sub-evolver principals to read target repository, candidates, read-only knowledge, and workspace private configuration (confidentiality taint tracked by IFC); host secrets and frozen harness remain blocked.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (principal in Box::Role::"evolver" ||
+     principal in Box::Role::"sub-evolver") &&
+    (context.input.path == "/workspace/target" ||
+     context.input.path like "/workspace/target/*" ||
+     context.input.path == "~/rsi/target" ||
+     context.input.path like "~/rsi/target/*" ||
+     context.input.path == "/workspace/candidates" ||
+     context.input.path like "/workspace/candidates/*" ||
+     context.input.path == "~/rsi/candidates" ||
+     context.input.path like "~/rsi/candidates/*" ||
+     context.input.path == "/workspace/knowledge" ||
+     context.input.path like "/workspace/knowledge/*" ||
+     context.input.path == "~/rsi/knowledge" ||
+     context.input.path like "~/rsi/knowledge/*" ||
+     context.input.path == "/workspace/private" ||
+     context.input.path like "/workspace/private/*" ||
+     context.input.path == "~/rsi/private" ||
+     context.input.path like "~/rsi/private/*")
+};
+
+@id("role_evolver_fs_write_move")
+@description("Allow evolver and sub-evolver principals to write and rename files only inside the target repository, candidate output area, and sandbox /tmp.")
+permit (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    (principal in Box::Role::"evolver" ||
+     principal in Box::Role::"sub-evolver") &&
+    (context.input.path like "/workspace/target/*" ||
+     context.input.path like "~/rsi/target/*" ||
+     context.input.path like "/workspace/candidates/*" ||
+     context.input.path like "~/rsi/candidates/*" ||
+     context.input.path like "/tmp/*")
+};
+
+@id("role_evolver_fs_delete")
+@description("Allow evolver and sub-evolver principals to delete files inside the target repository, candidate output area, and sandbox /tmp; integrity guards remain enforced.")
+permit (
+    principal,
+    action == Box::Action::"fs:delete",
+    resource
+)
+when {
+    (principal in Box::Role::"evolver" ||
+     principal in Box::Role::"sub-evolver") &&
+    (context.input.path like "/workspace/target/*" ||
+     context.input.path like "~/rsi/target/*" ||
+     context.input.path like "/workspace/candidates/*" ||
+     context.input.path like "~/rsi/candidates/*" ||
+     context.input.path like "/tmp/*")
+};
+
+@id("role_evolver_forbid_knowledge_and_delivery_write")
+@description("Explicitly forbid evolver and sub-evolver principals from modifying, moving, or deleting curated knowledge or final delivery directories.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (principal in Box::Role::"evolver" ||
+     principal in Box::Role::"sub-evolver") &&
+    ((context has dbox &&
+      context.dbox has res_tags &&
+      (context.dbox.res_tags.contains("res:rsi-knowledge") ||
+       context.dbox.res_tags.contains("res:rsi-delivery"))) ||
+     context.input.path == "/workspace/knowledge" ||
+     context.input.path like "/workspace/knowledge/*" ||
+     context.input.path == "~/rsi/knowledge" ||
+     context.input.path like "~/rsi/knowledge/*" ||
+     context.input.path == "/workspace/delivery" ||
+     context.input.path like "/workspace/delivery/*" ||
+     context.input.path == "~/rsi/delivery" ||
+     context.input.path like "~/rsi/delivery/*")
+};
+
+@id("role_evolver_shell_exec")
+@description("Allow evolver and sub-evolver principals to execute controlled build and test commands inside target, candidate, or /tmp working directories; global integrity guards still apply.")
+permit (
+    principal,
+    action in [
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+)
+when {
+    (principal in Box::Role::"evolver" ||
+     principal in Box::Role::"sub-evolver") &&
+    (context.input.cwd == "/workspace/target" ||
+     context.input.cwd like "/workspace/target/*" ||
+     context.input.cwd == "~/rsi/target" ||
+     context.input.cwd like "~/rsi/target/*" ||
+     context.input.cwd == "/workspace/candidates" ||
+     context.input.cwd like "/workspace/candidates/*" ||
+     context.input.cwd == "~/rsi/candidates" ||
+     context.input.cwd like "~/rsi/candidates/*" ||
+     context.input.cwd == "/tmp" ||
+     context.input.cwd like "/tmp/*")
+};
+
+@id("role_evolver_approved_model_http")
+@description("Allow evolver and sub-evolver principals to send HTTP requests to approved model APIs, package registries, and internal cache endpoints; global confidentiality egress guardrails remain enforced.")
+permit (
+    principal,
+    action == Box::Action::"http:request",
+    resource
+)
+when {
+    (principal in Box::Role::"evolver" ||
+     principal in Box::Role::"sub-evolver") &&
+    (context.input.host == "api.openai.com" ||
+     context.input.host == "api.anthropic.com" ||
+     context.input.host == "generativelanguage.googleapis.com" ||
+     context.input.host == "openrouter.ai" ||
+     context.input.host == "api.deepseek.com" ||
+     context.input.host == "api.x.ai" ||
+     context.input.host == "api.mistral.ai" ||
+     context.input.host == "api.groq.com" ||
+     context.input.host == "pypi.org" ||
+     context.input.host == "files.pythonhosted.org" ||
+     context.input.host == "crates.io" ||
+     context.input.host == "index.crates.io" ||
+     context.input.host == "static.crates.io" ||
+     context.input.host == "github.com" ||
+     context.input.host == "api.github.com" ||
+     context.input.host == "cache.internal" ||
+     context.input.host == "kv.internal")
+};
+
+@id("role_evolver_approved_model_net")
+@description("Allow evolver and sub-evolver principals to open L4 connections to approved model APIs, package registries, and internal cache endpoints; global confidentiality egress guardrails remain enforced.")
+permit (
+    principal,
+    action == Box::Action::"net:connect",
+    resource
+)
+when {
+    (principal in Box::Role::"evolver" ||
+     principal in Box::Role::"sub-evolver") &&
+    (context.input.host == "api.openai.com" ||
+     context.input.host == "api.anthropic.com" ||
+     context.input.host == "generativelanguage.googleapis.com" ||
+     context.input.host == "openrouter.ai" ||
+     context.input.host == "api.deepseek.com" ||
+     context.input.host == "api.x.ai" ||
+     context.input.host == "api.mistral.ai" ||
+     context.input.host == "api.groq.com" ||
+     context.input.host == "pypi.org" ||
+     context.input.host == "files.pythonhosted.org" ||
+     context.input.host == "crates.io" ||
+     context.input.host == "index.crates.io" ||
+     context.input.host == "static.crates.io" ||
+     context.input.host == "github.com" ||
+     context.input.host == "api.github.com" ||
+     context.input.host == "cache.internal" ||
+     context.input.host == "kv.internal")
+};
+
+@id("role_evolver_approved_model_ws")
+@description("Allow evolver and sub-evolver principals to open WebSocket connections to approved model API endpoints; global confidentiality egress guardrails remain enforced.")
+permit (
+    principal,
+    action == Box::Action::"websocket:connect",
+    resource
+)
+when {
+    (principal in Box::Role::"evolver" ||
+     principal in Box::Role::"sub-evolver") &&
+    (context.input.host == "api.openai.com" ||
+     context.input.host == "api.anthropic.com" ||
+     context.input.host == "generativelanguage.googleapis.com" ||
+     context.input.host == "openrouter.ai" ||
+     context.input.host == "api.deepseek.com" ||
+     context.input.host == "api.x.ai" ||
+     context.input.host == "api.mistral.ai" ||
+     context.input.host == "api.groq.com")
+};
+
+@id("role_evolver_agent_collab")
+@description("Allow evolver and sub-evolver principals to exchange mediated agent messages and delegated task handoffs.")
+permit (
+    principal,
+    action in [
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+)
+when {
+    principal in Box::Role::"evolver" ||
+    principal in Box::Role::"sub-evolver"
+};

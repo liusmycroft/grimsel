@@ -1,0 +1,153 @@
+// Layer 1 (role): Promotion gate permissions for "promoter" and confidentiality declassification permissions for "rsi-redactor".
+
+@id("role_promoter_candidates_read")
+@description("Allow promoter principals to read candidate artifacts subject to hard cleanliness and endorsement gates.")
+permit (
+    principal in Box::Role::"promoter",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/candidates" ||
+    context.input.path like "/workspace/candidates/*" ||
+    context.input.path == "~/rsi/candidates" ||
+    context.input.path like "~/rsi/candidates/*"
+};
+
+@id("role_promoter_delivery_and_knowledge_read")
+@description("Allow promoter principals to inspect delivery and knowledge directories.")
+permit (
+    principal in Box::Role::"promoter",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/delivery" ||
+    context.input.path like "/workspace/delivery/*" ||
+    context.input.path == "~/rsi/delivery" ||
+    context.input.path like "~/rsi/delivery/*" ||
+    context.input.path == "/workspace/knowledge" ||
+    context.input.path like "/workspace/knowledge/*" ||
+    context.input.path == "~/rsi/knowledge" ||
+    context.input.path like "~/rsi/knowledge/*"
+};
+
+@id("role_promoter_delivery_and_knowledge_write")
+@description("Allow promoter principals to write and move cleared artifacts into delivery and knowledge directories.")
+permit (
+    principal in Box::Role::"promoter",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context.input.path like "/workspace/delivery/*" ||
+    context.input.path like "~/rsi/delivery/*" ||
+    context.input.path like "/workspace/knowledge/*" ||
+    context.input.path like "~/rsi/knowledge/*"
+};
+
+@id("promoter_require_trusted_dbox_context")
+@description("Fail closed for promoter filesystem actions whenever trusted context.dbox is absent.")
+forbid (
+    principal in Box::Role::"promoter",
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    !(context has dbox)
+};
+
+@id("promoter_forbid_unendorsed_or_tainted_candidate_read")
+@description("Reject candidate reads by promoter whenever any integrity or confidentiality taint remains on the candidate or payload.")
+forbid (
+    principal in Box::Role::"promoter",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    (context.input.path like "/workspace/candidates/*" ||
+     context.input.path like "~/rsi/candidates/*" ||
+     (context.dbox has res_tags &&
+      context.dbox.res_tags.contains("res:rsi-candidate"))) &&
+    ((context.dbox has res_integ && !context.dbox.res_integ.isEmpty()) ||
+     !context.dbox.payload_integ_classes.isEmpty() ||
+     (context.dbox has res_conf && !context.dbox.res_conf.isEmpty()) ||
+     !context.dbox.payload_conf_classes.isEmpty())
+};
+
+@id("promoter_forbid_tainted_promotion_write")
+@description("Reject promotion writes or moves into delivery and knowledge whenever any integrity or confidentiality taint is present.")
+forbid (
+    principal in Box::Role::"promoter",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    (context.input.path like "/workspace/delivery/*" ||
+     context.input.path like "~/rsi/delivery/*" ||
+     context.input.path like "/workspace/knowledge/*" ||
+     context.input.path like "~/rsi/knowledge/*" ||
+     (context.dbox has res_tags &&
+      (context.dbox.res_tags.contains("res:rsi-delivery") ||
+       context.dbox.res_tags.contains("res:rsi-knowledge")))) &&
+    ((context.dbox has res_integ && !context.dbox.res_integ.isEmpty()) ||
+     !context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty() ||
+     (context.dbox has res_conf && !context.dbox.res_conf.isEmpty()) ||
+     !context.dbox.conf_classes.isEmpty() ||
+     !context.dbox.payload_conf_classes.isEmpty())
+};
+
+@id("role_rsi_redactor_candidates_read")
+@description("Allow direct rsi-redactor principals to inspect candidate files staged for confidentiality review.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("rsi-redactor") &&
+    (context.input.path like "/workspace/candidates/*" ||
+     context.input.path like "~/rsi/candidates/*")
+};
+
+@id("role_rsi_redactor_review_status")
+@description("Allow direct rsi-redactor principals to update candidate file completion review statuses.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("rsi-redactor")
+};
+
+@id("role_rsi_redactor_declassify")
+@description("Allow direct rsi-redactor principals to declassify candidate objects carrying only secret:rsi or secret:env confidentiality classes.")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("rsi-redactor") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:rsi", "secret:env"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};

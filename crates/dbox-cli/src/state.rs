@@ -19,6 +19,8 @@ pub struct OwnershipState {
     pub openhands: Option<OpenHandsState>,
     #[serde(default)]
     pub paseo: Option<PaseoState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rsi: Option<RsiState>,
     #[serde(default)]
     pub starter_pack: Option<StarterPackMetadata>,
     #[serde(default)]
@@ -33,6 +35,7 @@ impl Default for OwnershipState {
             grimsel: None,
             openhands: None,
             paseo: None,
+            rsi: None,
             starter_pack: None,
             last_backup_id: None,
         }
@@ -122,6 +125,115 @@ pub struct PaseoState {
     #[serde(default)]
     pub paseo_version: Option<String>,
     pub installed_at: u64,
+}
+
+/// Optional custom POSIX directory overrides for an InferRSI workspace.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RsiDirOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidates_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knowledge_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_dir: Option<String>,
+}
+
+impl RsiDirOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.target_dir.is_none()
+            && self.candidates_dir.is_none()
+            && self.harness_dir.is_none()
+            && self.knowledge_dir.is_none()
+            && self.delivery_dir.is_none()
+            && self.private_dir.is_none()
+    }
+}
+
+/// Non-secret metadata for a minted InferRSI Agent Key (never stores raw key secrets).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RsiKeyMetadata {
+    pub env_var: String,
+    pub key_id: String,
+    pub agent_id: String,
+    pub role: String,
+    pub require_delegation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ns: Option<i64>,
+}
+
+/// Non-secret metadata for a single initialized InferRSI workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RsiWorkspaceState {
+    pub workspace_id: String,
+    pub output_dir: PathBuf,
+    pub pdp_url: String,
+    #[serde(default)]
+    pub offline: bool,
+    #[serde(default)]
+    pub custom_dirs: RsiDirOverrides,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policy_doc_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<RsiKeyMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_cleanup: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_remote_model_cleanup: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_files_cleaned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cleanup_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_offline_render_dir: Option<PathBuf>,
+    pub initialized_at: u64,
+}
+
+/// Non-secret pre-RSI snapshot for a specific Grimsel PDP URL, used for compensating
+/// rollback and clean restoration when the last active RSI workspace detaches.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RsiPdpBaseline {
+    pub prior_registry_toml: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_generation: Option<u64>,
+    #[serde(default)]
+    pub replace_model: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_role_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_agent_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_resource_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_doc_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_stock_doc_ids: Vec<String>,
+}
+
+/// Persisted InferRSI integration state under `OwnershipState.rsi` (non-secret metadata only).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RsiState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_workspace: Option<String>,
+    #[serde(default)]
+    pub workspaces: BTreeMap<String, RsiWorkspaceState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pdp_baselines: BTreeMap<String, RsiPdpBaseline>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

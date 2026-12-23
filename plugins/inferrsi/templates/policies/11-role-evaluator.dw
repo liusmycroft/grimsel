@@ -1,0 +1,58 @@
+// Layer 1 (role): Direct-role inspection, review status, and integrity endorsement permissions for "harness-evaluator".
+
+@id("role_evaluator_fs_read")
+@description("Allow direct harness-evaluator principals to read target repository, candidates, frozen evaluation harness, and knowledge.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("harness-evaluator") &&
+    (context.input.path == "/workspace/target" ||
+     context.input.path like "/workspace/target/*" ||
+     context.input.path == "~/rsi/target" ||
+     context.input.path like "~/rsi/target/*" ||
+     context.input.path == "/workspace/candidates" ||
+     context.input.path like "/workspace/candidates/*" ||
+     context.input.path == "~/rsi/candidates" ||
+     context.input.path like "~/rsi/candidates/*" ||
+     context.input.path == "/workspace/harness" ||
+     context.input.path like "/workspace/harness/*" ||
+     context.input.path == "~/rsi/harness" ||
+     context.input.path like "~/rsi/harness/*" ||
+     context.input.path == "/workspace/knowledge" ||
+     context.input.path like "/workspace/knowledge/*" ||
+     context.input.path == "~/rsi/knowledge" ||
+     context.input.path like "~/rsi/knowledge/*")
+};
+
+@id("role_evaluator_review_status")
+@description("Allow direct harness-evaluator principals to transition candidate file completion review statuses.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("harness-evaluator")
+};
+
+@id("role_evaluator_endorse_candidate")
+@description("Allow direct harness-evaluator principals to endorse candidate artifacts by removing only untrusted:rsi integrity classes while preserving confidentiality labels.")
+permit (
+    principal,
+    action == Box::Action::"taint:endorse",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("harness-evaluator") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_integ_classes.isEmpty() &&
+    ["untrusted:rsi"].containsAll(context.dbox.transition.from_integ_classes) &&
+    !context.dbox.transition.removed_integ_classes.isEmpty() &&
+    ["untrusted:rsi"].containsAll(context.dbox.transition.removed_integ_classes)
+};

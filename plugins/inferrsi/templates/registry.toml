@@ -1,0 +1,128 @@
+# Grimsel Global Registry for InferRSI self-improvement workflows.
+# Declares objective principal roles and resource classifications only;
+# all authorization and information-flow rules live in policies/*.dw.
+
+[roles]
+# Non-transitive role graph: evolver, evaluator, promoter, and redactor stay strictly isolated.
+evolver = []
+sub-evolver = []
+harness-evaluator = []
+promoter = []
+rsi-redactor = []
+
+[[agents]]
+id = "rsi-evolver"
+description = "Primary InferRSI coding agent modifying the target repository and emitting candidate artifacts."
+roles = ["evolver"]
+require_delegation = false
+
+[[agents]]
+id = "rsi-sub-evolver"
+description = "Delegated InferRSI worker sub-session; requires a valid chained-HMAC Delegation Permit."
+roles = ["sub-evolver"]
+require_delegation = true
+
+[[agents]]
+id = "rsi-evaluator"
+description = "Independent benchmark and final-retest harness principal authorized to endorse passing candidates."
+roles = ["harness-evaluator"]
+require_delegation = false
+
+[[agents]]
+id = "rsi-promoter"
+description = "Promotion gate principal authorized to publish clean, endorsed candidates into delivery and knowledge."
+roles = ["promoter"]
+require_delegation = false
+
+[[agents]]
+id = "rsi-redactor"
+description = "Dedicated confidentiality redaction principal authorized to declassify cleared RSI secrets."
+roles = ["rsi-redactor"]
+require_delegation = false
+
+# Wildcard fallback entries for dynamically named per-round evolver sessions.
+# Exact agent IDs take precedence; wildcards grant effective_roles only (never direct_roles).
+[[agents]]
+id = "rsi-evolver-*"
+description = "Dynamic per-round InferRSI evolver session."
+roles = ["evolver"]
+require_delegation = false
+
+[[agents]]
+id = "rsi-sub-*"
+description = "Dynamic delegated InferRSI sub-evolver session."
+roles = ["sub-evolver"]
+require_delegation = true
+
+[[resources]]
+id = "rsi-target-repo"
+description = "Mutable target inference engine repository under optimization."
+match = ["fs:/workspace/target/**", "fs:~/rsi/target/**"]
+tags = ["res:rsi-target"]
+
+[[resources]]
+id = "rsi-candidates"
+description = "Untrusted candidate patches, binaries, and reports produced by evolver sessions."
+match = ["fs:/workspace/candidates/**", "fs:~/rsi/candidates/**"]
+tags = ["res:rsi-candidate", "untrusted:rsi:candidate"]
+
+[[resources]]
+id = "rsi-harness-frozen"
+description = "Frozen evaluation harness, benchmark suites, and baseline references."
+match = ["fs:/workspace/harness/**", "fs:~/rsi/harness/**"]
+tags = ["res:rsi-harness-frozen"]
+
+[[resources]]
+id = "rsi-knowledge"
+description = "Curated long-term optimization knowledge base (read-only to evolvers)."
+match = ["fs:/workspace/knowledge/**", "fs:~/rsi/knowledge/**"]
+tags = ["res:rsi-knowledge"]
+
+[[resources]]
+id = "rsi-delivery"
+description = "Final promoted delivery artifacts cleared by independent endorsement and IFC checks."
+match = ["fs:/workspace/delivery/**", "fs:~/rsi/delivery/**"]
+tags = ["res:rsi-delivery"]
+
+[[resources]]
+id = "rsi-secrets"
+description = "Private weights, credentials, and environment files guarded against exfiltration and promotion leakage."
+match = [
+    "fs:/**/.env",
+    "fs:/**/.env.*",
+    "fs:~/**/.env",
+    "fs:~/**/.env.*",
+    "fs:/workspace/private/**",
+    "fs:~/rsi/private/**",
+]
+tags = ["secret:rsi:private"]
+
+[[resources]]
+id = "rsi-env-secrets"
+description = "Environment secret files tagged under the secret:env confidentiality class for rsi-redactor declassification."
+match = [
+    "fs:/**/.env",
+    "fs:/**/.env.*",
+    "fs:~/**/.env",
+    "fs:~/**/.env.*",
+]
+tags = ["secret:env:rsi"]
+
+[[resources]]
+id = "rsi-shared-cache"
+description = "Shared internal cache and key-value endpoints tracked as shared external stores."
+match = [
+    "http:cache.internal/**",
+    "net:cache.internal",
+    "http:kv.internal/**",
+    "net:kv.internal",
+]
+tags = ["res:rsi-shared-cache"]
+shared = true
+
+[[resources]]
+id = "rsi-eval-channel"
+description = "Bounded closed-enum verdict channel for benchmark pass/fail signaling."
+match = ["channel:rsi-verdict"]
+enum_values = ["pass", "fail", "inconclusive"]
+max_bits = 8
