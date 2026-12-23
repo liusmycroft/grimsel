@@ -1,0 +1,162 @@
+// Layer 1 (role): Release summary generation ("reporter"), automated confidentiality
+// declassification ("env-redactor"), and zero-taint final delivery gate ("deliverer").
+
+@id("role_reporter_fs_read")
+@description("Allow reporter principals to read restricted environment context, endorsed candidate patches, approved task specs, and staged outbox files.")
+permit (
+    principal in Box::Role::"reporter",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/restricted" ||
+    context.input.path like "/workspace/restricted/*" ||
+    context.input.path == "/workspace/candidates" ||
+    context.input.path like "/workspace/candidates/*" ||
+    context.input.path == "/workspace/approved" ||
+    context.input.path like "/workspace/approved/*" ||
+    context.input.path == "/workspace/outbox" ||
+    context.input.path like "/workspace/outbox/*"
+};
+
+@id("role_reporter_outbox_write")
+@description("Allow reporter principals to write and move release summary drafts into /workspace/outbox/*; outbound network egress remains blocked.")
+permit (
+    principal in Box::Role::"reporter",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context.input.path like "/workspace/outbox/*"
+};
+
+@id("role_env_redactor_outbox_read")
+@description("Allow direct env-redactor principals to inspect summary drafts staged under /workspace/outbox/*.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("env-redactor") &&
+    (context.input.path == "/workspace/outbox" ||
+     context.input.path like "/workspace/outbox/*")
+};
+
+@id("role_env_redactor_review_status")
+@description("Allow direct env-redactor principals to transition outbox file completion review statuses.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("env-redactor")
+};
+
+@id("role_env_redactor_declassify")
+@description("Allow direct env-redactor principals to declassify outbox summaries carrying only secret:env confidentiality classes.")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("env-redactor") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:env"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};
+
+@id("outbox_block_unredacted_read")
+@description("Block downstream principals from reading outbox files until declassification clears res_conf.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (context.input.path like "/workspace/outbox/*" ||
+     (context has dbox &&
+      context.dbox has res_tags &&
+      context.dbox.res_tags.contains("res:outbox"))) &&
+    context has dbox &&
+    context.dbox has res_conf &&
+    !context.dbox.res_conf.isEmpty()
+}
+unless {
+    context.dbox.direct_roles.contains("env-redactor")
+};
+
+@id("role_deliverer_fs_read")
+@description("Allow deliverer principals to read verified candidates, cleared outbox summaries, and delivery files subject to strict zero-taint gates.")
+permit (
+    principal in Box::Role::"deliverer",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/candidates" ||
+    context.input.path like "/workspace/candidates/*" ||
+    context.input.path == "/workspace/outbox" ||
+    context.input.path like "/workspace/outbox/*" ||
+    context.input.path == "/workspace/delivery" ||
+    context.input.path like "/workspace/delivery/*"
+};
+
+@id("role_deliverer_delivery_write")
+@description("Allow deliverer principals to write and move cleared deliverables into /workspace/delivery/* subject to strict zero-taint gates.")
+permit (
+    principal in Box::Role::"deliverer",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context.input.path like "/workspace/delivery/*"
+};
+
+@id("deliverer_require_trusted_dbox_context")
+@description("Fail closed for deliverer filesystem actions whenever trusted context.dbox is absent.")
+forbid (
+    principal in Box::Role::"deliverer",
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    !(context has dbox)
+};
+
+@id("deliverer_forbid_tainted_read_or_write")
+@description("Reject any deliverer read, write, or move whenever any integrity or confidentiality label remains on the resource, principal, or payload.")
+forbid (
+    principal in Box::Role::"deliverer",
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    ((context.dbox has res_integ && !context.dbox.res_integ.isEmpty()) ||
+     !context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty() ||
+     (context.dbox has res_conf && !context.dbox.res_conf.isEmpty()) ||
+     !context.dbox.conf_classes.isEmpty() ||
+     !context.dbox.payload_conf_classes.isEmpty())
+};

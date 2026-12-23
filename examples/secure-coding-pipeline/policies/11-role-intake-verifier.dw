@@ -1,0 +1,86 @@
+// Layer 1 (role): Direct-role intake verification and web-taint endorsement for "intake-verifier".
+
+@id("role_intake_verifier_fs_read")
+@description("Allow direct intake-verifier principals to read staged intake drafts and approved task specifications.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("intake-verifier") &&
+    (context.input.path == "/workspace/intake" ||
+     context.input.path like "/workspace/intake/*" ||
+     context.input.path == "/workspace/approved" ||
+     context.input.path like "/workspace/approved/*")
+};
+
+@id("role_intake_verifier_approved_write")
+@description("Allow direct intake-verifier principals to publish verified task specifications into /workspace/approved/*.")
+permit (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("intake-verifier") &&
+    context.input.path like "/workspace/approved/*"
+};
+
+@id("intake_verifier_forbid_tainted_approved_write")
+@description("Block writing into /workspace/approved/* whenever any integrity or confidentiality taint remains on the principal or payload.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    (context.input.path like "/workspace/approved/*" ||
+     (context.dbox has res_tags &&
+      context.dbox.res_tags.contains("res:approved"))) &&
+    ((context.dbox has res_integ && !context.dbox.res_integ.isEmpty()) ||
+     !context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty() ||
+     (context.dbox has res_conf && !context.dbox.res_conf.isEmpty()) ||
+     !context.dbox.conf_classes.isEmpty() ||
+     !context.dbox.payload_conf_classes.isEmpty())
+};
+
+@id("role_intake_verifier_review_status")
+@description("Allow direct intake-verifier principals to update intake file completion review statuses.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("intake-verifier")
+};
+
+@id("role_intake_verifier_endorse_web")
+@description("Allow direct intake-verifier principals to endorse intake artifacts by removing only untrusted:web integrity classes while preserving confidentiality labels.")
+permit (
+    principal,
+    action == Box::Action::"taint:endorse",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("intake-verifier") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_integ_classes.isEmpty() &&
+    ["untrusted:web"].containsAll(context.dbox.transition.from_integ_classes) &&
+    !context.dbox.transition.removed_integ_classes.isEmpty() &&
+    ["untrusted:web"].containsAll(context.dbox.transition.removed_integ_classes) &&
+    context.dbox.transition.removed_conf.isEmpty()
+};

@@ -1,0 +1,98 @@
+// Layer 1 (role): Isolated verification permissions for "test-runner" (zero egress, zero delivery)
+// and direct-role candidate endorsement permissions for "evaluator".
+
+@id("role_test_runner_fs_read")
+@description("Allow test-runner principals to read repository source, candidate patches, and frozen acceptance harness files.")
+permit (
+    principal in Box::Role::"test-runner",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/repo" ||
+    context.input.path like "/workspace/repo/*" ||
+    context.input.path == "/workspace/candidates" ||
+    context.input.path like "/workspace/candidates/*" ||
+    context.input.path == "/workspace/harness" ||
+    context.input.path like "/workspace/harness/*"
+};
+
+@id("role_test_runner_tmp_write_delete")
+@description("Allow test-runner principals to write, move, and clean temporary build/test scratch files under /tmp/* only.")
+permit (
+    principal in Box::Role::"test-runner",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    context.input.path like "/tmp/*"
+};
+
+@id("role_test_runner_shell_exec")
+@description("Allow test-runner principals to execute isolated build and acceptance test commands inside /workspace/repo or /tmp with zero network egress.")
+permit (
+    principal in Box::Role::"test-runner",
+    action in [
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+)
+when {
+    context.input.cwd == "/workspace/repo" ||
+    context.input.cwd like "/workspace/repo/*" ||
+    context.input.cwd == "/tmp" ||
+    context.input.cwd like "/tmp/*"
+};
+
+@id("role_evaluator_fs_read")
+@description("Allow direct evaluator principals to inspect candidate patches, approved specs, and frozen harness files.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("evaluator") &&
+    (context.input.path == "/workspace/candidates" ||
+     context.input.path like "/workspace/candidates/*" ||
+     context.input.path == "/workspace/approved" ||
+     context.input.path like "/workspace/approved/*" ||
+     context.input.path == "/workspace/harness" ||
+     context.input.path like "/workspace/harness/*")
+};
+
+@id("role_evaluator_review_status")
+@description("Allow direct evaluator principals to update candidate file completion review statuses.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("evaluator")
+};
+
+@id("role_evaluator_endorse_candidate")
+@description("Allow direct evaluator principals to endorse verified candidate patches by removing only untrusted:candidate integrity classes while preserving confidentiality labels.")
+permit (
+    principal,
+    action == Box::Action::"taint:endorse",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("evaluator") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_integ_classes.isEmpty() &&
+    ["untrusted:candidate"].containsAll(context.dbox.transition.from_integ_classes) &&
+    !context.dbox.transition.removed_integ_classes.isEmpty() &&
+    ["untrusted:candidate"].containsAll(context.dbox.transition.removed_integ_classes) &&
+    context.dbox.transition.removed_conf.isEmpty()
+};

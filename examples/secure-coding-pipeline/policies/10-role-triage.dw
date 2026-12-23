@@ -1,0 +1,31 @@
+// Layer 1 (role): Intake triage permissions for "triage-agent".
+// Strictly read-only on /workspace/external/** and write-only into /workspace/intake/**;
+// default-deny with zero shell, repository, delivery, or network egress permits.
+
+@id("role_triage_external_and_intake_read")
+@description("Allow triage-agent principals to read untrusted external issue reports, traces, and staged intake drafts.")
+permit (
+    principal in Box::Role::"triage-agent",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/external" ||
+    context.input.path like "/workspace/external/*" ||
+    context.input.path == "/workspace/intake" ||
+    context.input.path like "/workspace/intake/*"
+};
+
+@id("role_triage_intake_write")
+@description("Allow triage-agent principals to write and move structured intake drafts inside /workspace/intake/* only.")
+permit (
+    principal in Box::Role::"triage-agent",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context.input.path like "/workspace/intake/*"
+};

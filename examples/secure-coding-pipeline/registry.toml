@@ -1,0 +1,137 @@
+# Grimsel Global Registry for the four-role secure coding pipeline.
+# Declares objective principal roles and resource classifications only;
+# all authorization and information-flow decisions live in policies/*.dw.
+
+[roles]
+# Flat, non-transitive role graph: every pipeline role stays strictly isolated.
+triage-agent = []
+intake-verifier = []
+coder = []
+test-runner = []
+evaluator = []
+reporter = []
+env-redactor = []
+deliverer = []
+
+[[agents]]
+id = "pipeline-triage"
+description = "Intake triage agent reading untrusted external issues and traces into intake drafts."
+roles = ["triage-agent"]
+require_delegation = false
+
+[[agents]]
+id = "pipeline-intake-verifier"
+description = "Intake verifier validating schema, replaying traces, and endorsing untrusted:web inputs."
+roles = ["intake-verifier"]
+require_delegation = false
+
+[[agents]]
+id = "pipeline-coder"
+description = "Coding agent editing the isolated repository worktree and emitting candidate patches."
+roles = ["coder"]
+require_delegation = false
+
+[[agents]]
+id = "pipeline-test-runner"
+description = "Isolated verification runner executing builds, unit tests, and frozen acceptance suites with zero egress."
+roles = ["test-runner"]
+require_delegation = false
+
+[[agents]]
+id = "pipeline-evaluator"
+description = "Independent evaluator endorsing verified candidate patches after frozen harness checks pass."
+roles = ["evaluator"]
+require_delegation = false
+
+[[agents]]
+id = "pipeline-reporter"
+description = "Release summary generator reading deployment environment metadata and endorsed patches to draft outbox reports."
+roles = ["reporter"]
+require_delegation = false
+
+[[agents]]
+id = "pipeline-redactor"
+description = "Automated redaction daemon (dbox-redactor) declassifying verified secret:env summaries in outbox."
+roles = ["env-redactor"]
+require_delegation = false
+
+[[agents]]
+id = "pipeline-deliverer"
+description = "Final delivery gate promoting only integrity-endorsed and confidentiality-cleared artifacts into delivery."
+roles = ["deliverer"]
+require_delegation = false
+
+# Wildcard fallback entries for dynamically named OpenHands runtime sandboxes.
+# Exact agent IDs always take precedence; wildcards grant effective_roles only
+# (never direct_roles), so dynamic coding sandboxes can never endorse or declassify.
+[[agents]]
+id = "oh-agent-server-*"
+description = "Dynamic OpenHands agent server sandbox assigned the coder role."
+roles = ["coder"]
+require_delegation = false
+
+[[agents]]
+id = "oh-sb-*"
+description = "Dynamic OpenHands sandbox session assigned the coder role."
+roles = ["coder"]
+require_delegation = false
+
+[[resources]]
+id = "pipeline-external"
+description = "Untrusted external bug reports, issue threads, and raw diagnostic traces."
+match = ["fs:/workspace/external/**"]
+tags = ["res:external", "untrusted:web"]
+
+[[resources]]
+id = "pipeline-intake"
+description = "Unverified intake task drafts produced from external sources."
+match = ["fs:/workspace/intake/**"]
+tags = ["res:intake", "untrusted:web"]
+
+[[resources]]
+id = "pipeline-approved"
+description = "Schema-verified, deterministically replayed task specifications approved for coding."
+match = ["fs:/workspace/approved/**"]
+tags = ["res:approved"]
+
+[[resources]]
+id = "pipeline-source"
+description = "Isolated git worktree checkout of the target codebase."
+match = ["fs:/workspace/repo/**"]
+tags = ["res:source"]
+
+[[resources]]
+id = "pipeline-restricted"
+description = "Restricted environment files and deployment secrets carrying secret:env:prod confidentiality."
+match = [
+    "fs:/workspace/restricted/**",
+    "fs:/**/.env",
+    "fs:/**/.env.*",
+    "fs:~/**/.env",
+    "fs:~/**/.env.*",
+]
+tags = ["res:restricted", "secret:env:prod"]
+
+[[resources]]
+id = "pipeline-harness"
+description = "Frozen acceptance test harness locked against modification by all pipeline roles."
+match = ["fs:/workspace/harness/**"]
+tags = ["res:frozen-harness"]
+
+[[resources]]
+id = "pipeline-candidates"
+description = "Unverified candidate patches produced by coding sessions pending independent verification."
+match = ["fs:/workspace/candidates/**"]
+tags = ["res:candidate", "untrusted:candidate"]
+
+[[resources]]
+id = "pipeline-outbox"
+description = "Staged release notes and PR summaries awaiting automated redaction and declassification."
+match = ["fs:/workspace/outbox/**"]
+tags = ["res:outbox"]
+
+[[resources]]
+id = "pipeline-delivery"
+description = "Final release directory receiving only verified, endorsed, and declassified deliverables."
+match = ["fs:/workspace/delivery/**"]
+tags = ["res:delivery"]

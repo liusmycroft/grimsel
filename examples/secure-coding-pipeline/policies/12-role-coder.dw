@@ -1,0 +1,183 @@
+// Layer 1 (role): Coding permissions and isolation boundaries for "coder"
+// (including dynamic OpenHands coding sandboxes matched via wildcard fallbacks).
+
+@id("role_coder_fs_read")
+@description("Allow coder principals to read approved task specs, isolated repository sources, and their candidate patch area.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/approved" ||
+    context.input.path like "/workspace/approved/*" ||
+    context.input.path == "/workspace/repo" ||
+    context.input.path like "/workspace/repo/*" ||
+    context.input.path == "/workspace/candidates" ||
+    context.input.path like "/workspace/candidates/*"
+};
+
+@id("role_coder_fs_write_move")
+@description("Allow coder principals to write and move files inside /workspace/repo/*, /workspace/candidates/*, and /tmp/*.")
+permit (
+    principal in Box::Role::"coder",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context.input.path like "/workspace/repo/*" ||
+    context.input.path like "/workspace/candidates/*" ||
+    context.input.path like "/tmp/*"
+};
+
+@id("role_coder_fs_delete")
+@description("Allow coder principals to delete files inside /workspace/repo/* and /tmp/*; global integrity guards remain enforced.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"fs:delete",
+    resource
+)
+when {
+    context.input.path like "/workspace/repo/*" ||
+    context.input.path like "/tmp/*"
+};
+
+@id("role_coder_shell_exec")
+@description("Allow coder principals to run Shell built-ins from /workspace (to enter /workspace/repo or read /workspace/approved), /workspace/repo, or /tmp; every file operation remains governed by fs:* rules.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"shell:exec",
+    resource
+)
+when {
+    context.input.cwd == "/workspace" ||
+    context.input.cwd == "/workspace/repo" ||
+    context.input.cwd like "/workspace/repo/*" ||
+    context.input.cwd == "/tmp" ||
+    context.input.cwd like "/tmp/*"
+};
+
+@id("role_coder_shell_spawn")
+@description("Allow coder principals to spawn contained build and test binaries strictly inside /workspace/repo or /tmp working directories.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"shell:spawn",
+    resource
+)
+when {
+    context.input.cwd == "/workspace/repo" ||
+    context.input.cwd like "/workspace/repo/*" ||
+    context.input.cwd == "/tmp" ||
+    context.input.cwd like "/tmp/*"
+};
+
+@id("role_coder_approved_http")
+@description("Allow coder principals to send HTTP requests only to approved model APIs and package registries; global confidentiality egress guardrails remain enforced.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"http:request",
+    resource
+)
+when {
+    context.input.host == "registry.npmjs.org" ||
+    context.input.host == "pypi.org" ||
+    context.input.host == "files.pythonhosted.org" ||
+    context.input.host == "crates.io" ||
+    context.input.host == "index.crates.io" ||
+    context.input.host == "static.crates.io" ||
+    context.input.host == "github.com" ||
+    context.input.host == "api.github.com" ||
+    context.input.host == "api.openai.com" ||
+    context.input.host == "chatgpt.com" ||
+    context.input.host == "auth.openai.com" ||
+    context.input.host == "api.anthropic.com" ||
+    context.input.host == "generativelanguage.googleapis.com" ||
+    context.input.host == "openrouter.ai" ||
+    context.input.host == "api.deepseek.com" ||
+    context.input.host == "api.x.ai" ||
+    context.input.host == "api.mistral.ai" ||
+    context.input.host == "api.groq.com"
+};
+
+@id("role_coder_approved_net")
+@description("Allow coder principals to open outbound L4 connections only to approved model APIs and package registries; global confidentiality egress guardrails remain enforced.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"net:connect",
+    resource
+)
+when {
+    context.input.host == "registry.npmjs.org" ||
+    context.input.host == "pypi.org" ||
+    context.input.host == "files.pythonhosted.org" ||
+    context.input.host == "crates.io" ||
+    context.input.host == "index.crates.io" ||
+    context.input.host == "static.crates.io" ||
+    context.input.host == "github.com" ||
+    context.input.host == "api.github.com" ||
+    context.input.host == "api.openai.com" ||
+    context.input.host == "chatgpt.com" ||
+    context.input.host == "auth.openai.com" ||
+    context.input.host == "api.anthropic.com" ||
+    context.input.host == "generativelanguage.googleapis.com" ||
+    context.input.host == "openrouter.ai" ||
+    context.input.host == "api.deepseek.com" ||
+    context.input.host == "api.x.ai" ||
+    context.input.host == "api.mistral.ai" ||
+    context.input.host == "api.groq.com"
+};
+
+@id("role_coder_approved_ws")
+@description("Allow coder principals to open WebSocket connections only to approved LLM API endpoints; global confidentiality egress guardrails remain enforced.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"websocket:connect",
+    resource
+)
+when {
+    context.input.host == "api.openai.com" ||
+    context.input.host == "chatgpt.com" ||
+    context.input.host == "auth.openai.com" ||
+    context.input.host == "api.anthropic.com" ||
+    context.input.host == "generativelanguage.googleapis.com" ||
+    context.input.host == "openrouter.ai" ||
+    context.input.host == "api.deepseek.com" ||
+    context.input.host == "api.x.ai" ||
+    context.input.host == "api.mistral.ai" ||
+    context.input.host == "api.groq.com"
+};
+
+@id("role_coder_forbid_protected_zones")
+@description("Explicitly forbid coder principals from reading or modifying external inputs, unverified intake drafts, restricted secrets, frozen harness suites, or final delivery outputs.")
+forbid (
+    principal in Box::Role::"coder",
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     (context.dbox.res_tags.contains("res:external") ||
+      context.dbox.res_tags.contains("res:intake") ||
+      context.dbox.res_tags.contains("res:restricted") ||
+      context.dbox.res_tags.contains("res:frozen-harness") ||
+      context.dbox.res_tags.contains("res:delivery"))) ||
+    context.input.path == "/workspace/external" ||
+    context.input.path like "/workspace/external/*" ||
+    context.input.path == "/workspace/intake" ||
+    context.input.path like "/workspace/intake/*" ||
+    context.input.path == "/workspace/restricted" ||
+    context.input.path like "/workspace/restricted/*" ||
+    context.input.path == "/workspace/harness" ||
+    context.input.path like "/workspace/harness/*" ||
+    context.input.path == "/workspace/delivery" ||
+    context.input.path like "/workspace/delivery/*"
+};
