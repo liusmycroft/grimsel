@@ -19,7 +19,8 @@ const EXPECTED_AGENT_ENTITY_DECLS: usize = 1;
 const MCP_CALL_OUTPUT_EXTENSION: &str = r#"
 type McpCallOutput = {
   outcome?: String,
-  content_sha256?: String
+  content_sha256?: String,
+  scope?: String
 };
 "#;
 
@@ -545,6 +546,11 @@ fn is_valid_cedar_ident(ident: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn starts_with_field_colon(rest: &str) -> bool {
+    (rest.starts_with(':') && !rest.starts_with("::"))
+        || (rest.starts_with("?:") && !rest.starts_with("?::"))
+}
+
 /// Checks whether a Cedar record body `{ ... }` (excluding its outer braces) declares a
 /// top-level attribute named `attr` (at brace depth 0).
 fn record_body_has_top_level_field(body: &str, attr: &str) -> bool {
@@ -570,7 +576,7 @@ fn record_body_has_top_level_field(body: &str, attr: &str) -> bool {
                         i += 1;
                         if depth == 0 && &body[start..end] == attr {
                             let rest = body[i..].trim_start();
-                            if rest.starts_with(':') || rest.starts_with("?:") {
+                            if starts_with_field_colon(rest) {
                                 return true;
                             }
                         }
@@ -595,7 +601,7 @@ fn record_body_has_top_level_field(body: &str, attr: &str) -> bool {
                 }
                 if &body[start..i] == attr {
                     let rest = body[i..].trim_start();
-                    if rest.starts_with(':') || rest.starts_with("?:") {
+                    if starts_with_field_colon(rest) {
                         return true;
                     }
                 }
@@ -606,10 +612,146 @@ fn record_body_has_top_level_field(body: &str, attr: &str) -> bool {
     false
 }
 
-/// Finds the byte range `(open_brace, close_brace)` of a top-level `context: { ... }` record
-/// inside an `appliesTo { ... }` body (excluding outer braces).
-fn find_top_level_context_record(body: &str) -> Option<(usize, usize)> {
+/// Computes the separator prefix to prepend when inserting a new field at the end of a Cedar
+/// record or `appliesTo` body, ignoring trailing `//` line comments so trailing commas or
+/// comment-only bodies do not receive extraneous commas.
+fn record_body_insertion_prefix(body: &str) -> &'static str {
     let bytes = body.as_bytes();
+    let mut i = 0usize;
+    let mut last_code_byte: Option<u8> = None;
+    let mut ended_in_comment = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    ended_in_comment = true;
+                }
+            }
+            b'"' => {
+                last_code_byte = Some(b'"');
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b if b.is_ascii_whitespace() => {
+                i += 1;
+            }
+            b => {
+                last_code_byte = Some(b);
+                i += 1;
+            }
+        }
+    }
+    match (last_code_byte, ended_in_comment) {
+        (None, true) | (Some(b','), true) => "\n",
+        (None, false) | (Some(b','), false) => " ",
+        (Some(_), true) => "\n, ",
+        (Some(_), false) => ", ",
+    }
+}
+
+/// Finds the byte range `(open_brace, close_brace)` of a top-level attribute whose type is an
+/// inline record (`<attr>: { ... }` or `<attr>?: { ... }`) inside a Cedar record or `appliesTo`
+/// body (excluding outer braces).
+fn find_top_level_record_field(body: &str, attr: &str) -> Option<(usize, usize)> {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                let mut end = None;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        end = Some(i);
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if depth == 0
+                    && let Some(end_idx) = end
+                    && &body[start..end_idx] == attr
+                    && let Some(range) = parse_field_inline_record(body, i)
+                {
+                    return Some(range);
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b if depth == 0 && (b.is_ascii_alphabetic() || b == b'_') => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if &body[start..i] == attr
+                    && let Some(range) = parse_field_inline_record(body, i)
+                {
+                    return Some(range);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn parse_field_inline_record(body: &str, after_name: usize) -> Option<(usize, usize)> {
+    let bytes = body.as_bytes();
+    let mut j = after_name;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'?') {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b':') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'{') {
+        find_matching_brace(body, j).map(|close| (j, close))
+    } else {
+        None
+    }
+}
+
+/// Finds the byte range `(open_brace, close_brace)` of a top-level `type <type_name> = { ... }`
+/// declaration inside `source` (at brace depth 0).
+fn find_type_record_body(source: &str, type_name: &str) -> Option<(usize, usize)> {
+    let bytes = source.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;
     while i < bytes.len() {
@@ -633,11 +775,11 @@ fn find_top_level_context_record(body: &str) -> Option<(usize, usize)> {
                     }
                 }
             }
-            b'{' | b'[' => {
+            b'{' => {
                 depth += 1;
                 i += 1;
             }
-            b'}' | b']' => {
+            b'}' => {
                 depth = depth.saturating_sub(1);
                 i += 1;
             }
@@ -646,20 +788,30 @@ fn find_top_level_context_record(body: &str) -> Option<(usize, usize)> {
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                if &body[start..i] == "context" {
+                if &source[start..i] == "type" {
                     let mut j = i;
                     while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                         j += 1;
                     }
-                    if bytes.get(j) == Some(&b':') {
+                    let name_start = j;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
                         j += 1;
+                    }
+                    if &source[name_start..j] == type_name {
                         while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                             j += 1;
                         }
-                        if bytes.get(j) == Some(&b'{')
-                            && let Some(close) = find_matching_brace(body, j)
-                        {
-                            return Some((j, close));
+                        if bytes.get(j) == Some(&b'=') {
+                            j += 1;
+                            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                            if bytes.get(j) == Some(&b'{')
+                                && let Some(close) = find_matching_brace(source, j)
+                            {
+                                return Some((j, close));
+                            }
                         }
                     }
                 }
@@ -670,8 +822,63 @@ fn find_top_level_context_record(body: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// Injects `output?: Box::McpCallOutput` (when absent) and `dbox?: Box::DboxCtx` (when absent)
-/// into every `action ... appliesTo { ... }` declaration inside an MCP server schema fragment.
+/// Idempotently ensures that a `type <type_name> = { ... }` declaration inside `source`
+/// includes `field_name` (inserting `field_decl` when absent).
+fn ensure_type_record_field(
+    source: &str,
+    type_name: &str,
+    field_name: &str,
+    field_decl: &str,
+) -> String {
+    let Some((open, close)) = find_type_record_body(source, type_name) else {
+        return source.to_string();
+    };
+    let rec_body = &source[open + 1..close];
+    if record_body_has_top_level_field(rec_body, field_name) {
+        return source.to_string();
+    }
+    let trimmed = rec_body.trim_end();
+    let mut out = String::with_capacity(source.len() + field_decl.len() + 16);
+    if trimmed.is_empty() {
+        out.push_str(&source[..close]);
+        out.push_str("  ");
+        out.push_str(field_decl);
+        out.push('\n');
+        out.push_str(&source[close..]);
+    } else if trimmed.ends_with(',') {
+        out.push_str(&source[..close]);
+        if !rec_body.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("  ");
+        out.push_str(field_decl);
+        out.push('\n');
+        out.push_str(&source[close..]);
+    } else {
+        let last_line = trimmed.rsplit('\n').next().unwrap_or(trimmed);
+        if last_line.contains("//") {
+            out.push_str(&source[..close]);
+            if !rec_body.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(",\n  ");
+            out.push_str(field_decl);
+            out.push('\n');
+            out.push_str(&source[close..]);
+        } else {
+            let insert_at = open + 1 + trimmed.len();
+            out.push_str(&source[..insert_at]);
+            out.push_str(",\n  ");
+            out.push_str(field_decl);
+            out.push_str(&source[insert_at..]);
+        }
+    }
+    out
+}
+
+/// Injects `output?: Box::McpCallOutput` (when absent), `scope?: String` into inline
+/// `output?: { ... }` records (when absent), and `dbox?: Box::DboxCtx` into every
+/// `action ... appliesTo { ... }` declaration inside an MCP server schema fragment.
 fn augment_mcp_fragment_actions(fragment: &str) -> Result<String, String> {
     let bytes = fragment.as_bytes();
     let mut insertions: Vec<(usize, String)> = Vec::new();
@@ -712,7 +919,7 @@ fn augment_mcp_fragment_actions(fragment: &str) -> Result<String, String> {
                             .ok_or_else(|| "unclosed brace in `appliesTo` block".to_string())?;
                         let inner = &fragment[j + 1..close];
                         if let Some((ctx_open_rel, ctx_close_rel)) =
-                            find_top_level_context_record(inner)
+                            find_top_level_record_field(inner, "context")
                         {
                             let ctx_body = &inner[ctx_open_rel + 1..ctx_close_rel];
                             let has_output = record_body_has_top_level_field(ctx_body, "output");
@@ -723,29 +930,33 @@ fn augment_mcp_fragment_actions(fragment: &str) -> Result<String, String> {
                                         .to_string(),
                                 );
                             }
+                            if has_output
+                                && let Some((out_open_rel, out_close_rel)) =
+                                    find_top_level_record_field(ctx_body, "output")
+                            {
+                                let out_body = &ctx_body[out_open_rel + 1..out_close_rel];
+                                if !record_body_has_top_level_field(out_body, "scope") {
+                                    let out_prefix = record_body_insertion_prefix(out_body);
+                                    let out_insert_pos = j + 1 + ctx_open_rel + 1 + out_close_rel;
+                                    insertions.push((
+                                        out_insert_pos,
+                                        format!("{out_prefix}scope?: __cedar::String "),
+                                    ));
+                                }
+                            }
                             let mut parts = Vec::new();
                             if !has_output {
                                 parts.push("output?: Box::McpCallOutput");
                             }
                             parts.push("dbox?: Box::DboxCtx");
                             if !parts.is_empty() {
-                                let trimmed = ctx_body.trim();
-                                let prefix = if trimmed.is_empty() || trimmed.ends_with(',') {
-                                    " "
-                                } else {
-                                    ", "
-                                };
+                                let prefix = record_body_insertion_prefix(ctx_body);
                                 let insert_pos = j + 1 + ctx_close_rel;
                                 insertions
                                     .push((insert_pos, format!("{prefix}{} ", parts.join(", "))));
                             }
                         } else {
-                            let trimmed = inner.trim();
-                            let prefix = if trimmed.is_empty() || trimmed.ends_with(',') {
-                                " "
-                            } else {
-                                ", "
-                            };
+                            let prefix = record_body_insertion_prefix(inner);
                             insertions.push((
                                 close,
                                 format!(
@@ -832,6 +1043,11 @@ fn augment_actions_cedarschema(source: &str) -> Result<String, String> {
         return Err(format!(
             "expected exactly {EXPECTED_AGENT_ENTITY_DECLS} `entity Agent;` declaration in actions.cedarschema, found {agent_entity_replaced}"
         ));
+    }
+
+    if has_mcp_call_output {
+        augmented_body =
+            ensure_type_record_field(&augmented_body, "McpCallOutput", "scope", "scope?: String");
     }
 
     let mut augmented = String::with_capacity(
@@ -1756,17 +1972,33 @@ when {
         assert!(base.action_schema.contains("type McpCallOutput"));
         assert!(base.action_schema.contains("outcome?: String"));
         assert!(base.action_schema.contains("content_sha256?: String"));
+        assert!(base.action_schema.contains("scope?: String"));
         assert!(base.action_schema.contains("scoped_targets: Set<String>"));
         assert!(base.action_schema.contains("scoped_channels: Set<String>"));
 
-        // Upstream schema that already declares `type McpCallOutput` must not duplicate it.
+        // Upstream schema that already declares `type McpCallOutput` (with or without
+        // `scope?: String`) remains idempotent and exposes `scope?: String` exactly once.
         let aug_existing =
             augment_actions_cedarschema(ACTIONS_CEDARSCHEMA).expect("idempotent McpCallOutput");
         assert_eq!(aug_existing.matches("type McpCallOutput").count(), 1);
+        assert_eq!(aug_existing.matches("scope?: String").count(), 1);
+
+        let legacy_two_field = ACTIONS_CEDARSCHEMA.replace(
+            "type McpCallOutput = {\n  outcome?: String,\n  content_sha256?: String,\n  scope?: String\n};",
+            "type McpCallOutput = {\n  outcome?: String,\n  content_sha256?: String\n};",
+        );
+        assert!(!legacy_two_field.contains("scope?: String"));
+        let aug_legacy_two_field = augment_actions_cedarschema(&legacy_two_field)
+            .expect("inject scope into legacy McpCallOutput");
+        assert_eq!(
+            aug_legacy_two_field.matches("type McpCallOutput").count(),
+            1
+        );
+        assert_eq!(aug_legacy_two_field.matches("scope?: String").count(), 1);
 
         // Older upstream schema omitting `type McpCallOutput` and `output?: McpCallOutput`
-        // receives both safely without conflict.
-        let without_mcp_output = ACTIONS_CEDARSCHEMA
+        // receives both safely without conflict (including `scope?: String`).
+        let without_mcp_output = legacy_two_field
             .replace(
                 "type McpCallOutput = {\n  outcome?: String,\n  content_sha256?: String\n};\n",
                 "",
@@ -1779,6 +2011,7 @@ when {
         let aug_injected =
             augment_actions_cedarschema(&without_mcp_output).expect("inject McpCallOutput");
         assert_eq!(aug_injected.matches("type McpCallOutput").count(), 1);
+        assert_eq!(aug_injected.matches("scope?: String").count(), 1);
         assert!(aug_injected.contains("output?: McpCallOutput"));
 
         // Compose two external MCP server fragments (orders-mcp and notify-mcp).
@@ -2034,6 +2267,138 @@ namespace shadow_mcp {
         assert!(
             shadow_err.contains("reserved context attribute `dbox`"),
             "unexpected error: {shadow_err}"
+        );
+    }
+
+    #[test]
+    fn mcp_fragment_lexical_edges_qualifiers_trailing_comments_and_string_shadowing() {
+        // 1. Namespace qualifiers (`dbox::`, `output::`, `scope::`) must not be misclassified as
+        // top-level attributes by `record_body_has_top_level_field`.
+        assert!(!record_body_has_top_level_field(
+            "input: dbox::ToolInput, extra: output::ToolInput",
+            "dbox"
+        ));
+        assert!(!record_body_has_top_level_field(
+            "input: output::ToolInput",
+            "output"
+        ));
+        assert!(!record_body_has_top_level_field(
+            "reply: String, meta: scope::Meta",
+            "scope"
+        ));
+        assert!(record_body_has_top_level_field(
+            "input: dbox::ToolInput, dbox?: Box::DboxCtx",
+            "dbox"
+        ));
+
+        // 2. Trailing line comments after a comma or inside a comment-only record body must not
+        // produce duplicate or leading commas during augmentation.
+        let commented_frag = r#"
+namespace comment_mcp {
+  type PingInput = {
+    target: String
+  };
+  action "ping_comma_comment" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: {
+      input: PingInput,
+      output?: {
+        reply: String, // trailing comment after comma
+      }, // trailing comment after output
+    }
+  };
+  action "ping_comment_only_output" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: {
+      input: PingInput,
+      output?: {
+        // comment-only output record
+      }
+    }
+  };
+}
+"#;
+        let composed_comment = compose_box_and_mcp_schemas(&[McpSchemaEntry {
+            server: "comment-mcp".to_string(),
+            namespace: "comment_mcp".to_string(),
+            schema_cedar: commented_frag.to_string(),
+        }])
+        .expect(
+            "fragments with trailing line comments and comment-only records must compose cleanly",
+        );
+        assert!(
+            composed_comment
+                .action_schema
+                .contains("scope?: __cedar::String")
+        );
+        assert_eq!(record_body_insertion_prefix("// only comment"), "\n");
+        assert_eq!(record_body_insertion_prefix("reply: String, // note"), "\n");
+        assert_eq!(
+            record_body_insertion_prefix("reply: String // note"),
+            "\n, "
+        );
+
+        // 3. Injected inline `scope?: __cedar::String` uses the fully qualified Cedar primitive
+        // type and validates end-to-end against temporal policies matching `output.scope`.
+        let qualified_frag = r#"
+namespace custom_types_mcp {
+  type CheckInput = {
+    code: Long
+  };
+  action "check" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: {
+      input: CheckInput,
+      output?: {
+        reply: __cedar::String
+      }
+    }
+  };
+}
+"#;
+        let composed_qualified = compose_box_and_mcp_schemas(&[McpSchemaEntry {
+            server: "custom-types-mcp".to_string(),
+            namespace: "custom_types_mcp".to_string(),
+            schema_cedar: qualified_frag.to_string(),
+        }])
+        .expect("fragment with inline output must compose with __cedar::String");
+        assert!(
+            composed_qualified
+                .action_schema
+                .contains("scope?: __cedar::String")
+        );
+        let policy_src = r#"
+@id("permit_after_check_scope")
+permit (
+    principal,
+    action == custom_types_mcp::Action::"check",
+    resource
+)
+when temporal {
+    formerly within 5m custom_types_mcp::Action::"check"::response{
+        output.reply: "result",
+        output.scope: "tier_b"
+    }
+};
+"#;
+        let parsed = ParsedPolicySet::parse(policy_src, &composed_qualified.service)
+            .expect("policy referencing __cedar::String output.scope parses")
+            .with_ids(IdSource::Annotation)
+            .expect("ids assign");
+        let lowered = parsed
+            .lower(&composed_qualified.policy)
+            .expect("policy lowers against __cedar::String scope");
+        let validation = Validator::new().validate(&lowered);
+        assert!(
+            validation.validation_passed(),
+            "validation errors: {:?}",
+            validation
+                .validation_errors()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
         );
     }
 }

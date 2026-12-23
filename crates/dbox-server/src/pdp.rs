@@ -27743,4 +27743,167 @@ when {
         assert!(pols_deleg.iter().all(|p| p.id != "allow_read"));
         assert!(pols_deleg.iter().any(|p| p.id == "delegation_enforcement"));
     }
+
+    #[test]
+    fn mcp_output_scope_binds_per_tool_dogwood_since_policy() {
+        let svc = PdpService::open(PdpConfig {
+            db_path: None,
+            initial_policy: Some(String::new()),
+            ..PdpConfig::default()
+        })
+        .expect("open service");
+
+        // `verify_approval` omits `scope?: String` (legacy inline output record) while
+        // `deploy_release` already declares `scope?: String`; composition must inject `scope?: String`
+        // into `verify_approval` and stay idempotent on `deploy_release`.
+        let approval_schema = r#"
+namespace approval_mcp {
+  type ApprovalInput = {
+    target: String
+  };
+  action "verify_approval" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: {
+      input: ApprovalInput,
+      output?: {
+        reply: String,
+        outcome?: String,
+        content_sha256?: String
+      }
+    }
+  };
+  action "revoke_approval" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: {
+      input: ApprovalInput
+    }
+  };
+  action "deploy_release" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: {
+      input: ApprovalInput,
+      output?: {
+        reply: String,
+        outcome?: String,
+        content_sha256?: String,
+        scope?: String
+      }
+    }
+  };
+}
+"#;
+        svc.put_mcp_schema(
+            "approval-mcp",
+            PutMcpSchemaRequest {
+                namespace: None,
+                schema_cedar: approval_schema.to_string(),
+                expected_generation: None,
+            },
+        )
+        .expect("register approval-mcp schema");
+
+        let bundle = svc.verification_bundle();
+        assert!(bundle.schema_cedar.contains("type McpCallOutput"));
+        assert!(bundle.schema_cedar.contains("scope?: String"));
+        assert!(bundle.schema_cedar.contains("scope?: __cedar::String"));
+        assert_eq!(bundle.schema_cedar.matches("scope?: String").count(), 2);
+        assert_eq!(
+            bundle
+                .schema_cedar
+                .matches("scope?: __cedar::String")
+                .count(),
+            1
+        );
+
+        let policy = r#"
+@id("allow_verify_approval")
+permit (principal, action == approval_mcp::Action::"verify_approval", resource);
+
+@id("allow_deploy_after_tier_b_approval")
+permit (principal, action == approval_mcp::Action::"deploy_release", resource)
+when temporal {
+    !approval_mcp::Action::"revoke_approval"::request{ input.target: context.input.target }
+    since within 5m approval_mcp::Action::"verify_approval"::response{
+        input.target: context.input.target,
+        output.reply: "result",
+        output.outcome: "passed",
+        output.scope: "tier_b"
+    }
+};
+"#;
+        svc.put_policies(policy.to_string())
+            .expect("install per-tool since policy binding output.scope");
+
+        let id = NodeIdentity::new("agent-deploy", "acme");
+        let make_input = |target: &str| {
+            let mut m = BTreeMap::new();
+            m.insert("target".to_string(), Value::String(target.to_string()));
+            Value::Object(m)
+        };
+        let make_deploy_req = |req_id: &str, target: &str| {
+            dbox_proto::build_namespaced_event(
+                &id,
+                &["approval_mcp", "Action"],
+                "deploy_release",
+                KIND_REQUEST,
+                req_id,
+                make_input(target),
+                None,
+            )
+        };
+        let make_verify_resp = |req_id: &str, target: &str, scope: &str| {
+            let mut out = BTreeMap::new();
+            out.insert("reply".to_string(), Value::String("result".to_string()));
+            out.insert("outcome".to_string(), Value::String("passed".to_string()));
+            out.insert("scope".to_string(), Value::String(scope.to_string()));
+            dbox_proto::build_namespaced_event(
+                &id,
+                &["approval_mcp", "Action"],
+                "verify_approval",
+                KIND_RESPONSE,
+                req_id,
+                make_input(target),
+                Some(Value::Object(out)),
+            )
+        };
+
+        // 1. Before any approval response -> Deny.
+        assert_eq!(
+            svc.decide_with_envelope(make_deploy_req("dep-0", "svc-payments"), None, None)
+                .expect("decide before approval")
+                .decision,
+            DecisionKind::Deny
+        );
+
+        // 2. Approval response with mismatched scope (`tier_a`) -> downstream deploy MUST Deny.
+        svc.record_with_envelope(
+            make_verify_resp("ver-1", "svc-payments", "tier_a"),
+            None,
+            None,
+        )
+        .expect("record tier_a approval response");
+        assert_eq!(
+            svc.decide_with_envelope(make_deploy_req("dep-1", "svc-payments"), None, None)
+                .expect("decide after tier_a approval")
+                .decision,
+            DecisionKind::Deny
+        );
+
+        // 3. Approval response with matching scope (`tier_b`) -> downstream deploy MUST Allow.
+        svc.record_with_envelope(
+            make_verify_resp("ver-2", "svc-payments", "tier_b"),
+            None,
+            None,
+        )
+        .expect("record tier_b approval response");
+        assert_eq!(
+            svc.decide_with_envelope(make_deploy_req("dep-2", "svc-payments"), None, None)
+                .expect("decide after tier_b approval")
+                .decision,
+            DecisionKind::Allow
+        );
+    }
 }
