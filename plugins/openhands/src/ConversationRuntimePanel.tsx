@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertOctagon,
@@ -100,6 +100,17 @@ function shortHash(hash: string, maxLen = 10): string {
   return hash.length > maxLen ? `${hash.slice(0, maxLen)}…` : hash;
 }
 
+function mergeAuditRecords(
+  earlier: DecisionAuditRecord[],
+  later: DecisionAuditRecord[],
+): DecisionAuditRecord[] {
+  const byId = new Map<number, DecisionAuditRecord>();
+  for (const record of [...earlier, ...later]) byId.set(record.audit_id, record);
+  return Array.from(byId.values())
+    .sort((a, b) => b.ts_ns - a.ts_ns || b.audit_id - a.audit_id)
+    .slice(0, 100);
+}
+
 export interface ConversationRuntimePanelProps {
   host: CanvasExtensionHost;
   conversationId?: string;
@@ -123,6 +134,11 @@ export function ConversationRuntimePanel({
   const [activeTab, setActiveTab] = useState<ScopedPanelTab>('agents');
   const [auditRecords, setAuditRecords] = useState<DecisionAuditRecord[]>([]);
   const [auditLoading, setAuditLoading] = useState(false);
+  const [auditDecision, setAuditDecision] = useState('');
+  const [auditAction, setAuditAction] = useState('');
+  const [auditPolicy, setAuditPolicy] = useState('');
+  const [auditAutoScroll, setAuditAutoScroll] = useState(true);
+  const auditListAnchor = useRef<HTMLDivElement>(null);
   const [selectedAuditAgentId, setSelectedAuditAgentId] = useState<string>('');
 
   const [actionBusyAgentId, setActionBusyAgentId] = useState<string | null>(null);
@@ -170,9 +186,31 @@ export function ConversationRuntimePanel({
   );
 
   const normalizedConvId = (conversationId || '').trim();
+  const [previousConversationId, setPreviousConversationId] = useState(conversationId);
+  if (conversationId !== previousConversationId) {
+    setPreviousConversationId(conversationId);
+    setSelectedAuditAgentId('');
+    setAuditRecords([]);
+    setAuditLoading(false);
+    setMatchedAgents([]);
+    setHealth(null);
+    setLivePolicy(null);
+    setError(null);
+    setLoading(true);
+  }
+
+  const conversationScope = useMemo(() => ({}), [client, conversationId, storageReady]);
+  const committedScope = useRef<typeof conversationScope | null>(null);
+  useLayoutEffect(() => {
+    committedScope.current = conversationScope;
+    return () => {
+      committedScope.current = null;
+    };
+  }, [conversationScope]);
 
   const refreshConversationAgents = useCallback(async () => {
-    if (!storageReady) return;
+    const isCurrent = () => committedScope.current === conversationScope;
+    if (!storageReady || !isCurrent()) return;
     if (!normalizedConvId) {
       setMatchedAgents([]);
       setHealth(null);
@@ -189,6 +227,7 @@ export function ConversationRuntimePanel({
         client.getDboxHealth(),
         client.listAgents(),
       ]);
+      if (!isCurrent()) return;
       setHealth(h);
       // Strictly scope to agents belonging to THIS conversationId only.
       const scoped = allAgents.filter((agent) =>
@@ -199,7 +238,7 @@ export function ConversationRuntimePanel({
       if (scoped.length > 0 && !h.poisoned) {
         try {
           const pol = await client.getPolicies();
-          setLivePolicy(pol);
+          if (isCurrent()) setLivePolicy(pol);
         } catch {
           // Keep runtime panel usable even if policies endpoint fails
         }
@@ -207,12 +246,13 @@ export function ConversationRuntimePanel({
         setLivePolicy(null);
       }
     } catch (err) {
+      if (!isCurrent()) return;
       setMatchedAgents([]);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [client, normalizedConvId, storageReady]);
+  }, [client, conversationScope, normalizedConvId, storageReady]);
 
   useEffect(() => {
     if (!storageReady) return;
@@ -221,18 +261,16 @@ export function ConversationRuntimePanel({
     return () => clearInterval(timer);
   }, [refreshConversationAgents, storageReady]);
 
+  const matchedAgentIdsKey = JSON.stringify([...new Set(matchedAgents.map((a) => a.agent_id))]);
   const matchedAgentIds = useMemo(
-    () => matchedAgents.map((a) => a.agent_id),
-    [matchedAgents],
+    () => JSON.parse(matchedAgentIdsKey) as string[],
+    [matchedAgentIdsKey],
   );
-  const matchedAgentIdsKey = matchedAgentIds.join(',');
-  const matchedAgentIdSet = useMemo(() => new Set(matchedAgentIds), [matchedAgentIdsKey]);
-
   const lastAuditIdByAgentRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     lastAuditIdByAgentRef.current.clear();
-  }, [client, normalizedConvId]);
+  }, [conversationScope]);
 
   // Load and stream audit decisions strictly for agents bound to this conversation.
   useEffect(() => {
@@ -242,12 +280,22 @@ export function ConversationRuntimePanel({
       return;
     }
 
-    const targetIds =
-      selectedAuditAgentId && matchedAgentIdSet.has(selectedAuditAgentId)
-        ? [selectedAuditAgentId]
-        : matchedAgentIds;
+    const targetIds = matchedAgentIds.includes(selectedAuditAgentId)
+      ? [selectedAuditAgentId]
+      : matchedAgentIds;
+    const targetIdSet = new Set(targetIds);
+    const ac = new AbortController();
+    const isCurrent = () =>
+      !ac.signal.aborted && committedScope.current === conversationScope;
 
-    let cancelled = false;
+    const trackAuditId = (rec: DecisionAuditRecord) => {
+      const last = lastAuditIdByAgentRef.current.get(rec.agent_id) ?? 0;
+      if (rec.audit_id > last) {
+        lastAuditIdByAgentRef.current.set(rec.agent_id, rec.audit_id);
+      }
+    };
+
+    setAuditRecords((prev) => prev.filter((rec) => targetIdSet.has(rec.agent_id)));
     setAuditLoading(true);
     void Promise.all(
       targetIds.map((agentId) =>
@@ -255,30 +303,20 @@ export function ConversationRuntimePanel({
       ),
     )
       .then((responses) => {
-        if (cancelled) return;
-        const byId = new Map<number, DecisionAuditRecord>();
-        for (const res of responses) {
-          for (const rec of res.items) {
-            if (matchedAgentIdSet.has(rec.agent_id)) {
-              byId.set(rec.audit_id, rec);
-              const prevMax = lastAuditIdByAgentRef.current.get(rec.agent_id) ?? 0;
-              if (rec.audit_id > prevMax) {
-                lastAuditIdByAgentRef.current.set(rec.agent_id, rec.audit_id);
-              }
-            }
-          }
-        }
-        const sorted = Array.from(byId.values()).sort((a, b) => b.audit_id - a.audit_id);
-        setAuditRecords(sorted);
+        if (!isCurrent()) return;
+        const history = responses.flatMap((res) =>
+          res.items.filter((rec) => targetIdSet.has(rec.agent_id)),
+        );
+        history.forEach(trackAuditId);
+        setAuditRecords((prev) => mergeAuditRecords(history, prev));
       })
       .catch(() => {
-        if (!cancelled) setAuditRecords([]);
+        // The stream can still supply records if history is unavailable.
       })
       .finally(() => {
-        if (!cancelled) setAuditLoading(false);
+        if (isCurrent()) setAuditLoading(false);
       });
 
-    const ac = new AbortController();
     for (const agentId of targetIds) {
       client.subscribeAuditStream(
         {
@@ -290,30 +328,30 @@ export function ConversationRuntimePanel({
         },
         {
           onDecision: (rec) => {
-            if (!matchedAgentIdSet.has(rec.agent_id)) return;
-            const prevMax = lastAuditIdByAgentRef.current.get(rec.agent_id) ?? 0;
-            if (rec.audit_id > prevMax) {
-              lastAuditIdByAgentRef.current.set(rec.agent_id, rec.audit_id);
-            }
-            setAuditRecords((prev) => {
-              const map = new Map<number, DecisionAuditRecord>();
-              for (const item of prev) map.set(item.audit_id, item);
-              map.set(rec.audit_id, rec);
-              return Array.from(map.values())
-                .sort((a, b) => b.audit_id - a.audit_id)
-                .slice(0, 100);
-            });
+            if (!isCurrent() || !targetIdSet.has(rec.agent_id)) return;
+            trackAuditId(rec);
+            setAuditRecords((prev) => mergeAuditRecords(prev, [rec]));
+            auditListAnchor.current?.scrollIntoView?.({ block: 'nearest' });
           },
         },
         ac.signal,
       );
     }
 
-    return () => {
-      cancelled = true;
-      ac.abort();
-    };
-  }, [client, matchedAgentIdsKey, selectedAuditAgentId, storageReady]);
+    return () => ac.abort();
+  }, [client, conversationScope, matchedAgentIds, selectedAuditAgentId, storageReady]);
+
+  const auditAgentFilter = matchedAgentIds.includes(selectedAuditAgentId) ? selectedAuditAgentId : '';
+  const selectedAuditRecords = auditRecords.filter((rec) =>
+    matchedAgentIds.includes(rec.agent_id) && (!auditAgentFilter || rec.agent_id === auditAgentFilter),
+  );
+  const actionQuery = auditAction.toLowerCase();
+  const policyQuery = auditPolicy.toLowerCase();
+  const filteredAuditRecords = selectedAuditRecords.filter((rec) =>
+    (!auditDecision || rec.decision === auditDecision) &&
+    rec.action.toLowerCase().includes(actionQuery) &&
+    (!policyQuery || rec.determining_policies.some((id) => id.toLowerCase().includes(policyQuery))),
+  );
 
   const handleQuarantineAgent = async (agent: AgentAsset) => {
     setActionBusyAgentId(agent.agent_id);
@@ -1062,17 +1100,60 @@ export function ConversationRuntimePanel({
                   </div>
                 )}
 
-                {auditLoading ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    data-testid="audit-filter-decision"
+                    aria-label="筛选决策"
+                    className="rounded border border-slate-200 bg-white px-2 py-1"
+                    value={auditDecision}
+                    onChange={(event) => setAuditDecision(event.target.value)}
+                  >
+                    <option value="">全部决策</option>
+                    <option value="allow">Allow</option>
+                    <option value="deny">Deny</option>
+                  </select>
+                  <input
+                    data-testid="audit-filter-action"
+                    aria-label="筛选操作"
+                    placeholder="操作"
+                    className="min-w-0 rounded border border-slate-200 px-2 py-1"
+                    value={auditAction}
+                    onChange={(event) => setAuditAction(event.target.value)}
+                  />
+                  <input
+                    data-testid="audit-filter-policy"
+                    aria-label="筛选策略 ID"
+                    placeholder="策略 ID"
+                    className="min-w-0 rounded border border-slate-200 px-2 py-1"
+                    value={auditPolicy}
+                    onChange={(event) => setAuditPolicy(event.target.value)}
+                  />
+                  <span data-testid="audit-filtered-count">
+                    {`${filteredAuditRecords.length} / ${selectedAuditRecords.length}`}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="audit-autoscroll-toggle"
+                    aria-pressed={auditAutoScroll}
+                    onClick={() => setAuditAutoScroll((active) => !active)}
+                    className="rounded border border-slate-200 bg-white px-2 py-1 aria-pressed:bg-blue-50"
+                  >
+                    自动滚动
+                  </button>
+                </div>
+
+                <div ref={auditAutoScroll ? auditListAnchor : null} aria-hidden="true" />
+                {auditLoading && filteredAuditRecords.length === 0 ? (
                   <div className="rounded-lg border border-slate-200 bg-white p-4 text-center text-slate-400">
                     正在加载当前会话审计流…
                   </div>
-                ) : auditRecords.length === 0 ? (
+                ) : filteredAuditRecords.length === 0 ? (
                   <div className="rounded-lg border border-slate-200 bg-white p-4 text-center text-slate-500">
-                    当前会话暂无策略决策审计记录
+                    {selectedAuditRecords.length === 0 ? '当前会话暂无策略决策审计记录' : '暂无符合筛选条件的审计记录'}
                   </div>
                 ) : (
                   <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white">
-                    {auditRecords.map((rec) => {
+                    {filteredAuditRecords.map((rec) => {
                       const taints = rec.taints;
                       const confClasses =
                         taints?.conf_classes && taints.conf_classes.length > 0
@@ -1089,7 +1170,11 @@ export function ConversationRuntimePanel({
                       const resTags = rec.resource_tags ?? [];
 
                       return (
-                        <div key={rec.audit_id} className="space-y-1 p-2.5 text-[11px]">
+                        <div
+                          key={rec.audit_id}
+                          data-testid={`audit-row-${rec.audit_id}`}
+                          className="space-y-1 p-2.5 text-[11px]"
+                        >
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex items-center gap-1.5">
                               <DecisionBadge decision={rec.decision} />

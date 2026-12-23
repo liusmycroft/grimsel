@@ -1,4 +1,7 @@
-import { act, fireEvent, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
+import { GrimselApiClient } from '@grimsel-web/lib/apiClient';
+import type { AgentAsset, AuditDecisionsResponse, DecisionAuditRecord } from '@grimsel-web/types/api';
+import { ConversationRuntimePanel } from './ConversationRuntimePanel';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   activate,
@@ -965,5 +968,254 @@ describe('OpenHands Native Canvas Extension (schema_version 1)', () => {
       if (typeof unmountConv === 'function') unmountConv();
     });
     disposeConv();
+  });
+});
+
+
+describe('conversation runtime audit', () => {
+  function agent(agentId: string, conversationId: string): AgentAsset {
+    return {
+      agent_id: agentId,
+      group_id: 'default',
+      conversation_id: conversationId,
+      mode: 'grimsel-box',
+      status: 'online',
+      last_seen_ns: 1,
+      policy_generation: 1,
+      taints: { conf: [], integ: [] },
+      risk: 0,
+      quarantined: false,
+      restrictions: [],
+      deny_count: 0,
+    };
+  }
+
+  function record(auditId: number, overrides: Partial<DecisionAuditRecord> = {}): DecisionAuditRecord {
+    return {
+      audit_id: auditId,
+      ts_ns: auditId,
+      request_id: String(auditId),
+      group_id: 'default',
+      agent_id: 'alpha',
+      action: 'file:read',
+      input: {},
+      decision: 'allow',
+      determining_policies: [],
+      errors: [],
+      generation: 1,
+      policy_hash: 'hash',
+      ...overrides,
+    };
+  }
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  function mockAudit(agents = [agent('alpha', 'first')]) {
+    const streams = vi.spyOn(GrimselApiClient.prototype, 'subscribeAuditStream')
+      .mockImplementation(() => {});
+    const history = vi.spyOn(GrimselApiClient.prototype, 'queryAuditDecisions')
+      .mockResolvedValue({ items: [] });
+    const listAgents = vi.spyOn(GrimselApiClient.prototype, 'listAgents').mockResolvedValue(agents);
+    vi.spyOn(GrimselApiClient.prototype, 'getDboxHealth').mockResolvedValue({
+      status: 'ok',
+      generation: 1,
+      policy_hash: 'hash',
+      retained_events: 0,
+      retention_secs: 3600,
+      poisoned: false,
+    });
+    vi.spyOn(GrimselApiClient.prototype, 'getPolicies').mockResolvedValue({
+      source: '',
+      generation: 1,
+      policy_hash: 'hash',
+      rule_count: 0,
+      stable_ids: true,
+      rules: [],
+    });
+    const { host } = createMockHost();
+
+    const open = async () => {
+      const view = render(<ConversationRuntimePanel host={host} conversationId="first" />);
+      fireEvent.click(await view.findByRole('button', { name: /拦截审计/ }));
+      const list = within(view.getByTestId('scoped-audit-list'));
+      const rowIds = () => list.queryAllByTestId(/^audit-row-/).map((row) => row.dataset.testid);
+      const count = () => list.getByTestId('audit-filtered-count').textContent;
+      return { ...view, list, rowIds, count };
+    };
+
+    const emit = async (...records: DecisionAuditRecord[]) => {
+      await act(async () => {
+        for (const rec of records) {
+          const stream = streams.mock.calls.find(([query, , signal]) =>
+            query.agent_id === rec.agent_id && !signal.aborted,
+          );
+          expect(stream).toBeDefined();
+          stream![1].onDecision(rec);
+        }
+      });
+    };
+
+    return { host, history, listAgents, streams, open, emit };
+  }
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('preserves SSE records that arrive before slow history settles', async () => {
+    const { history, open, emit } = mockAudit();
+    const pending = deferred<AuditDecisionsResponse>();
+    history.mockReturnValue(pending.promise);
+    const { rowIds, count } = await open();
+
+    await emit(record(4105), record(4106));
+    expect(rowIds()).toEqual(['audit-row-4106', 'audit-row-4105']);
+    expect(count()).toBe('2 / 2');
+
+    await act(async () => pending.resolve({ items: [record(4104)] }));
+    expect(rowIds()).toEqual(['audit-row-4106', 'audit-row-4105', 'audit-row-4104']);
+    expect(count()).toBe('3 / 3');
+  });
+
+  it('deduplicates overlapping history and repeated SSE by audit ID', async () => {
+    const { history, open, emit } = mockAudit();
+    const pending = deferred<AuditDecisionsResponse>();
+    history.mockReturnValue(pending.promise);
+    const { list, rowIds, count } = await open();
+
+    await emit(record(4, { action: 'live:first' }), record(4, { action: 'live:updated' }));
+    await act(async () => pending.resolve({ items: [record(4), record(3), record(3)] }));
+
+    expect(rowIds()).toEqual(['audit-row-4', 'audit-row-3']);
+    expect(list.getByTestId('audit-row-4').textContent).toContain('live:updated');
+    expect(count()).toBe('2 / 2');
+  });
+
+  it('sorts by descending timestamp and ID and caps merged records at 100', async () => {
+    const { history, open, emit } = mockAudit();
+    const pending = deferred<AuditDecisionsResponse>();
+    history.mockReturnValue(pending.promise);
+    const { rowIds, count } = await open();
+
+    await emit(...Array.from({ length: 55 }, (_, i) => record(i + 1, { ts_ns: 1 })));
+    await act(async () => pending.resolve({
+      items: [
+        ...Array.from({ length: 49 }, (_, i) => record(i + 56, { ts_ns: 1 })),
+        record(105, { ts_ns: 0 }),
+      ],
+    }));
+    await emit(record(106, { ts_ns: 0 }), record(0, { ts_ns: 2 }));
+
+    expect(rowIds()).toEqual([
+      'audit-row-0',
+      ...Array.from({ length: 99 }, (_, i) => `audit-row-${104 - i}`),
+    ]);
+    expect(count()).toBe('100 / 100');
+  });
+
+  it('clears audit rows and agent selection on a same-instance conversation switch', async () => {
+    const { host, listAgents, history, streams, open, emit } = mockAudit([
+      agent('alpha', 'first'),
+      agent('beta', 'first'),
+    ]);
+    history.mockResolvedValue({ items: [] });
+    const view = await open();
+    const pendingOldHistory = deferred<AuditDecisionsResponse>();
+    history.mockReturnValueOnce(pendingOldHistory.promise);
+    fireEvent.change(view.list.getByRole('combobox', { name: '筛选会话 Agent' }), {
+      target: { value: 'alpha' },
+    });
+    const oldStream = streams.mock.calls.at(-1)!;
+    expect(oldStream[0].agent_id).toBe('alpha');
+    await emit(record(1));
+    expect(view.rowIds()).toEqual(['audit-row-1']);
+
+    const pendingAgents = deferred<AgentAsset[]>();
+    listAgents.mockReturnValue(pendingAgents.promise);
+    history.mockImplementation(async ({ agent_id }) => ({
+      items: [record(agent_id === 'alpha' ? 2 : 3, { agent_id })],
+    }));
+    view.rerender(<ConversationRuntimePanel host={host} conversationId="second" />);
+    expect(view.queryByTestId('audit-row-1')).toBeNull();
+    expect(oldStream[2].aborted).toBe(true);
+
+    await act(async () => pendingAgents.resolve([agent('alpha', 'second'), agent('gamma', 'second')]));
+    const newList = within(await view.findByTestId('scoped-audit-list'));
+    expect((newList.getByRole('combobox', { name: '筛选会话 Agent' }) as HTMLSelectElement).value).toBe('');
+    expect(newList.getByTestId('audit-row-2')).toBeTruthy();
+    expect(newList.getByTestId('audit-row-3')).toBeTruthy();
+
+    await act(async () => {
+      pendingOldHistory.resolve({ items: [record(900)] });
+      oldStream[1].onDecision(record(901));
+    });
+    expect(newList.queryByTestId('audit-row-900')).toBeNull();
+    expect(newList.queryByTestId('audit-row-901')).toBeNull();
+    expect(newList.getByTestId('audit-filtered-count').textContent).toBe('2 / 2');
+  });
+
+  it('combines decision, action, and any matching policy ID with a filtered count', async () => {
+    const { history, open } = mockAudit();
+    history.mockResolvedValue({ items: [
+      record(1, { determining_policies: ['unrelated', 'Policy-Blue'] }),
+      record(2, { determining_policies: ['Policy-Green'] }),
+      record(3, { decision: 'deny', determining_policies: ['Policy-Blue'] }),
+      record(4, { action: 'file:write', determining_policies: ['Policy-Blue'] }),
+      record(5),
+    ] });
+    const { list, rowIds, count } = await open();
+    const decision = list.getByTestId('audit-filter-decision') as HTMLSelectElement;
+    const action = list.getByTestId('audit-filter-action');
+    const policy = list.getByTestId('audit-filter-policy');
+    expect(Array.from(decision.options, (option) => option.value)).toEqual(['', 'allow', 'deny']);
+    expect(count()).toBe('5 / 5');
+
+    fireEvent.change(policy, { target: { value: 'Cy-bLu' } });
+    expect(rowIds()).toEqual(['audit-row-4', 'audit-row-3', 'audit-row-1']);
+    expect(count()).toBe('3 / 5');
+    fireEvent.change(action, { target: { value: 'Le:Re' } });
+    expect(rowIds()).toEqual(['audit-row-3', 'audit-row-1']);
+    fireEvent.change(decision, { target: { value: 'allow' } });
+    expect(rowIds()).toEqual(['audit-row-1']);
+    expect(count()).toBe('1 / 5');
+
+    fireEvent.change(policy, { target: { value: 'missing' } });
+    expect(rowIds()).toEqual([]);
+    expect(count()).toBe('0 / 5');
+    fireEvent.change(policy, { target: { value: '' } });
+    expect(rowIds()).toEqual(['audit-row-5', 'audit-row-2', 'audit-row-1']);
+    expect(count()).toBe('3 / 5');
+  });
+
+  it('scrolls to the list anchor when active and retains live events while paused', async () => {
+    const { open, emit } = mockAudit();
+    const { getByTestId, list, rowIds } = await open();
+    const anchor = getByTestId('scoped-audit-list').querySelector('div[aria-hidden="true"]');
+    expect(anchor).not.toBeNull();
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(anchor, 'scrollIntoView', { value: scrollIntoView });
+    const toggle = list.getByTestId('audit-autoscroll-toggle');
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+
+    await emit(record(1));
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    await emit(record(2));
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(rowIds()).toEqual(['audit-row-2', 'audit-row-1']);
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    await emit(record(3));
+    expect(scrollIntoView).toHaveBeenCalledTimes(2);
+    expect(rowIds()).toEqual(['audit-row-3', 'audit-row-2', 'audit-row-1']);
   });
 });
