@@ -1,0 +1,16 @@
+// Layer 2 (workspace): Additional restrictions for the prod-release workspace.
+
+@id("workspace_prod_release_internal_egress_only")
+@description("[direct: AWS:SERVICE_VPC_ENDPOINT_ENABLED,Aliyun:fc-service-internet-access-disable] Restrict network egress inside the prod-release workspace to *.internal hosts only.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource == Box::Resource::"prod-release"
+)
+when {
+    !(context.input.host like "*.internal")
+};

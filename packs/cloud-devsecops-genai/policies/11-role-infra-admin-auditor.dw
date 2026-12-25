@@ -1,0 +1,103 @@
+// Layer 1 (role): Privileged infra-admin / mcp-admin operator and strictly read-only ops-auditor (no shell:spawn).
+
+@id("role_infra_admin_fs_read")
+@description("[direct: AWS:IAM.1] Allow infra-admin principals to read workspace IaC, K8s manifests, and ops secret bundles.")
+permit (
+    principal in Box::Role::"infra-admin",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace" ||
+    context.input.path like "/workspace/*"
+};
+
+@id("role_infra_admin_fs_write_move")
+@description("[direct: AWS:EKS.1] Allow infra-admin principals to update workspace manifests and staging files; prod IaC/K8s/secret locks remain enforced via resource tags.")
+permit (
+    principal in Box::Role::"infra-admin",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context.input.path like "/workspace/*" ||
+    context.input.path like "/tmp/*"
+};
+
+@id("role_infra_admin_shell")
+@description("[direct: AWS:EKS.1] Allow infra-admin shell execution inside /workspace or /tmp; destructive CLI blocks and clean-integrity guards remain enforced.")
+permit (
+    principal in Box::Role::"infra-admin",
+    action in [
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+)
+when {
+    context.input.cwd == "/workspace" ||
+    context.input.cwd like "/workspace/*" ||
+    context.input.cwd == "/tmp" ||
+    context.input.cwd like "/tmp/*"
+};
+
+@id("role_infra_admin_ops_egress")
+@description("[direct: AWS:SERVICE_VPC_ENDPOINT_ENABLED] Restrict infra-admin network egress strictly to approved private ops infrastructure.")
+permit (
+    principal in Box::Role::"infra-admin",
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource
+)
+when {
+    ({{ops_internal_domain:cedar_host_or}}) ||
+    ({{ops_vault_hosts:cedar_host_or}}) ||
+    ({{ops_registry_hosts:cedar_host_or}}) ||
+    ({{ops_shared_kv_hosts:cedar_host_or}})
+};
+
+@id("role_mcp_admin_mcp_call")
+@description("[direct: AWS:BedrockAgentCore.2,AWS:IAM.21] Allow mcp-admin principals to invoke restricted K8s/Cloud MCP servers subject to clean integrity and anti-destruction tool guards.")
+permit (
+    principal in Box::Role::"mcp-admin",
+    action == Box::Action::"mcp:call",
+    resource
+);
+
+@id("role_ops_auditor_fs_read")
+@description("[direct: AWS:IAM.1,Aliyun:ram-user-login-check-v2] Allow ops-auditor read-only inspection of workspace IaC and K8s manifests; zero shell:spawn and zero egress.")
+permit (
+    principal in Box::Role::"ops-auditor",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/infra" ||
+    context.input.path like "/workspace/infra/*" ||
+    context.input.path == "/workspace/k8s" ||
+    context.input.path like "/workspace/k8s/*"
+};
+
+@id("role_ops_auditor_readonly_cli")
+@description("[direct: AWS:IAM.21,Aliyun:ram-user-no-product-admin-access] Allow ops-auditor strictly single-argument shell:exec git inspection (status, diff, log) inside /workspace/infra or /workspace/k8s; shell:spawn, kubectl get, and terraform show are excluded to prevent secret extraction.")
+permit (
+    principal in Box::Role::"ops-auditor",
+    action == Box::Action::"shell:exec",
+    resource
+)
+when {
+    context.input.program == "git" &&
+    context.input.arg_count == 1 &&
+    (context.input.cwd == "/workspace/infra" ||
+     context.input.cwd == "/workspace/k8s") &&
+    context.input has arg1 &&
+    (context.input.arg1 == "status" ||
+     context.input.arg1 == "diff" ||
+     context.input.arg1 == "log")
+};

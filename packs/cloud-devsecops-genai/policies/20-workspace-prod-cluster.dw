@@ -1,0 +1,47 @@
+// Layer 2 (workspace): Production cluster workspace locks.
+
+@id("workspace_prod_cluster_internal_egress_only")
+@description("[direct: AWS:EKS.1,AWS:BedrockAgentCore.1,Aliyun:fc-service-internet-access-disable] Restrict prod-cluster network egress strictly to approved private ops infrastructure.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource == Box::Resource::"prod-cluster"
+)
+when {
+    ({{ops_internal_domain:cedar_host_not_and}}) &&
+    ({{ops_vault_hosts:cedar_host_not_and}}) &&
+    ({{ops_registry_hosts:cedar_host_not_and}}) &&
+    ({{ops_shared_kv_hosts:cedar_host_not_and}})
+};
+
+@id("workspace_prod_cluster_forbid_iac_apply_exec")
+@description("[translated: AWS:CODEDEPLOY_LAMBDA_ALLATONCE_TRAFFIC_SHIFT_DISABLED,Aliyun:ecs-instance-deletion-protection-enabled] Block direct terraform/tofu/pulumi apply on shell:exec inside prod-cluster including leading flags such as -chdir.")
+forbid (
+    principal,
+    action == Box::Action::"shell:exec",
+    resource == Box::Resource::"prod-cluster"
+)
+when {
+    (context.input.program == "terraform" || context.input.program like "*/terraform" ||
+     context.input.program == "tofu" || context.input.program like "*/tofu" ||
+     context.input.program == "pulumi" || context.input.program like "*/pulumi") &&
+    context.input.command like "* apply*"
+};
+
+@id("workspace_prod_cluster_forbid_iac_apply_spawn")
+@description("[translated: AWS:CODEDEPLOY_LAMBDA_ALLATONCE_TRAFFIC_SHIFT_DISABLED,Aliyun:ecs-instance-deletion-protection-enabled] Block direct terraform/tofu/pulumi apply on shell:spawn inside prod-cluster via canonical program_path and command string.")
+forbid (
+    principal,
+    action == Box::Action::"shell:spawn",
+    resource == Box::Resource::"prod-cluster"
+)
+when {
+    (context.input.program == "terraform" || context.input.program like "*/terraform" || context.input.program_path like "*/terraform" ||
+     context.input.program == "tofu" || context.input.program like "*/tofu" || context.input.program_path like "*/tofu" ||
+     context.input.program == "pulumi" || context.input.program like "*/pulumi" || context.input.program_path like "*/pulumi") &&
+    context.input.command like "* apply*"
+};

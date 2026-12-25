@@ -1,0 +1,111 @@
+// Layer 3 (resource): Tag-driven production IaC, K8s manifest, cloud secret, and restricted MCP guards.
+
+@id("resource_iac_prod_write_lock")
+@description("[direct: AWS:S3.15,AWS:ECR.2 | translated: Aliyun:ecs-instance-deletion-protection-enabled] Forbid modifying, moving, or deleting production IaC state and definitions tagged res:iac-prod.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:iac-prod")) ||
+    context.input.path == "/workspace/infra/prod" ||
+    context.input.path like "/workspace/infra/prod/*" ||
+    context.input.path like "/workspace/terraform.tfstate*"
+};
+
+@id("resource_k8s_prod_write_delete_lock")
+@description("[direct: AWS:EKS.1 | translated: Aliyun:ack-cluster-has-policy-check] Forbid writing, moving, or deleting production Kubernetes manifests tagged res:k8s-prod.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:delete",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:k8s-prod")) ||
+    context.input.path == "/workspace/k8s/prod" ||
+    context.input.path like "/workspace/k8s/prod/*"
+};
+
+@id("resource_cloud_secrets_write_delete_lock")
+@description("[direct: AWS:CT.SECRETSMANAGER.PV.1,AWS:KMS.3 | translated: Aliyun:kms-key-delete-protection-enabled] Unconditionally forbid writing, moving, or deleting production cloud secret files tagged res:cloud-secrets.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:cloud-secrets")) ||
+    context.input.path == "/workspace/secrets" ||
+    context.input.path like "/workspace/secrets/*"
+};
+
+@id("resource_cloud_secrets_read_restrict")
+@description("[direct: AWS:CT.SECRETSMANAGER.PV.1,Aliyun:security-center-leak-ak-check] Restrict reading res:cloud-secrets exclusively to infra-admin.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:cloud-secrets")) ||
+    context.input.path == "/workspace/secrets" ||
+    context.input.path like "/workspace/secrets/*"
+}
+unless {
+    principal in Box::Role::"infra-admin"
+};
+
+@id("resource_restricted_mcp_admin_only")
+@description("[direct: AWS:BedrockAgentCore.2,AWS:IAM.21,Aliyun:ram-user-no-product-admin-access] Restrict K8s/Cloud/DB MCP servers tagged res:restricted-mcp exclusively to principals holding mcp-admin.")
+forbid (
+    principal,
+    action == Box::Action::"mcp:call",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has res_tags &&
+    context.dbox.res_tags.contains("res:restricted-mcp")
+}
+unless {
+    principal in Box::Role::"mcp-admin"
+};
+
+@id("resource_prod_db_mcp_forbid_write_tools")
+@description("[translated: AWS:RDS.7,Aliyun:rds-instance-delete-protection-enabled] Block non-read-only SQL/DDL mutation tools on production database MCP servers tagged res:prod-db-mcp.")
+forbid (
+    principal,
+    action == Box::Action::"mcp:call",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has res_tags &&
+    context.dbox.res_tags.contains("res:prod-db-mcp") &&
+    context.input has tool &&
+    (context.input.tool like "exec_*" ||
+     context.input.tool like "write_*" ||
+     context.input.tool like "alter_*" ||
+     context.input.tool like "truncate_*")
+};

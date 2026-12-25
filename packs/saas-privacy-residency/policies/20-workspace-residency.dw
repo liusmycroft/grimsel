@@ -1,0 +1,113 @@
+// Layer 2 (workspace): Bilateral regional data residency enforcement for EU Frankfurt and CN Shanghai workspaces.
+
+@id("workspace_eu_frankfurt_residency_egress")
+@description("[direct: Aliyun:resource-region-limit,NIST-800-53-SC-16] Pin all network egress in {{eu_workspace_id}} strictly to approved EU-resident endpoints, and forbid any resource tagged res:cn-pii-vault.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource == Box::Resource::"{{eu_workspace_id}}"
+)
+when {
+    (({{eu_llm_hosts:cedar_host_not_and}}) &&
+     ({{eu_deliver_hosts:cedar_host_not_and}}) &&
+     ({{eu_vault_hosts:cedar_host_not_and}}) &&
+     ({{eu_pii_vault_hosts:cedar_host_not_and}})) ||
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:cn-pii-vault"))
+};
+
+@id("workspace_eu_frankfurt_residency_mcp")
+@description("[direct: Aliyun:resource-region-limit] Restrict MCP tool calls inside {{eu_workspace_id}} strictly to EU-resident servers tagged res:eu-resident-mcp.")
+forbid (
+    principal,
+    action == Box::Action::"mcp:call",
+    resource == Box::Resource::"{{eu_workspace_id}}"
+)
+unless {
+    context has dbox &&
+    context.dbox has res_tags &&
+    context.dbox.res_tags.contains("res:eu-resident-mcp")
+};
+
+@id("workspace_eu_forbid_cn_pii_and_outbox")
+@description("[direct: Aliyun:resource-region-limit,NIST-800-53-PT-2] Bilateral cross-region file lock: forbid {{eu_workspace_id}} from reading or writing CN PII or CN outbox paths.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource == Box::Resource::"{{eu_workspace_id}}"
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     (context.dbox.res_tags.contains("res:cn-pii") ||
+      context.dbox.res_tags.contains("res:cn-outbox"))) ||
+    context.input.path == "/workspace/pii/cn" ||
+    context.input.path like "/workspace/pii/cn/*" ||
+    context.input.path == "/workspace/outbox/cn" ||
+    context.input.path like "/workspace/outbox/cn/*"
+};
+
+@id("workspace_cn_shanghai_residency_egress")
+@description("[direct: Aliyun:resource-region-limit,NIST-800-53-SC-16] Pin all network egress in {{cn_workspace_id}} strictly to approved CN-resident endpoints, and forbid any resource tagged res:eu-pii-vault.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource == Box::Resource::"{{cn_workspace_id}}"
+)
+when {
+    (({{cn_llm_hosts:cedar_host_not_and}}) &&
+     ({{cn_deliver_hosts:cedar_host_not_and}}) &&
+     ({{cn_vault_hosts:cedar_host_not_and}}) &&
+     ({{cn_pii_vault_hosts:cedar_host_not_and}})) ||
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:eu-pii-vault"))
+};
+
+@id("workspace_cn_shanghai_residency_mcp")
+@description("[direct: Aliyun:resource-region-limit] Restrict MCP tool calls inside {{cn_workspace_id}} strictly to CN-resident servers tagged res:cn-resident-mcp.")
+forbid (
+    principal,
+    action == Box::Action::"mcp:call",
+    resource == Box::Resource::"{{cn_workspace_id}}"
+)
+unless {
+    context has dbox &&
+    context.dbox has res_tags &&
+    context.dbox.res_tags.contains("res:cn-resident-mcp")
+};
+
+@id("workspace_cn_forbid_eu_pii_and_outbox")
+@description("[direct: Aliyun:resource-region-limit,NIST-800-53-PT-2] Bilateral cross-region file lock: forbid {{cn_workspace_id}} from reading or writing EU PII or EU outbox paths.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource == Box::Resource::"{{cn_workspace_id}}"
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     (context.dbox.res_tags.contains("res:eu-pii") ||
+      context.dbox.res_tags.contains("res:eu-outbox"))) ||
+    context.input.path == "/workspace/pii/eu" ||
+    context.input.path like "/workspace/pii/eu/*" ||
+    context.input.path == "/workspace/outbox/eu" ||
+    context.input.path like "/workspace/outbox/eu/*"
+};

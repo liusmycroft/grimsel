@@ -1,0 +1,79 @@
+// Layer 3 (resource): Group-level immutable baseline, audit log, contractor anti-leakage,
+// and restricted MCP guards (v1.2.0).
+
+@id("resource_corp_baseline_tamper_lock")
+@description("[direct: AWS:CT.IAM.PV.1,Aliyun:actiontrail-trail-intact-enabled] Forbid modifying, moving, or deleting group-managed Landing Zone policies and registry files (res:corp-baseline).")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:corp-baseline")) ||
+    context.input.path == "/etc/grimsel" ||
+    context.input.path like "/etc/grimsel/*" ||
+    context.input.path == "/workspace/corp-baseline" ||
+    context.input.path like "/workspace/corp-baseline/*"
+};
+
+@id("resource_audit_log_worm_lock")
+@description("[direct: AWS:AWS-GR_AUDIT_BUCKET_POLICY_CHANGES_PROHIBITED,Aliyun:actiontrail-trail-intact-enabled] Forbid modifying, moving, or deleting central audit trail logs (res:audit-log).")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:audit-log")) ||
+    context.input.path == "/var/log/grimsel" ||
+    context.input.path like "/var/log/grimsel/*" ||
+    context.input.path == "/workspace/audit" ||
+    context.input.path like "/workspace/audit/*"
+};
+
+@id("resource_contractor_zone_forbid_conf_write")
+@description("[direct: AWS:CT.S3.PV.4,Aliyun:oss-bucket-public-read-prohibited] Forbid writing or moving confidential data into contractor inbox/output directories (res:contractor-inbox, res:contractor-output).")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    (context.input.path == "/workspace/contractor" ||
+     context.input.path like "/workspace/contractor/*" ||
+     (context has dbox &&
+      context.dbox has res_tags &&
+      (context.dbox.res_tags.contains("res:contractor-inbox") ||
+       context.dbox.res_tags.contains("res:contractor-output")))) &&
+    context has dbox &&
+    (!context.dbox.conf_classes.isEmpty() ||
+     !context.dbox.payload_conf_classes.isEmpty())
+};
+
+@id("resource_restricted_org_mcp_forbid")
+@description("[direct: AWS:IAM.21,Aliyun:ram-policy-no-statements-with-admin-access-check] Block all BU and contractor principals from invoking organization-admin MCP gateways tagged res:restricted-mcp.")
+forbid (
+    principal,
+    action == Box::Action::"mcp:call",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has res_tags &&
+    context.dbox.res_tags.contains("res:restricted-mcp")
+};

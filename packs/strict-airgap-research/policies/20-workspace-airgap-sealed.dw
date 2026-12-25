@@ -1,0 +1,13 @@
+// Layer 2 (workspace): 100% network-sealed workspace forbidding all egress including local inference.
+
+@id("workspace_airgap_sealed_forbid_all_network")
+@description("[direct: AWS:CT.EC2.PV.8,AWS:SageMaker.1,Aliyun:ecs-instance-no-public-ip] Unconditionally block all HTTP, L4, and WebSocket egress inside airgap-sealed, including local inference endpoints (MCP remains default-denied globally).")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource == Box::Resource::"airgap-sealed"
+);

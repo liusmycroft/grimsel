@@ -1,0 +1,178 @@
+// Layer 1 (role): Business-unit orchestrator and delegated internal worker permissions (v1.2.0).
+// Writes are strictly scoped to BU directories, BU-specific outboxes, clean contractor/inbox,
+// and partitioned per-BU /tmp directories (bare /tmp and top-level /workspace/outbox are denied).
+
+@id("role_bu_orchestrator_fs_read")
+@description("[direct: AWS:IAM.1,Aliyun:ram-user-no-policy-check] Allow bu-orchestrator principals to read BU workspaces, BU outboxes, contractor inbox/output, and partitioned per-BU /tmp; cross-BU isolation enforced in layer 2.")
+permit (
+    principal in Box::Role::"bu-orchestrator",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/{{bu_workspaces[0]}}" ||
+    context.input.path like "/workspace/{{bu_workspaces[0]}}/*" ||
+    context.input.path == "/workspace/{{bu_workspaces[1]}}" ||
+    context.input.path like "/workspace/{{bu_workspaces[1]}}/*" ||
+    context.input.path == "/workspace/outbox/{{bu_workspaces[0]}}" ||
+    context.input.path like "/workspace/outbox/{{bu_workspaces[0]}}/*" ||
+    context.input.path == "/workspace/outbox/{{bu_workspaces[1]}}" ||
+    context.input.path like "/workspace/outbox/{{bu_workspaces[1]}}/*" ||
+    context.input.path == "/workspace/contractor/inbox" ||
+    context.input.path like "/workspace/contractor/inbox/*" ||
+    context.input.path == "/workspace/contractor/output" ||
+    context.input.path like "/workspace/contractor/output/*" ||
+    context.input.path == "/tmp/{{bu_workspaces[0]}}" ||
+    context.input.path like "/tmp/{{bu_workspaces[0]}}/*" ||
+    context.input.path == "/tmp/{{bu_workspaces[1]}}" ||
+    context.input.path like "/tmp/{{bu_workspaces[1]}}/*"
+};
+
+@id("role_bu_orchestrator_fs_write_move")
+@description("[direct: AWS:IAM.1,Aliyun:ram-user-no-policy-check] Allow bu-orchestrator principals to write/move strictly inside BU workspaces, BU outboxes, clean contractor/inbox, and per-BU /tmp.")
+permit (
+    principal in Box::Role::"bu-orchestrator",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context.input.path like "/workspace/{{bu_workspaces[0]}}/*" ||
+    context.input.path like "/workspace/{{bu_workspaces[1]}}/*" ||
+    context.input.path like "/workspace/outbox/{{bu_workspaces[0]}}/*" ||
+    context.input.path like "/workspace/outbox/{{bu_workspaces[1]}}/*" ||
+    context.input.path like "/workspace/contractor/inbox/*" ||
+    context.input.path like "/tmp/{{bu_workspaces[0]}}/*" ||
+    context.input.path like "/tmp/{{bu_workspaces[1]}}/*"
+};
+
+@id("role_bu_orchestrator_internal_egress")
+@description("[direct: Aliyun:ecs-security-group-egress-not-all-access] Allow bu-orchestrator principals to call corporate intranet TLS endpoints.")
+permit (
+    principal in Box::Role::"bu-orchestrator",
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource
+)
+when {
+    ({{corp_internal_domain:cedar_host_or}}) ||
+    ({{corp_vault_hosts:cedar_host_or}}) ||
+    ({{bu_a_vault_hosts:cedar_host_or}}) ||
+    ({{bu_b_vault_hosts:cedar_host_or}}) ||
+    ({{corp_bus_hosts:cedar_host_or}})
+};
+
+@id("role_bu_orchestrator_mcp_and_collab")
+@description("[direct: AWS:CT.STS.PV.1] Allow bu-orchestrator principals to invoke standard MCP tools and delegate tasks via agent:handoff and agent:message subject to layer 2 cross-group channel guards.")
+permit (
+    principal in Box::Role::"bu-orchestrator",
+    action in [
+        Box::Action::"mcp:call",
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+);
+
+@id("role_bu_worker_fs_read")
+@description("[direct: AWS:IAM.1] Allow delegated bu-worker principals to read BU workspaces, BU outboxes, contractor inbox/output, and per-BU /tmp.")
+permit (
+    principal in Box::Role::"bu-worker",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/{{bu_workspaces[0]}}" ||
+    context.input.path like "/workspace/{{bu_workspaces[0]}}/*" ||
+    context.input.path == "/workspace/{{bu_workspaces[1]}}" ||
+    context.input.path like "/workspace/{{bu_workspaces[1]}}/*" ||
+    context.input.path == "/workspace/outbox/{{bu_workspaces[0]}}" ||
+    context.input.path like "/workspace/outbox/{{bu_workspaces[0]}}/*" ||
+    context.input.path == "/workspace/outbox/{{bu_workspaces[1]}}" ||
+    context.input.path like "/workspace/outbox/{{bu_workspaces[1]}}/*" ||
+    context.input.path == "/workspace/contractor/inbox" ||
+    context.input.path like "/workspace/contractor/inbox/*" ||
+    context.input.path == "/workspace/contractor/output" ||
+    context.input.path like "/workspace/contractor/output/*" ||
+    context.input.path == "/tmp/{{bu_workspaces[0]}}" ||
+    context.input.path like "/tmp/{{bu_workspaces[0]}}/*" ||
+    context.input.path == "/tmp/{{bu_workspaces[1]}}" ||
+    context.input.path like "/tmp/{{bu_workspaces[1]}}/*"
+};
+
+@id("role_bu_worker_fs_write_delete")
+@description("[direct: AWS:IAM.1] Allow delegated bu-worker principals to write, move, and delete strictly inside BU workspaces, BU outboxes, clean contractor/inbox, and per-BU /tmp.")
+permit (
+    principal in Box::Role::"bu-worker",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    context.input.path like "/workspace/{{bu_workspaces[0]}}/*" ||
+    context.input.path like "/workspace/{{bu_workspaces[1]}}/*" ||
+    context.input.path like "/workspace/outbox/{{bu_workspaces[0]}}/*" ||
+    context.input.path like "/workspace/outbox/{{bu_workspaces[1]}}/*" ||
+    context.input.path like "/workspace/contractor/inbox/*" ||
+    context.input.path like "/tmp/{{bu_workspaces[0]}}/*" ||
+    context.input.path like "/tmp/{{bu_workspaces[1]}}/*"
+};
+
+@id("role_bu_worker_shell")
+@description("[direct: AWS:ECS.5] Allow delegated bu-worker principals to run sandboxed shell commands under BU workspace or per-BU /tmp directories; escalation and integrity guards apply.")
+permit (
+    principal in Box::Role::"bu-worker",
+    action in [
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+)
+when {
+    context.input.cwd == "/workspace/{{bu_workspaces[0]}}" ||
+    context.input.cwd like "/workspace/{{bu_workspaces[0]}}/*" ||
+    context.input.cwd == "/workspace/{{bu_workspaces[1]}}" ||
+    context.input.cwd like "/workspace/{{bu_workspaces[1]}}/*" ||
+    context.input.cwd == "/tmp/{{bu_workspaces[0]}}" ||
+    context.input.cwd like "/tmp/{{bu_workspaces[0]}}/*" ||
+    context.input.cwd == "/tmp/{{bu_workspaces[1]}}" ||
+    context.input.cwd like "/tmp/{{bu_workspaces[1]}}/*"
+};
+
+@id("role_bu_worker_internal_egress")
+@description("[direct: Aliyun:ecs-security-group-egress-not-all-access] Allow delegated bu-worker principals to connect to corporate intranet TLS endpoints.")
+permit (
+    principal in Box::Role::"bu-worker",
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource
+)
+when {
+    ({{corp_internal_domain:cedar_host_or}}) ||
+    ({{corp_vault_hosts:cedar_host_or}}) ||
+    ({{bu_a_vault_hosts:cedar_host_or}}) ||
+    ({{bu_b_vault_hosts:cedar_host_or}}) ||
+    ({{corp_bus_hosts:cedar_host_or}})
+};
+
+@id("role_bu_worker_collab")
+@description("[direct: AWS:CT.STS.PV.1] Allow delegated bu-worker principals to report progress over mediated agent messages and sub-handoffs within hop and channel limits.")
+permit (
+    principal in Box::Role::"bu-worker",
+    action in [
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+);

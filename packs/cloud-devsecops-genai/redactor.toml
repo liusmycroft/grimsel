@@ -1,0 +1,58 @@
+# dbox-redactor configuration for cloud-devsecops-genai
+# Inspects /workspace/outbox snapshots read-only and blocks Aliyun/AWS AKs,
+# Kubeconfig certificates/keys, Terraform secret assignments, and bearer tokens before declassifying secret:env / secret:cloud.
+
+[server]
+url = "http://127.0.0.1:8080"
+agent_id = "ops-redactor"
+workspace = "prod-cluster"
+agent_key_env = "GRIMSEL_OPS_REDACTOR_KEY"
+cursor_file = "/var/lib/grimsel/ops-redactor-cursor.json"
+poll_interval_secs = 10
+reconnect_backoff_ms = 1000
+
+[watch]
+path_mappings = [
+  { sandbox_prefix = "/workspace/outbox", host_dir = "/mnt/ops-outbox-ro" },
+]
+include_globs = ["/workspace/outbox/**"]
+exclude_globs = ["/workspace/outbox/**/*.tmp"]
+max_file_bytes = 2097152
+reject_binary = true
+
+[review]
+allowed_conf_classes = ["secret:env", "secret:cloud"]
+allow_untrusted_integ = false
+
+[filters]
+builtin_presets = ["secrets-default"]
+
+[[filters.regex]]
+id = "deny_aliyun_access_key"
+mode = "deny"
+pattern = '\bLTAI[0-9A-Za-z]{12,24}\b'
+message = "detected Aliyun AccessKey ID"
+
+[[filters.regex]]
+id = "deny_aws_access_key"
+mode = "deny"
+pattern = '\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'
+message = "detected AWS AccessKey or temporary STS key ID"
+
+[[filters.regex]]
+id = "deny_kubeconfig_key_data"
+mode = "deny"
+pattern = '''(?i)(?:client-key-data|client-certificate-data|certificate-authority-data)["']?\s*[:=]\s*["']?[A-Za-z0-9+/=]{24,}'''
+message = "detected embedded Kubernetes kubeconfig key or certificate material"
+
+[[filters.regex]]
+id = "deny_terraform_secret_var"
+mode = "deny"
+pattern = '''(?i)(?:TF_VAR_[A-Za-z0-9_]*(?:SECRET|TOKEN|PASSWORD|KEY)|aws_secret_access_key|alicloud_secret_key|kube_token)["']?\s*[:=]\s*["']?[^\s"',}]+'''
+message = "detected Terraform or cloud secret variable assignment"
+
+[[filters.regex]]
+id = "deny_bearer_auth_token"
+mode = "deny"
+pattern = '(?i)\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*'
+message = "detected HTTP Bearer authorization token"

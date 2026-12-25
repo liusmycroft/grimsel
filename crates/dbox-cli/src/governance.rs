@@ -147,7 +147,7 @@ fn resolve_pdp_url_from_state(layout: &HomeLayout) -> Option<String> {
     None
 }
 
-fn normalize_base_url(raw: &str) -> Result<String> {
+pub(crate) fn normalize_base_url(raw: &str) -> Result<String> {
     let parsed = Url::parse(raw)
         .map_err(|err| CliError::Validation(format!("invalid PDP URL '{raw}': {err}")))?;
     match parsed.scheme() {
@@ -197,14 +197,15 @@ fn build_endpoint_url(base_url: &str, segments: &[&str], query: &[(&str, &str)])
 // ---------------------------------------------------------------------------
 
 pub use dbox_proto::{
-    AgentRegistryEntry, AgentRoleBinding, AgentRolesResponse, ApiError, CompletionsResponse,
+    AgentRegistryEntry, AgentRoleBinding, AgentRolesResponse, ApiError, ApplyBundlePolicyDocument,
+    ApplyBundleRequest, ApplyBundleResponse, BundleApplyMode, CompletionsResponse,
     CreateKeyRequest, CreateKeyResponse, DecisionKind, DeclassifyRequest, DeclassifyResponse,
     DeletePolicyDocumentResponse, DeleteRegistryItemResponse, DeleteResourceGroupResponse,
     DeleteRoleResponse, DocumentSpan, EndorseRequest, EndorseResponse, EndpointSpec,
     FileCompletionRecord, FileReviewStatus, GetPoliciesResponse, GetRegistryResponse,
-    IssueApprovalRequest, IssueApprovalResponse, IssueDelegationRequest, IssueDelegationResponse,
-    KeyInfo, ListKeysResponse, ListPolicyDocumentsResponse, ListResourceGroupsResponse,
-    ListRolesResponse, OperationLifecycleState, OperationTraceResponse,
+    HealthResponse, IssueApprovalRequest, IssueApprovalResponse, IssueDelegationRequest,
+    IssueDelegationResponse, KeyInfo, ListKeysResponse, ListPolicyDocumentsResponse,
+    ListResourceGroupsResponse, ListRolesResponse, OperationLifecycleState, OperationTraceResponse,
     PatchCompletionStatusRequest, PolicyBindings, PolicyDocumentDetail, PolicyDocumentSummary,
     PolicyHistoryResponse, PolicyHistorySummary, PolicyHistoryVersionResponse, PolicyLayer,
     PolicyReplayDiff, PolicyReplayDiffSample, PolicyRuleInfo, PutPolicyDocumentResponse,
@@ -633,6 +634,57 @@ pub fn policy_get(
         &[],
     )?;
     let resp = client.get(&url, target.bearer())?;
+    decode_response(resp, target.admin_token.is_some())
+}
+
+/// Lists all policy documents on the PDP and fetches each document's full source and metadata
+/// as [`ApplyBundlePolicyDocument`] entries suitable for atomic baseline restoration.
+pub fn policy_list_full_documents(
+    client: &dyn HttpClient,
+    target: &GovernanceTarget,
+) -> Result<Vec<ApplyBundlePolicyDocument>> {
+    let listed = policy_list(client, target)?;
+    let mut full = Vec::with_capacity(listed.documents.len());
+    for summary in listed.documents {
+        let detail = policy_get(client, target, &summary.id)?;
+        full.push(ApplyBundlePolicyDocument {
+            doc_id: detail.id,
+            layer: detail.layer,
+            priority: detail.priority,
+            enabled: detail.enabled,
+            description: (!detail.description.is_empty()).then_some(detail.description),
+            bindings: detail.bindings,
+            source: detail.source,
+        });
+    }
+    Ok(full)
+}
+
+/// Fetches PDP health and current active bundle generation (`GET /v1/health`).
+pub fn pdp_health(client: &dyn HttpClient, target: &GovernanceTarget) -> Result<HealthResponse> {
+    let url = build_endpoint_url(&target.base_url, &["v1", "health"], &[])?;
+    let resp = client.get(&url, None)?;
+    decode_response(resp, false)
+}
+
+/// Atomically applies a World Registry and layered policy document bundle (`POST /v1/bundles/apply`).
+///
+/// Explicitly rejects HTTP 404/405 responses with a clear upgrade guidance error instead of
+/// falling back to non-atomic multi-request writes.
+pub fn bundle_apply(
+    client: &dyn HttpClient,
+    target: &GovernanceTarget,
+    req: &ApplyBundleRequest,
+) -> Result<ApplyBundleResponse> {
+    let body = serde_json::to_value(req)?;
+    let url = build_endpoint_url(&target.base_url, &["v1", "bundles", "apply"], &[])?;
+    let resp = client.post_json(&url, &body, target.bearer())?;
+    if matches!(resp.status, 404 | 405) {
+        return Err(CliError::Http(format!(
+            "PDP server at {} returned HTTP {} for POST /v1/bundles/apply: this dbox-server version does not support atomic bundle apply. Please upgrade dbox-server to a version with POST /v1/bundles/apply support (non-atomic per-document fallback is intentionally disabled).",
+            target.base_url, resp.status
+        )));
+    }
     decode_response(resp, target.admin_token.is_some())
 }
 

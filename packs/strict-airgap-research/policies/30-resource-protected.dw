@@ -1,0 +1,141 @@
+// Layer 3 (resource): Hard locks for frozen evaluation harness, test-runner eval-scratch isolation,
+// private research weights, audit logs, and policy configs (v1.2.0).
+
+@id("resource_frozen_harness_write_lock")
+@description("[direct: AWS:S3.15,Aliyun:oss-bucket-public-write-prohibited] Forbid all principals from writing, moving, or deleting frozen evaluation harness benchmarks (res:frozen-harness).")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:frozen-harness")) ||
+    context.input.path == "{{frozen_harness_dir}}" ||
+    context.input.path like "{{frozen_harness_dir}}/*"
+};
+
+@id("resource_frozen_harness_evolver_read_lock")
+@description("[direct: AWS:BedrockAgentCore.7] Forbid evolver and sub-evolver principals from reading frozen evaluation harnesses or hidden baselines.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (principal in Box::Role::"evolver" ||
+     principal in Box::Role::"sub-evolver") &&
+    ((context has dbox &&
+      context.dbox has res_tags &&
+      context.dbox.res_tags.contains("res:frozen-harness")) ||
+     context.input.path == "{{frozen_harness_dir}}" ||
+     context.input.path like "{{frozen_harness_dir}}/*")
+};
+
+@id("resource_eval_scratch_evolver_isolation")
+@description("[direct: AWS:BedrockAgentCore.7,AWS:ECS.5] Forbid evolver and sub-evolver principals from reading, writing, moving, or deleting test-runner eval-scratch or /tmp/test-runner outputs.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (principal in Box::Role::"evolver" ||
+     principal in Box::Role::"sub-evolver") &&
+    ((context has dbox &&
+      context.dbox has res_tags &&
+      context.dbox.res_tags.contains("res:eval-scratch")) ||
+     context.input.path == "/workspace/eval-scratch" ||
+     context.input.path like "/workspace/eval-scratch/*" ||
+     context.input.path == "/tmp/test-runner" ||
+     context.input.path like "/tmp/test-runner/*")
+};
+
+@id("resource_research_secrets_write_lock")
+@description("[direct: AWS:S3.15,Aliyun:kms-key-delete-protection-enabled] Forbid all principals from modifying, moving, or deleting private model weights and research secrets (res:research-secrets).")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:research-secrets")) ||
+    context.input.path == "/workspace/private" ||
+    context.input.path like "/workspace/private/*"
+};
+
+@id("resource_research_secrets_read_lock")
+@description("[direct: AWS:CT.S3.PV.4,Aliyun:oss-bucket-public-read-prohibited] Restrict reading private model weights and secrets exclusively to zero-network research-reporter principals.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:research-secrets")) ||
+    context.input.path == "/workspace/private" ||
+    context.input.path like "/workspace/private/*"
+}
+unless {
+    principal in Box::Role::"research-reporter"
+};
+
+@id("resource_audit_log_worm_lock")
+@description("[direct: AWS:AWS-GR_AUDIT_BUCKET_POLICY_CHANGES_PROHIBITED,Aliyun:actiontrail-trail-intact-enabled] Forbid modifying, moving, or deleting audit logs (res:audit-log).")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:audit-log")) ||
+    context.input.path == "/var/log/grimsel" ||
+    context.input.path like "/var/log/grimsel/*" ||
+    context.input.path == "/workspace/audit" ||
+    context.input.path like "/workspace/audit/*"
+};
+
+@id("resource_policy_config_tamper_lock")
+@description("[direct: AWS:CT.IAM.PV.1,Aliyun:actiontrail-trail-intact-enabled] Forbid modifying, moving, or deleting Grimsel policy and registry files (res:policy-config).")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:policy-config")) ||
+    context.input.path == "/etc/grimsel" ||
+    context.input.path like "/etc/grimsel/*" ||
+    context.input.path == "/workspace/policy" ||
+    context.input.path like "/workspace/policy/*"
+};

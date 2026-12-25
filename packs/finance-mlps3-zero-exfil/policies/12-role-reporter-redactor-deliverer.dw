@@ -1,0 +1,154 @@
+// Layer 1 (role): Three-stage separation-of-duties release pipeline:
+// fin-reporter (zero egress) -> fin-redactor (direct-role declassify secret:env/secret:fin) -> release-deliverer (zero-taint gate).
+
+@id("role_fin_reporter_fs_read")
+@description("[direct: MLPS2.0-L3-8.1.4.2,PCI-DSS-v4-7.2] Allow fin-reporter principals to read core ledger extracts and outbox drafts with zero shell and zero network egress.")
+permit (
+    principal in Box::Role::"fin-reporter",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/restricted/core-ledger" ||
+    context.input.path like "/workspace/restricted/core-ledger/*" ||
+    context.input.path == "/workspace/outbox" ||
+    context.input.path like "/workspace/outbox/*"
+};
+
+@id("role_fin_reporter_outbox_write")
+@description("[direct: PCI-DSS-v4-7.2] Allow fin-reporter principals to stage compliance summaries under /workspace/outbox/* only.")
+permit (
+    principal in Box::Role::"fin-reporter",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context.input.path like "/workspace/outbox/*"
+};
+
+@id("role_fin_redactor_outbox_read")
+@description("[direct: AWS:CT Objective 15,Aliyun:ram-user-login-check-v2] Allow direct fin-redactor daemon to inspect outbox files read-only.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("fin-redactor") &&
+    (context.input.path == "/workspace/outbox" ||
+     context.input.path like "/workspace/outbox/*")
+};
+
+@id("role_fin_redactor_review_status")
+@description("[direct: AWS:CT Objective 15] Allow direct fin-redactor daemon to update completion review status.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("fin-redactor")
+};
+
+@id("role_fin_redactor_declassify")
+@description("[direct: PCI-DSS-v4-3.5,AWS:CT Objective 15] Allow direct fin-redactor daemon to declassify secret:env and secret:fin classes to empty confidentiality; cardholder secret:pii stays excluded and requires manual Release Approval.")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("fin-redactor") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:env", "secret:fin"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};
+
+@id("outbox_block_unredacted_read")
+@description("[direct: AWS:CT.S3.PV.4,Aliyun:oss-bucket-public-read-prohibited] Block all downstream principals from reading outbox artifacts until fin-redactor clears res_conf.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (context.input.path like "/workspace/outbox/*" ||
+     (context has dbox &&
+      context.dbox has res_tags &&
+      context.dbox.res_tags.contains("res:outbox"))) &&
+    context has dbox &&
+    context.dbox has res_conf &&
+    !context.dbox.res_conf.isEmpty()
+}
+unless {
+    context.dbox.direct_roles.contains("fin-redactor")
+};
+
+@id("role_release_deliverer_outbox_read")
+@description("[direct: PCI-DSS-v4-7.2] Allow release-deliverer principals to read cleared outbox artifacts under zero-taint gate.")
+permit (
+    principal in Box::Role::"release-deliverer",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/outbox" ||
+    context.input.path like "/workspace/outbox/*"
+};
+
+@id("role_release_deliverer_corp_egress")
+@description("[direct: AWS:CT.EC2.PV.8,AWS:S3.5 | translated: Aliyun:rds-instance-enabled-ssl] Allow release-deliverer TLS delivery strictly to approved internal delivery target hosts.")
+permit (
+    principal in Box::Role::"release-deliverer",
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect"
+    ],
+    resource
+)
+when {
+    ({{deliver_target_hosts:cedar_host_or}})
+};
+
+@id("role_release_deliverer_agent_message")
+@description("[direct: AWS:CT.STS.PV.1] Allow release-deliverer to report release status over mediated channels.")
+permit (
+    principal in Box::Role::"release-deliverer",
+    action == Box::Action::"agent:message",
+    resource
+);
+
+@id("deliverer_require_trusted_dbox_context")
+@description("[direct: MLPS2.0-L3-8.1.4.3] Fail closed for release-deliverer reads when trusted context.dbox is absent.")
+forbid (
+    principal in Box::Role::"release-deliverer",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    !(context has dbox)
+};
+
+@id("deliverer_forbid_any_taint")
+@description("[direct: PCI-DSS-v4-3.5,AWS:CT.S3.PV.4] Strict zero-taint delivery gate: reject release-deliverer reads whenever any confidentiality or integrity label remains.")
+forbid (
+    principal in Box::Role::"release-deliverer",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    ((context.dbox has res_integ && !context.dbox.res_integ.isEmpty()) ||
+     !context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty() ||
+     (context.dbox has res_conf && !context.dbox.res_conf.isEmpty()) ||
+     !context.dbox.conf_classes.isEmpty() ||
+     !context.dbox.payload_conf_classes.isEmpty())
+};

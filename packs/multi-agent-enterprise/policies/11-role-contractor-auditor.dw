@@ -1,0 +1,96 @@
+// Layer 1 (role): Zero-egress outsourced contractor worker and read-only group compliance auditor (v1.2.0).
+// Neither role is granted shell:spawn, blocking host-binary fs:* bypasses.
+
+@id("role_contractor_worker_fs_read")
+@description("[direct: AWS:CT.STS.PV.1,AWS:IAM.1] Allow outsourced contractor-worker principals to read clean task specs in /workspace/contractor/inbox/*, own outputs in /workspace/contractor/output/*, and isolated /tmp/contractor/*.")
+permit (
+    principal in Box::Role::"contractor-worker",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/contractor/inbox" ||
+    context.input.path like "/workspace/contractor/inbox/*" ||
+    context.input.path == "/workspace/contractor/output" ||
+    context.input.path like "/workspace/contractor/output/*" ||
+    context.input.path == "/tmp/contractor" ||
+    context.input.path like "/tmp/contractor/*"
+};
+
+@id("role_contractor_worker_fs_write_move")
+@description("[direct: AWS:CT.STS.PV.1,AWS:IAM.1] Confine outsourced contractor-worker writes exclusively to /workspace/contractor/output/* and /tmp/contractor/* (inbox remains read-only).")
+permit (
+    principal in Box::Role::"contractor-worker",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context.input.path like "/workspace/contractor/output/*" ||
+    context.input.path like "/tmp/contractor/*"
+};
+
+@id("role_contractor_worker_shell_exec_only")
+@description("[direct: AWS:ECS.5] Allow contractor-worker principals to run sandboxed shell:exec commands inside /workspace/contractor or /tmp/contractor (shell:spawn remains denied).")
+permit (
+    principal in Box::Role::"contractor-worker",
+    action == Box::Action::"shell:exec",
+    resource
+)
+when {
+    context.input.cwd == "/workspace/contractor" ||
+    context.input.cwd like "/workspace/contractor/*" ||
+    context.input.cwd == "/tmp/contractor" ||
+    context.input.cwd like "/tmp/contractor/*"
+};
+
+@id("role_contractor_worker_status_message")
+@description("[direct: AWS:CT.STS.PV.1] Allow contractor-worker principals to report status via mediated agent:message channels only (no sub-delegation handoff; cross-group calls require channel:bu-task-status).")
+permit (
+    principal in Box::Role::"contractor-worker",
+    action == Box::Action::"agent:message",
+    resource
+);
+
+@id("role_group_auditor_fs_read")
+@description("[direct: Aliyun:ram-user-login-check-v2,AWS:IAM.1] Allow delegated-admin group-auditor principals read-only inspection across BU directories, contractor staging, outboxes, and audit logs; cross-BU workspace isolation applies in layer 2.")
+permit (
+    principal in Box::Role::"group-auditor",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/{{bu_workspaces[0]}}" ||
+    context.input.path like "/workspace/{{bu_workspaces[0]}}/*" ||
+    context.input.path == "/workspace/{{bu_workspaces[1]}}" ||
+    context.input.path like "/workspace/{{bu_workspaces[1]}}/*" ||
+    context.input.path == "/workspace/contractor" ||
+    context.input.path like "/workspace/contractor/*" ||
+    context.input.path == "/workspace/outbox/{{bu_workspaces[0]}}" ||
+    context.input.path like "/workspace/outbox/{{bu_workspaces[0]}}/*" ||
+    context.input.path == "/workspace/outbox/{{bu_workspaces[1]}}" ||
+    context.input.path like "/workspace/outbox/{{bu_workspaces[1]}}/*" ||
+    context.input.path == "/workspace/audit" ||
+    context.input.path like "/workspace/audit/*" ||
+    context.input.path == "/var/log/grimsel" ||
+    context.input.path like "/var/log/grimsel/*"
+};
+
+@id("role_group_auditor_git_readonly")
+@description("[direct: Aliyun:ram-user-login-check-v2] Allow group-auditor single-argument read-only git inspection on shell:exec only (shell:spawn is never granted).")
+permit (
+    principal in Box::Role::"group-auditor",
+    action == Box::Action::"shell:exec",
+    resource
+)
+when {
+    context.input.program == "git" &&
+    context.input.arg_count == 1 &&
+    context.input.cwd == "/workspace" &&
+    context.input has arg1 &&
+    (context.input.arg1 == "status" ||
+     context.input.arg1 == "diff" ||
+     context.input.arg1 == "log")
+};

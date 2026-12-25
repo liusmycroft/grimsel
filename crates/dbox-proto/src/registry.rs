@@ -874,8 +874,12 @@ impl WorldClassifier {
         strict_roles: bool,
     ) -> Result<Self, String> {
         let mut role_graph = RoleGraph::default();
+        let mut seen_role_keys = BTreeSet::new();
         for (raw_role, raw_parents) in &config.roles {
             let role = validate_identifier(raw_role, "role id")?;
+            if !seen_role_keys.insert(role.clone()) {
+                return Err(format!("duplicate role id '{role}' in [roles]"));
+            }
             let mut validated_parents = Vec::with_capacity(raw_parents.len());
             for raw_parent in raw_parents {
                 validated_parents.push(validate_identifier(raw_parent, "parent role id")?);
@@ -3372,5 +3376,22 @@ tags = ["untrusted:external_feed", "res:feed_source"]
         );
         assert!(mapped_cls.res_tags.contains("res:order_sink"));
         assert!(mapped_cls.content_label.conf.contains("secret:billing"));
+    }
+
+    #[test]
+    fn registry_rejects_duplicate_trimmed_role_keys() {
+        let err = RegistryConfig::from_toml_str(
+            r#"
+[roles]
+readonly = []
+coder = ["readonly"]
+" coder " = []
+"#,
+        )
+        .expect_err("duplicate role keys after trimming must fail compilation");
+        assert!(
+            err.contains("duplicate role id 'coder'"),
+            "unexpected error: {err}"
+        );
     }
 }

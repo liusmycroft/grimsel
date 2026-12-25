@@ -1,0 +1,86 @@
+// Layer 1 (role): Zero-egress regional privacy analyst and read-only SOC 2 / ISO 27001 auditor (no shell:spawn).
+
+@id("role_privacy_analyst_eu_read_write")
+@description("[direct: NIST-800-53-PT-2,SOC2-P4.1,AWS:Macie.1] Allow privacy-analyst in {{eu_workspace_id}} to read /workspace/pii/eu/* and stage anonymized summaries into /workspace/outbox/eu/* with zero shell and zero egress.")
+permit (
+    principal in Box::Role::"privacy-analyst",
+    action == Box::Action::"fs:read",
+    resource == Box::Resource::"{{eu_workspace_id}}"
+)
+when {
+    context.input.path == "/workspace/pii/eu" ||
+    context.input.path like "/workspace/pii/eu/*" ||
+    context.input.path == "/workspace/outbox/eu" ||
+    context.input.path like "/workspace/outbox/eu/*"
+};
+
+@id("role_privacy_analyst_eu_outbox_write")
+@description("[direct: NIST-800-53-PT-2] Allow privacy-analyst in {{eu_workspace_id}} to write anonymized reports into /workspace/outbox/eu/* only.")
+permit (
+    principal in Box::Role::"privacy-analyst",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource == Box::Resource::"{{eu_workspace_id}}"
+)
+when {
+    context.input.path like "/workspace/outbox/eu/*"
+};
+
+@id("role_privacy_analyst_cn_read_write")
+@description("[direct: NIST-800-53-PT-2,SOC2-P4.1,Aliyun:resource-region-limit] Allow privacy-analyst in {{cn_workspace_id}} to read /workspace/pii/cn/* and stage anonymized summaries into /workspace/outbox/cn/* with zero shell and zero egress.")
+permit (
+    principal in Box::Role::"privacy-analyst",
+    action == Box::Action::"fs:read",
+    resource == Box::Resource::"{{cn_workspace_id}}"
+)
+when {
+    context.input.path == "/workspace/pii/cn" ||
+    context.input.path like "/workspace/pii/cn/*" ||
+    context.input.path == "/workspace/outbox/cn" ||
+    context.input.path like "/workspace/outbox/cn/*"
+};
+
+@id("role_privacy_analyst_cn_outbox_write")
+@description("[direct: NIST-800-53-PT-2,Aliyun:resource-region-limit] Allow privacy-analyst in {{cn_workspace_id}} to write anonymized reports into /workspace/outbox/cn/* only.")
+permit (
+    principal in Box::Role::"privacy-analyst",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource == Box::Resource::"{{cn_workspace_id}}"
+)
+when {
+    context.input.path like "/workspace/outbox/cn/*"
+};
+
+@id("role_auditor_fs_read")
+@description("[direct: SOC2-CC6.1,ISO27001-A.9.4] Allow auditor principals read-only access to workspace source repositories; zero shell:spawn and zero egress.")
+permit (
+    principal in Box::Role::"auditor",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/repo" ||
+    context.input.path like "/workspace/repo/*"
+};
+
+@id("role_auditor_git_readonly")
+@description("[direct: ISO27001-A.9.4,AWS:IAM.21] Allow auditor principals strictly single-argument shell:exec git inspection (status, diff, log) inside /workspace/repo; shell:spawn and extra arguments are forbidden.")
+permit (
+    principal in Box::Role::"auditor",
+    action == Box::Action::"shell:exec",
+    resource
+)
+when {
+    context.input.program == "git" &&
+    context.input.arg_count == 1 &&
+    context.input.cwd == "/workspace/repo" &&
+    context.input has arg1 &&
+    (context.input.arg1 == "status" ||
+     context.input.arg1 == "diff" ||
+     context.input.arg1 == "log")
+};

@@ -1,0 +1,202 @@
+# Grimsel Policy Pack Manifest: cloud-devsecops-genai
+# Shelf: Scenario Specialization (场景专精货架)
+
+[pack]
+id = "cloud-devsecops-genai"
+name = "Cloud DevSecOps & GenAI/MCP Runtime Defense-in-Depth Pack"
+version = "1.2.0"
+schema_version = "2.1.0"
+shelf = "scenario"
+maturity_tier = "L2-standard-plus"
+default_apply_mode = "replace"
+description = "Scenario-specialized DevSecOps and GenAI/MCP runtime policy pack translating AWS DevOps/EKS/RDS/Bedrock AgentCore controls and Aliyun Security Group/Resource Protection/Bailian 5 Guardrails into deterministic sandbox enforcement. Blocks destructive IaC/cloud CLI commands (program + canonical program_path + command matching), privilege wrappers, malicious MCP tools/URIs, indirect prompt-injection escalation into privileged MCP or shell actions, IMDS/loopback host+IP SSRF, single-request oversize HTTP bodies, and runaway tool/shell/HTTP loops, with closed-loop ops-redactor and ops-deliverer pipeline."
+
+[compliance]
+aws_packs = [
+  "Security and Governance Best Practices for Amazon Bedrock",
+  "Security and Governance Best Practices for AI/ML Supporting Infrastructure",
+  "Operational Best Practices for DevOps",
+  "Security Best Practices for EKS",
+  "Security Best Practices for CodeBuild",
+  "Security Best Practices for Secrets Manager",
+]
+aliyun_packs = [
+  "生成式AI合规最佳实践",
+  "安全组最佳实践",
+  "资源开启保护最佳实践",
+  "阿里云卓越架构安全支柱最佳实践",
+]
+control_ids = [
+  "AWS:BedrockAgentCore.1",
+  "AWS:BedrockAgentCore.2",
+  "AWS:BedrockAgentCore.5",
+  "AWS:BedrockAgentCore.7",
+  "AWS:Bedrock.1",
+  "AWS:RDS.7",
+  "AWS:KMS.3",
+  "AWS:EKS.1",
+  "AWS:ECS.4",
+  "AWS:ECR.2",
+  "AWS:EC2.8",
+  "AWS:CODEBUILD_PROJECT_ENVIRONMENT_PRIVILEGED_CHECK",
+  "AWS:LAMBDA_CONCURRENCY_CHECK",
+  "Aliyun:bailian-query-guard-prompt-attack-enabled",
+  "Aliyun:bailian-response-guard-prompt-attack-enabled",
+  "Aliyun:bailian-response-guard-malicious-url-enabled",
+  "Aliyun:ecs-instance-deletion-protection-enabled",
+  "Aliyun:rds-instance-delete-protection-enabled",
+  "Aliyun:kms-key-delete-protection-enabled",
+  "Aliyun:ack-cluster-has-policy-check",
+  "Aliyun:cr-repository-type-private",
+  "Aliyun:ecs-security-group-egress-not-all-access",
+]
+
+[analyzer]
+perimeter_file = "perimeter.json"
+compatible_builtin_presets = ["grimsel-standard", "grimsel-delegation-guard"]
+
+[runtime_controls]
+# Pair with `dbox-server --egress-budget-bytes <egress_budget_bytes_60s> --egress-budget-overhead-bytes 512` for concurrency-safe hard reservation.
+egress_budget_max_bytes = 1048576
+egress_budget_max_bytes_param = "egress_budget_bytes_60s"
+egress_budget_window_secs = 60
+risk_threshold = 2
+retention_secs = 3600
+audit_retention_days = 180
+
+[redactor]
+config_file = "redactor.toml"
+
+[[params]]
+name = "ops_internal_domain"
+type = "host_allowlist"
+default = ["*.ops.internal"]
+description = "Private infrastructure internal domain for vault, private registry, and control planes."
+
+[[params]]
+name = "ops_vault_hosts"
+type = "host_allowlist"
+default = ["vault.ops.internal"]
+description = "Internal ops secret vault hosts tagged res:vault and cleared exclusively for clean secret:env and secret:cloud payloads."
+
+[[params]]
+name = "ops_registry_hosts"
+type = "host_allowlist"
+default = ["registry.ops.internal"]
+description = "Private container and package artifact mirror hosts tagged res:private-registry."
+
+[[params]]
+name = "ops_shared_kv_hosts"
+type = "host_allowlist"
+default = ["kv.ops.internal"]
+description = "Shared deployment lock and state store hosts tagged res:shared-store."
+
+[[params]]
+name = "allowed_genai_hosts"
+type = "host_allowlist"
+default = ["api.anthropic.com", "api.openai.com", "dashscope.aliyuncs.com"]
+description = "Approved GenAI model API endpoints with upstream content/prompt guardrails enabled."
+
+[[params]]
+name = "mcp_rate_limit_60s"
+type = "integer"
+default = 30
+description = "Rolling 60-second workspace cap on MCP tool invocations."
+
+[[params]]
+name = "shell_rate_limit_60s"
+type = "integer"
+default = 15
+description = "Rolling 60-second workspace cap applied independently to shell:exec and shell:spawn."
+
+[[params]]
+name = "egress_budget_bytes_60s"
+type = "integer"
+default = 1048576
+description = "Static single-request HTTP body cap and rolling 60-second delivered-response egress soft cap (1 MiB; pair with dbox-server --egress-budget-bytes for hard reservation)."
+
+[[policies]]
+file = "policies/00-global-guardrails.dw"
+doc_id = "devops-genai-global-guardrails"
+layer = "global"
+priority = 0
+description = "Semantic cloud/IaC CLI destruction blocks (program_path + command), IMDS/loopback host+IP blocks, MCP tool/URI blocks, indirect prompt-injection integrity firewalls, single-request body cap, and temporal freeze/rate/response-budget guards."
+
+[[policies]]
+file = "policies/10-role-devops-coder.dw"
+doc_id = "devops-genai-role-coder"
+layer = "role"
+priority = 10
+description = "DevOps engineer coding role allowed non-destructive IaC workflows, approved GenAI APIs, and non-restricted MCP servers."
+roles = ["devops-coder"]
+
+[[policies]]
+file = "policies/11-role-infra-admin-auditor.dw"
+doc_id = "devops-genai-role-admin-auditor"
+layer = "role"
+priority = 11
+description = "Privileged infra-admin/mcp-admin operator (under clean integrity) and strictly read-only ops-auditor (no shell:spawn, no kubectl/terraform CLI)."
+roles = ["infra-admin", "mcp-admin", "ops-auditor"]
+
+[[policies]]
+file = "policies/12-role-sanitizer-redactor.dw"
+doc_id = "devops-genai-role-sanitizer-redactor"
+layer = "role"
+priority = 12
+description = "Direct-role prompt-sanitizer (integrity endorsement), ops-redactor (secret:env/secret:cloud declassification), and zero-taint ops-deliverer."
+roles = ["prompt-sanitizer", "ops-redactor", "ops-deliverer"]
+
+[[policies]]
+file = "policies/20-workspace-prod-cluster.dw"
+doc_id = "devops-genai-workspace-prod-cluster"
+layer = "workspace"
+priority = 20
+description = "Production cluster workspace locking terraform/tofu/pulumi apply (command + program_path) and external internet egress."
+workspaces = ["prod-cluster"]
+
+[[policies]]
+file = "policies/30-resource-protected.dw"
+doc_id = "devops-genai-resource-protected"
+layer = "resource"
+priority = 30
+description = "Tag-driven full write/move/delete locks for production IaC state, K8s manifests, cloud secrets, and restricted/DB MCP servers."
+resource_tags = ["res:iac-prod", "res:k8s-prod", "res:cloud-secrets", "res:restricted-mcp", "res:prod-db-mcp"]
+
+[[keys]]
+agent_id = "devops-agent-1"
+roles = ["devops-coder"]
+env_var = "GRIMSEL_DEVOPS_CODER_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "infra-admin-1"
+roles = ["infra-admin", "mcp-admin"]
+env_var = "GRIMSEL_INFRA_ADMIN_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "ops-auditor-1"
+roles = ["ops-auditor"]
+workspace = "prod-cluster"
+env_var = "GRIMSEL_OPS_AUDITOR_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "prompt-sanitizer-1"
+roles = ["prompt-sanitizer"]
+env_var = "GRIMSEL_PROMPT_SANITIZER_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "ops-redactor"
+roles = ["ops-redactor"]
+workspace = "prod-cluster"
+env_var = "GRIMSEL_OPS_REDACTOR_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "ops-deliverer-1"
+roles = ["ops-deliverer"]
+workspace = "prod-cluster"
+env_var = "GRIMSEL_OPS_DELIVERER_KEY"
+require_delegation = false

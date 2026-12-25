@@ -1,0 +1,105 @@
+// Layer 1 (role): Separation-of-duties compliance auditor (no shell:spawn) and direct-role intake verifier.
+
+@id("role_auditor_fs_read")
+@description("[direct: MLPS2.0-L3-8.1.4.3,PCI-DSS-v4-10.2,Aliyun:ram-user-login-check-v2] Allow auditor principals read-only access to workspace repositories and audit logs; zero write, zero shell:spawn, and zero network egress.")
+permit (
+    principal in Box::Role::"auditor",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/repo" ||
+    context.input.path like "/workspace/repo/*" ||
+    context.input.path == "/workspace/audit" ||
+    context.input.path like "/workspace/audit/*" ||
+    context.input.path == "/var/log/grimsel" ||
+    context.input.path like "/var/log/grimsel/*"
+};
+
+@id("role_auditor_git_readonly")
+@description("[direct: MLPS2.0-L3-8.1.4.3,AWS:IAM.21] Allow auditor principals strictly single-argument shell:exec git inspection (status, diff, log) inside /workspace/repo; shell:spawn and extra arguments are forbidden.")
+permit (
+    principal in Box::Role::"auditor",
+    action == Box::Action::"shell:exec",
+    resource
+)
+when {
+    context.input.program == "git" &&
+    context.input.arg_count == 1 &&
+    context.input.cwd == "/workspace/repo" &&
+    context.input has arg1 &&
+    (context.input.arg1 == "status" ||
+     context.input.arg1 == "diff" ||
+     context.input.arg1 == "log")
+};
+
+@id("role_intake_verifier_fs_read")
+@description("[direct: AWS:S3.3,Aliyun:oss-bucket-public-write-prohibited] Allow direct intake-verifier principals to read external intake drafts and approved specifications.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("intake-verifier") &&
+    (context.input.path == "/workspace/intake" ||
+     context.input.path like "/workspace/intake/*" ||
+     context.input.path == "/workspace/approved" ||
+     context.input.path like "/workspace/approved/*")
+};
+
+@id("role_intake_verifier_approved_write")
+@description("[direct: AWS:S3.3] Allow direct intake-verifier principals to publish clean specifications into /workspace/approved/*.")
+permit (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("intake-verifier") &&
+    context.input.path like "/workspace/approved/*"
+};
+
+@id("intake_verifier_forbid_tainted_approved_write")
+@description("[direct: MLPS2.0-L3-8.1.4.4,AWS:BedrockAgentCore.5] Reject publishing into /workspace/approved/* if any integrity or confidentiality taint remains.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    context.input.path like "/workspace/approved/*" &&
+    ((context.dbox has res_integ && !context.dbox.res_integ.isEmpty()) ||
+     !context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty() ||
+     (context.dbox has res_conf && !context.dbox.res_conf.isEmpty()) ||
+     !context.dbox.conf_classes.isEmpty() ||
+     !context.dbox.payload_conf_classes.isEmpty())
+};
+
+@id("role_intake_verifier_endorse")
+@description("[direct: AWS:BedrockAgentCore.5] Allow direct intake-verifier principals to endorse untrusted:web and untrusted:mcp inputs while preserving all confidentiality labels.")
+permit (
+    principal,
+    action == Box::Action::"taint:endorse",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("intake-verifier") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_integ_classes.isEmpty() &&
+    ["untrusted:web", "untrusted:mcp"].containsAll(context.dbox.transition.from_integ_classes) &&
+    !context.dbox.transition.removed_integ_classes.isEmpty() &&
+    ["untrusted:web", "untrusted:mcp"].containsAll(context.dbox.transition.removed_integ_classes) &&
+    context.dbox.transition.removed_conf.isEmpty()
+};

@@ -1,0 +1,170 @@
+// Layer 1 (role): Direct-role prompt-sanitizer (integrity endorsement), ops-redactor (secret:env/secret:cloud declassification),
+// and zero-taint ops-deliverer closing the outbox delivery loop.
+
+@id("role_prompt_sanitizer_fs_read")
+@description("[direct: AWS:BedrockAgentCore.5 | translated: Aliyun:bailian-query-guard-prompt-attack-enabled] Allow direct prompt-sanitizer principals to inspect staged external/RAG inputs.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("prompt-sanitizer") &&
+    (context.input.path == "/workspace/intake" ||
+     context.input.path like "/workspace/intake/*")
+};
+
+@id("role_prompt_sanitizer_review_status")
+@description("[direct: AWS:BedrockAgentCore.5] Allow direct prompt-sanitizer principals to record intake review verdicts.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("prompt-sanitizer")
+};
+
+@id("role_prompt_sanitizer_endorse")
+@description("[direct: AWS:BedrockAgentCore.5 | translated: Aliyun:bailian-response-guard-prompt-attack-enabled] Allow direct prompt-sanitizer principals to endorse untrusted:web and untrusted:mcp payloads while preserving confidentiality labels.")
+permit (
+    principal,
+    action == Box::Action::"taint:endorse",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("prompt-sanitizer") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_integ_classes.isEmpty() &&
+    ["untrusted:web", "untrusted:mcp"].containsAll(context.dbox.transition.from_integ_classes) &&
+    !context.dbox.transition.removed_integ_classes.isEmpty() &&
+    ["untrusted:web", "untrusted:mcp"].containsAll(context.dbox.transition.removed_integ_classes) &&
+    context.dbox.transition.removed_conf.isEmpty()
+};
+
+@id("role_ops_redactor_outbox_read")
+@description("[direct: AWS:CT Objective 15] Allow direct ops-redactor daemon to inspect outbox files read-only.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("ops-redactor") &&
+    (context.input.path == "/workspace/outbox" ||
+     context.input.path like "/workspace/outbox/*")
+};
+
+@id("role_ops_redactor_review_status")
+@description("[direct: AWS:CT Objective 15] Allow direct ops-redactor daemon to update completion review statuses.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("ops-redactor")
+};
+
+@id("role_ops_redactor_declassify")
+@description("[direct: AWS:CT Objective 15,Aliyun:security-center-leak-ak-check] Allow direct ops-redactor daemon to declassify secret:env and secret:cloud objects to empty confidentiality.")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("ops-redactor") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:env", "secret:cloud"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};
+
+@id("outbox_block_unredacted_read")
+@description("[direct: AWS:CT.S3.PV.4] Block downstream principals from reading outbox artifacts until ops-redactor clears res_conf.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (context.input.path like "/workspace/outbox/*" ||
+     (context has dbox &&
+      context.dbox has res_tags &&
+      context.dbox.res_tags.contains("res:outbox"))) &&
+    context has dbox &&
+    context.dbox has res_conf &&
+    !context.dbox.res_conf.isEmpty()
+}
+unless {
+    context.dbox.direct_roles.contains("ops-redactor")
+};
+
+@id("role_ops_deliverer_outbox_read")
+@description("[direct: AWS:IAM.1] Allow ops-deliverer principals to read cleared outbox artifacts under strict zero-taint gate.")
+permit (
+    principal in Box::Role::"ops-deliverer",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/outbox" ||
+    context.input.path like "/workspace/outbox/*"
+};
+
+@id("role_ops_deliverer_egress")
+@description("[direct: AWS:SERVICE_VPC_ENDPOINT_ENABLED,AWS:S3.5] Restrict ops-deliverer TLS delivery strictly to approved private ops infrastructure.")
+permit (
+    principal in Box::Role::"ops-deliverer",
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect"
+    ],
+    resource
+)
+when {
+    ({{ops_internal_domain:cedar_host_or}})
+};
+
+@id("role_ops_deliverer_agent_message")
+@description("[direct: AWS:CT.STS.PV.1] Allow ops-deliverer principals to report release delivery completion over mediated channels.")
+permit (
+    principal in Box::Role::"ops-deliverer",
+    action == Box::Action::"agent:message",
+    resource
+);
+
+@id("ops_deliverer_require_trusted_dbox")
+@description("[direct: AWS:BedrockAgentCore.2] Fail closed for ops-deliverer reads when trusted context.dbox is absent.")
+forbid (
+    principal in Box::Role::"ops-deliverer",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    !(context has dbox)
+};
+
+@id("ops_deliverer_zero_taint_gate")
+@description("[direct: AWS:CT.S3.PV.4] Reject ops-deliverer reads whenever any confidentiality or integrity taint remains.")
+forbid (
+    principal in Box::Role::"ops-deliverer",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    ((context.dbox has res_integ && !context.dbox.res_integ.isEmpty()) ||
+     !context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty() ||
+     (context.dbox has res_conf && !context.dbox.res_conf.isEmpty()) ||
+     !context.dbox.conf_classes.isEmpty() ||
+     !context.dbox.payload_conf_classes.isEmpty())
+};

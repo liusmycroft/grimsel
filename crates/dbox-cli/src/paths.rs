@@ -301,6 +301,14 @@ impl HomeLayout {
         self.rsi_root_dir().join(sanitized_workspace)
     }
 
+    pub fn packs_dir(&self) -> PathBuf {
+        self.root.join("packs")
+    }
+
+    pub fn pack_dir(&self, pack_id: &str) -> PathBuf {
+        self.packs_dir().join(pack_id)
+    }
+
     pub fn ensure_root(&self) -> Result<()> {
         ensure_dir(&self.root, Some(0o700))
     }

@@ -1,0 +1,232 @@
+# Grimsel Policy Pack Manifest: saas-privacy-residency
+# Shelf: Industry Compliance (行业合规货架)
+
+[pack]
+id = "saas-privacy-residency"
+name = "Cross-Border SaaS Privacy & Data Residency Pack"
+version = "1.2.0"
+schema_version = "2.1.0"
+shelf = "compliance"
+maturity_tier = "L2-standard-plus"
+default_apply_mode = "replace"
+description = "Jurisdiction-isolated data residency and PII governance policy pack for global/cross-border SaaS teams aligning with SOC 2, ISO/IEC 27001:2022, NIST Privacy Framework (PT-2/SC-16), GDPR, and PIPL. Uses distinct projected confidentiality classes (secret:pii_eu vs secret:pii_cn), workspace-bound agent roles, non-approved workspace egress/PII blocks, bilateral cross-region file read/write locks, regional redactor and deliverer pipelines, and IMDS/loopback + program_path guardrails."
+
+[compliance]
+aws_packs = [
+  "SOC 2 - AICPA Trust Services Criteria",
+  "ISO/IEC 27001:2022 - Annex A",
+  "Operational Best Practices for NIST Privacy Framework v1.0",
+  "Operational Best Practices for NIST 800-53 rev 5",
+]
+aliyun_packs = [
+  "ISO-27001安全管理标准合规包",
+  "SOC2审计标准实践合规包",
+  "NIST800-53合规包",
+]
+control_ids = [
+  "SOC2-CC6.1",
+  "SOC2-CC6.6",
+  "SOC2-P4.1",
+  "ISO27001-A.8.12",
+  "ISO27001-A.9.4",
+  "NIST-800-53-PT-2",
+  "NIST-800-53-SC-16",
+  "AWS:Macie.1",
+  "AWS:S3_BUCKET_POLICY_GRANTEE_CHECK",
+  "AWS:CT.S3.PV.4",
+  "AWS:S3.5",
+  "Aliyun:resource-region-limit",
+  "Aliyun:required-tags",
+  "Aliyun:oss-bucket-public-read-prohibited",
+]
+
+[analyzer]
+perimeter_file = "perimeter.json"
+compatible_builtin_presets = ["grimsel-standard", "grimsel-delegation-guard"]
+
+[redactor]
+config_file = "redactor.toml"
+regional_configs = { "{{eu_workspace_id}}" = "redactor.toml", "{{cn_workspace_id}}" = "redactor-cn.toml" }
+
+[[params]]
+name = "eu_workspace_id"
+type = "workspace_id"
+default = "eu-frankfurt-prod"
+description = "EU data residency workspace locked to Frankfurt/EU endpoints and secret:pii_eu."
+
+[[params]]
+name = "cn_workspace_id"
+type = "workspace_id"
+default = "cn-shanghai-prod"
+description = "China mainland residency workspace locked to Shanghai/CN endpoints and secret:pii_cn."
+
+[[params]]
+name = "eu_llm_hosts"
+type = "host_allowlist"
+default = ["eu.api.anthropic.com", "eu.api.openai.com", "*.eu-central-1.corp.internal"]
+description = "Approved EU-resident LLM and internal service endpoints reachable by saas-coder."
+
+[[params]]
+name = "cn_llm_hosts"
+type = "host_allowlist"
+default = ["dashscope.aliyuncs.com", "*.cn-shanghai.corp.internal"]
+description = "Approved China-mainland LLM and internal service endpoints reachable by saas-coder."
+
+[[params]]
+name = "eu_deliver_hosts"
+type = "host_allowlist"
+default = ["*.eu-central-1.corp.internal"]
+description = "Approved EU-resident internal corporate delivery endpoints reachable by eu-deliverer."
+
+[[params]]
+name = "cn_deliver_hosts"
+type = "host_allowlist"
+default = ["*.cn-shanghai.corp.internal"]
+description = "Approved China-mainland internal corporate delivery endpoints reachable by cn-deliverer."
+
+[[params]]
+name = "eu_vault_hosts"
+type = "host_allowlist"
+default = ["vault.eu-central-1.corp.internal"]
+description = "EU-resident corporate secret vault hosts tagged res:vault and cleared exclusively for clean secret:env payloads inside the EU workspace."
+
+[[params]]
+name = "cn_vault_hosts"
+type = "host_allowlist"
+default = ["vault.cn-shanghai.corp.internal"]
+description = "China-mainland corporate secret vault hosts tagged res:vault and cleared exclusively for clean secret:env payloads inside the CN workspace."
+
+[[params]]
+name = "eu_pii_vault_hosts"
+type = "host_allowlist"
+default = ["pii-vault.eu-central-1.corp.internal"]
+description = "EU-resident encrypted PII vault hosts tagged res:eu-pii-vault and cleared exclusively for clean secret:pii_eu payloads inside the EU workspace."
+
+[[params]]
+name = "cn_pii_vault_hosts"
+type = "host_allowlist"
+default = ["pii-vault.cn-shanghai.corp.internal"]
+description = "China-mainland encrypted PII vault hosts tagged res:cn-pii-vault and cleared exclusively for clean secret:pii_cn payloads inside the CN workspace."
+
+[[params]]
+name = "http_rate_limit_60s"
+type = "integer"
+default = 30
+description = "Maximum rolling 60-second HTTP requests per workspace to deter PII scraping."
+
+[[policies]]
+file = "policies/00-global-guardrails.dw"
+doc_id = "saas-privacy-global-guardrails"
+layer = "global"
+priority = 0
+description = "Global host/cloud secret isolation, unapproved-workspace egress/PII blocks, jurisdiction-pinned multi-target IFC clearance (secret:pii_eu vs secret:pii_cn), IMDS/loopback host+IP & program_path guards, and anti-scraping rate limit."
+
+[[policies]]
+file = "policies/10-role-saas-coder.dw"
+doc_id = "saas-privacy-role-coder"
+layer = "role"
+priority = 10
+description = "Workspace-bound SaaS engineering role restricted to regional endpoints and non-PII paths."
+roles = ["saas-coder"]
+
+[[policies]]
+file = "policies/11-role-privacy-analyst-auditor.dw"
+doc_id = "saas-privacy-role-analyst-auditor"
+layer = "role"
+priority = 11
+description = "Zero-egress regional privacy analyst and read-only SOC 2 / ISO 27001 auditor (no shell:spawn)."
+roles = ["privacy-analyst", "auditor"]
+
+[[policies]]
+file = "policies/12-role-pii-redactor-deliverer.dw"
+doc_id = "saas-privacy-role-redactor-deliverer"
+layer = "role"
+priority = 12
+description = "Jurisdiction-separated direct-role redactors (eu-pii-redactor, cn-pii-redactor) and zero-taint regional deliverers (eu-deliverer, cn-deliverer)."
+roles = ["eu-pii-redactor", "cn-pii-redactor", "eu-deliverer", "cn-deliverer"]
+
+[[policies]]
+file = "policies/20-workspace-residency.dw"
+doc_id = "saas-privacy-workspace-residency"
+layer = "workspace"
+priority = 20
+description = "Hard regional EU and CN residency boundaries across HTTP, L4, WebSocket, MCP, and bilateral cross-region PII/outbox file locks."
+workspaces = ["{{eu_workspace_id}}", "{{cn_workspace_id}}"]
+
+[[policies]]
+file = "policies/30-resource-protected.dw"
+doc_id = "saas-privacy-resource-protected"
+layer = "resource"
+priority = 30
+description = "Authoritative PII write/delete locks and public-staging anti-leakage guards."
+resource_tags = ["res:eu-pii", "res:cn-pii", "res:public-staging"]
+
+[[keys]]
+agent_id = "saas-coder-1"
+roles = ["saas-coder"]
+workspace = "{{eu_workspace_id}}"
+env_var = "GRIMSEL_SAAS_EU_CODER_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "saas-coder-1"
+roles = ["saas-coder"]
+workspace = "{{cn_workspace_id}}"
+env_var = "GRIMSEL_SAAS_CN_CODER_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "saas-auditor-1"
+roles = ["auditor"]
+workspace = "{{eu_workspace_id}}"
+env_var = "GRIMSEL_SAAS_EU_AUDITOR_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "saas-auditor-1"
+roles = ["auditor"]
+workspace = "{{cn_workspace_id}}"
+env_var = "GRIMSEL_SAAS_CN_AUDITOR_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "privacy-analyst-1"
+roles = ["privacy-analyst"]
+workspace = "{{eu_workspace_id}}"
+env_var = "GRIMSEL_EU_PRIVACY_ANALYST_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "privacy-analyst-1"
+roles = ["privacy-analyst"]
+workspace = "{{cn_workspace_id}}"
+env_var = "GRIMSEL_CN_PRIVACY_ANALYST_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "eu-pii-redactor"
+roles = ["eu-pii-redactor"]
+workspace = "{{eu_workspace_id}}"
+env_var = "GRIMSEL_EU_PII_REDACTOR_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "cn-pii-redactor"
+roles = ["cn-pii-redactor"]
+workspace = "{{cn_workspace_id}}"
+env_var = "GRIMSEL_CN_PII_REDACTOR_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "eu-deliverer-1"
+roles = ["eu-deliverer"]
+workspace = "{{eu_workspace_id}}"
+env_var = "GRIMSEL_EU_DELIVERER_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "cn-deliverer-1"
+roles = ["cn-deliverer"]
+workspace = "{{cn_workspace_id}}"
+env_var = "GRIMSEL_CN_DELIVERER_KEY"
+require_delegation = false

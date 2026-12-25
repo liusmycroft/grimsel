@@ -10,8 +10,9 @@ use dbox_proto::{
     ACTION_FS_WRITE, ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_OPERATION_REVIEW_STATUS,
     ACTION_TAINT_DECLASSIFY, ACTION_TAINT_ENDORSE, AdvanceEpochRequest, AdvanceEpochResponse,
     AgentRegistryEntry, AgentRestriction, AgentRestrictionSource, AgentRolesResponse, AgentSummary,
-    AgentsQuery, AgentsResponse, ApiError, AuditDecisionsQuery, AuditDecisionsResponse,
-    AuditDelegationInfo, AuditTaintInfo, CloseTaskResponse, CompletionsQuery, CompletionsResponse,
+    AgentsQuery, AgentsResponse, ApiError, ApplyBundleRequest, ApplyBundleResponse,
+    AuditDecisionsQuery, AuditDecisionsResponse, AuditDelegationInfo, AuditTaintInfo,
+    BundleApplyMode, CloseTaskResponse, CompletionsQuery, CompletionsResponse,
     CreateKeyRequest, CreateKeyResponse, CreateTokenRequest, CreateTokenResponse, DEFAULT_GROUP_ID,
     DEFAULT_TASK_ID, DecideRequest, DecideResponse, DecisionAuditRecord, DecisionKind,
     DeclassifyRequest, DeclassifyResponse, DeleteGroupScopedSetsResponse, DeleteMcpSchemaResponse,
@@ -65,8 +66,9 @@ use crate::engine::{
 };
 use crate::layered::{
     InitialPolicyDocument, LayeredBootstrapConfig, PersistedPolicyDocument, PolicyDocumentStore,
-    ResolvedRoles, assemble_policy_documents, assemble_policy_documents_with_spans,
-    check_policy_bindings_drift, sort_policy_documents, validate_doc_id,
+    ResolvedRoles, StagedBundleDocumentInput, assemble_policy_documents,
+    assemble_policy_documents_with_spans, check_policy_bindings_drift, sort_policy_documents,
+    validate_doc_id, validate_role_id,
 };
 use crate::registry::{
     AgentRegistry, DynamicTokenAuth, DynamicTokenStore, PolicyHistoryEntry, PolicyHistoryStore,
@@ -91,6 +93,8 @@ const ADMITTED_DELETES_VERSION: u8 = 1;
 const AUDIT_BROADCAST_CAPACITY: usize = 1024;
 const DEFAULT_REPLAY_DIFF_MAX_SAMPLES: usize = 50;
 const MAX_REPLAY_DIFF_MAX_SAMPLES: usize = 500;
+const MAX_BUNDLE_DOCUMENTS: usize = 256;
+const MAX_BUNDLE_BYTES: usize = 512 * 1024;
 const SECS_PER_DAY: u64 = 86_400;
 
 /// Default decision audit retention in days (`--audit-retention-days`).
@@ -2966,6 +2970,303 @@ impl PdpService {
         Ok(())
     }
 
+    /// Atomically applies a unified World Registry (`registry.toml`) and layered policy document
+    /// bundle in a single transaction with a single `generation` increment (`POST /v1/bundles/apply`).
+    ///
+    /// Validates `expected_generation`, input bounds and `doc_id` uniqueness, canonicalized strict
+    /// registry rules (`validate_role_id` + `validate_strict`), per-document and full-bundle
+    /// Dogwood/Cedar shadow compilation, post-merge bundle byte bounds, and retained-event shadow
+    /// validation against the target [`WorldClassifier`] before committing to durable `redb`
+    /// storage and swapping active memory state. Any failure leaves live serving state and
+    /// persistent storage completely unchanged.
+    pub fn apply_bundle(&self, req: ApplyBundleRequest) -> Result<ApplyBundleResponse, ApiError> {
+        self.ensure_not_poisoned()?;
+        let _update = lock(&self.update_lock);
+        self.ensure_not_poisoned()?;
+        self.check_expected_generation(req.expected_generation)?;
+
+        if req.documents.len() > MAX_BUNDLE_DOCUMENTS {
+            return Err(ApiError::new(
+                error_code::INVALID_EVENT_PAYLOAD,
+                format!(
+                    "bundle apply request exceeds maximum document count ({MAX_BUNDLE_DOCUMENTS})"
+                ),
+            ));
+        }
+
+        let mut total_bytes = req.registry_toml.len();
+        if total_bytes > MAX_BUNDLE_BYTES {
+            return Err(ApiError::new(
+                error_code::PAYLOAD_TOO_LARGE,
+                format!("bundle payload exceeds maximum size ({MAX_BUNDLE_BYTES} bytes)"),
+            ));
+        }
+
+        let mut seen_doc_ids = BTreeSet::new();
+        let mut validated_docs = Vec::with_capacity(req.documents.len());
+        for doc in req.documents {
+            let doc_id = validate_doc_id(&doc.doc_id)?;
+            if !seen_doc_ids.insert(doc_id.clone()) {
+                return Err(ApiError::new(
+                    error_code::INVALID_EVENT_PAYLOAD,
+                    format!("duplicate policy document id `{doc_id}` in bundle request"),
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(doc.source.len());
+            if total_bytes > MAX_BUNDLE_BYTES {
+                return Err(ApiError::new(
+                    error_code::PAYLOAD_TOO_LARGE,
+                    format!("bundle payload exceeds maximum size ({MAX_BUNDLE_BYTES} bytes)"),
+                ));
+            }
+            validated_docs.push((doc_id, doc));
+        }
+
+        let incoming_registry = RegistryConfig::from_toml_str(&req.registry_toml)
+            .map_err(|err| ApiError::new(error_code::REGISTRY_VALIDATION_ERROR, err))?;
+
+        let (target_registry, clear_legacy_sources) = match req.mode {
+            BundleApplyMode::Replace => (normalize_registry_config(incoming_registry), true),
+            BundleApplyMode::Merge => {
+                if incoming_registry.roles.is_empty()
+                    && incoming_registry.agents.is_empty()
+                    && incoming_registry.resources.is_empty()
+                    && validated_docs.is_empty()
+                {
+                    return Err(ApiError::new(
+                        error_code::INVALID_EVENT_PAYLOAD,
+                        "merge bundle apply request must provide at least one registry entry or policy document",
+                    ));
+                }
+                let merged = merge_registry_configs(self.world.config(), incoming_registry);
+                (normalize_registry_config(merged), false)
+            }
+        };
+
+        validate_registry_role_ids(&target_registry)?;
+        target_registry
+            .validate_strict()
+            .map_err(|err| ApiError::new(error_code::REGISTRY_VALIDATION_ERROR, err))?;
+
+        let created_at_ns = now_ns().max(self.high_water());
+        let author = req
+            .author
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty());
+        let comment = req
+            .comment
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+
+        let merged_registry_toml = target_registry
+            .to_toml_string()
+            .map_err(|err| ApiError::new(error_code::REGISTRY_VALIDATION_ERROR, err))?;
+        let staged_registry =
+            self.world
+                .stage_replace(target_registry, created_at_ns, clear_legacy_sources)?;
+        let target_registry_hash = staged_registry.registry_hash().to_string();
+
+        let schemas = self.current_schemas();
+        let mut staged_inputs = Vec::with_capacity(validated_docs.len());
+        for (doc_id, doc) in validated_docs {
+            let doc_compiled =
+                compile_and_shadow_validate(&doc.source, &schemas, self.retention.retention_ns)
+                    .map_err(|mut err| {
+                        err.error.message =
+                            format!("policy document `{doc_id}`: {}", err.error.message);
+                        err
+                    })?;
+            staged_inputs.push(StagedBundleDocumentInput {
+                id: doc_id,
+                layer: doc.layer,
+                priority: doc.priority,
+                enabled: doc.enabled,
+                description: doc.description,
+                bindings: doc.bindings,
+                source: doc.source,
+                rules: doc_compiled.rules,
+            });
+        }
+
+        let replace_docs = matches!(req.mode, BundleApplyMode::Replace);
+        let next_docs = self.policy_documents.stage_bundle_documents(
+            replace_docs,
+            staged_inputs,
+            created_at_ns,
+            author.clone(),
+            comment.clone(),
+        );
+        if next_docs.len() > MAX_BUNDLE_DOCUMENTS {
+            return Err(ApiError::new(
+                error_code::INVALID_EVENT_PAYLOAD,
+                format!(
+                    "merged policy document count ({}) exceeds maximum ({MAX_BUNDLE_DOCUMENTS})",
+                    next_docs.len()
+                ),
+            ));
+        }
+
+        let assembled_source = assemble_policy_documents(&next_docs);
+        let merged_docs_bytes = next_docs
+            .iter()
+            .fold(0usize, |acc, doc| acc.saturating_add(doc.source.len()));
+        let merged_total_bytes = merged_registry_toml
+            .len()
+            .saturating_add(merged_docs_bytes);
+        let merged_assembled_bytes = merged_registry_toml
+            .len()
+            .saturating_add(assembled_source.len());
+        if merged_total_bytes > MAX_BUNDLE_BYTES
+            || assembled_source.len() > MAX_BUNDLE_BYTES
+            || merged_assembled_bytes > MAX_BUNDLE_BYTES
+        {
+            return Err(ApiError::new(
+                error_code::PAYLOAD_TOO_LARGE,
+                format!("merged bundle exceeds maximum size ({MAX_BUNDLE_BYTES} bytes)"),
+            ));
+        }
+
+        let bundle_compiled =
+            compile_and_shadow_validate(&assembled_source, &schemas, self.retention.retention_ns)?;
+
+        let mut extra_warnings = self.shadow_validate_retained_events_with_classifier(
+            &bundle_compiled,
+            staged_registry.classifier(),
+        )?;
+        if next_docs.iter().all(|d| !d.enabled) {
+            extra_warnings.push(
+                "active bundle has no enabled policy documents; all requests will be denied by default"
+                    .to_string(),
+            );
+        }
+        for doc in &next_docs {
+            if doc.enabled {
+                for role in &doc.bindings.roles {
+                    if !staged_registry.classifier().role_graph.contains(role) {
+                        extra_warnings.push(format!(
+                            "policy document `{}` declares role binding `{role}` not defined in target registry [roles]",
+                            doc.id
+                        ));
+                    }
+                }
+            }
+        }
+
+        let document_count = next_docs.len();
+        let mut resp = self.apply_bundle_update_locked_with_schema(
+            &_update,
+            Some((assembled_source, bundle_compiled, next_docs)),
+            Some(staged_registry),
+            None,
+            req.expected_generation,
+            created_at_ns,
+            author,
+            comment,
+            None,
+        )?;
+        for w in extra_warnings {
+            if !resp.warnings.contains(&w) {
+                resp.warnings.push(w);
+            }
+        }
+
+        Ok(ApplyBundleResponse {
+            generation: resp.generation,
+            model_hash: resp.model_hash,
+            policy_hash: resp.policy_hash,
+            registry_hash: target_registry_hash,
+            document_count,
+            replayed_events: resp.replayed_events,
+            warnings: resp.warnings,
+        })
+    }
+
+    fn shadow_validate_retained_events_with_classifier(
+        &self,
+        compiled: &CompiledPolicy,
+        target_classifier: &WorldClassifier,
+    ) -> Result<Vec<String>, ApiError> {
+        let cutoff = self.cutoff();
+        let group_shards: Vec<(String, Shard)> = {
+            let shards = read(&self.shards);
+            shards
+                .iter()
+                .map(|(g, s)| (g.clone(), Arc::clone(s)))
+                .collect()
+        };
+        if group_shards.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut snapshots: Vec<(String, VecDeque<RetainedEntry>)> =
+            Vec::with_capacity(group_shards.len());
+        for (group_id, shard) in group_shards {
+            let shard = lock(&shard);
+            let history = lock(&shard.history);
+            let live: VecDeque<RetainedEntry> = history
+                .retained
+                .iter()
+                .filter(|entry| entry.ts_ns >= cutoff)
+                .cloned()
+                .collect();
+            if !live.is_empty() {
+                snapshots.push((group_id, live));
+            }
+        }
+        if snapshots.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        snapshots.sort_by(|a, b| a.0.cmp(&b.0));
+        let candidate_dynamic_sensitive = policy_references_dynamic_context(&compiled.lowered);
+        let mut warnings = Vec::new();
+        for (group_id, entries) in snapshots {
+            let mut shadow_auth = Authorizer::builder(compiled.lowered.clone())
+                .temporal_engine(LocalTemporalEngine::new().with_tick_rate(TickRate::NANOS))
+                .partition_temporal()
+                .mirror_rule(MirrorRule::Strict)
+                .build()
+                .map_err(|err| {
+                    ApiError::with_details(
+                        error_code::POLICY_ENGINE_REJECTED,
+                        format!("policy rejected by shadow engine: {err}"),
+                        vec![err.to_string()],
+                    )
+                })?;
+            for entry in entries {
+                if entry.event.kind() != KIND_REQUEST {
+                    let _ = shadow_auth.submit(&entry.event);
+                    continue;
+                }
+                let projected = self.prepare_replay_event_with_classifier(
+                    target_classifier,
+                    &entry.event,
+                    entry.ts_ns,
+                    &group_id,
+                    candidate_dynamic_sensitive,
+                );
+                match shadow_auth.submit(&projected) {
+                    Ok(Some(resp)) => {
+                        for diag_err in resp.diagnostics().errors() {
+                            warnings.push(format!(
+                                "shadow replay diagnostic in group `{group_id}` at offset {}: {diag_err}",
+                                entry.offset
+                            ));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warnings.push(format!(
+                            "shadow replay skipped event in group `{group_id}` at offset {}: {err}",
+                            entry.offset
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(warnings)
+    }
+
     /// Replays snapshots off the serving path, then catches up and swaps all groups atomically.
     pub fn put_policies(&self, source: String) -> Result<PutPoliciesResponse, ApiError> {
         self.put_policies_with_options(PutPoliciesRequest::new(source))
@@ -3986,16 +4287,33 @@ impl PdpService {
         group_id: &str,
         dynamic_sensitive: bool,
     ) -> Event {
+        let classifier = self.world.classifier();
+        self.prepare_replay_event_with_classifier(
+            &classifier,
+            event,
+            ts_ns,
+            group_id,
+            dynamic_sensitive,
+        )
+    }
+
+    fn prepare_replay_event_with_classifier(
+        &self,
+        classifier: &WorldClassifier,
+        event: &Event,
+        ts_ns: i64,
+        group_id: &str,
+        dynamic_sensitive: bool,
+    ) -> Event {
         let mut raw = event_to_json(event);
         if let Some(obj) = raw.as_object_mut() {
             obj.insert("entities".to_string(), serde_json::json!({}));
             obj.insert("parents".to_string(), serde_json::json!({}));
         }
         let mut clean = event_from_json(&raw, ts_ns).unwrap_or_else(|_| event.clone());
-        let classifier = self.world.classifier();
         let mut direct_roles = BTreeSet::new();
         if let Some(agent_id) = extract_entity_id(&clean, "principal") {
-            let resolved = resolved_roles_from_classifier(&classifier, &agent_id, group_id, None);
+            let resolved = resolved_roles_from_classifier(classifier, &agent_id, group_id, None);
             direct_roles = resolved.direct_roles.iter().cloned().collect();
             clean = attach_role_parents_for_effective(clean, &agent_id, &resolved);
         }
@@ -9481,6 +9799,102 @@ fn validate_event_identity(
             )
         })?;
     Ok((group, (agent, request)))
+}
+
+fn normalize_registry_config(mut cfg: RegistryConfig) -> RegistryConfig {
+    let mut normalized_roles = BTreeMap::new();
+    for (role, parents) in cfg.roles {
+        let role_key = role.trim().to_string();
+        let trimmed_parents: Vec<String> = parents
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .collect();
+        normalized_roles.insert(role_key, trimmed_parents);
+    }
+    cfg.roles = normalized_roles;
+
+    for agent in &mut cfg.agents {
+        agent.id = agent.id.trim().to_string();
+        agent.roles = agent.roles.iter().map(|r| r.trim().to_string()).collect();
+        agent.workspace = agent.workspace.as_deref().map(|ws| ws.trim().to_string());
+        let mut normalized_workspaces: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (ws, ws_roles) in std::mem::take(&mut agent.workspaces) {
+            let entry = normalized_workspaces
+                .entry(ws.trim().to_string())
+                .or_default();
+            for role in ws_roles {
+                let trimmed = role.trim().to_string();
+                if !entry.contains(&trimmed) {
+                    entry.push(trimmed);
+                }
+            }
+        }
+        agent.workspaces = normalized_workspaces;
+    }
+
+    for resource in &mut cfg.resources {
+        resource.id = resource.id.trim().to_string();
+    }
+
+    cfg
+}
+
+fn validate_registry_role_ids(cfg: &RegistryConfig) -> Result<(), ApiError> {
+    let check = |raw: &str| -> Result<(), ApiError> {
+        validate_role_id(raw).map(|_| ()).map_err(|err| {
+            ApiError::new(error_code::REGISTRY_VALIDATION_ERROR, err.error.message)
+        })
+    };
+    for (role, parents) in &cfg.roles {
+        check(role)?;
+        for parent in parents {
+            check(parent)?;
+        }
+    }
+    for agent in &cfg.agents {
+        for role in &agent.roles {
+            check(role)?;
+        }
+        for ws_roles in agent.workspaces.values() {
+            for role in ws_roles {
+                check(role)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn merge_registry_configs(mut base: RegistryConfig, incoming: RegistryConfig) -> RegistryConfig {
+    for (role, parents) in incoming.roles {
+        let trimmed_role = role.trim().to_string();
+        let trimmed_parents: Vec<String> = parents
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .collect();
+        base.roles.retain(|k, _| k.trim() != trimmed_role);
+        base.roles.insert(trimmed_role, trimmed_parents);
+    }
+    for agent in incoming.agents {
+        let incoming_id = agent.id.trim();
+        if let Some(slot) = base.agents.iter_mut().find(|a| a.id.trim() == incoming_id) {
+            *slot = agent;
+        } else {
+            base.agents.push(agent);
+        }
+    }
+    for resource in incoming.resources {
+        let incoming_id = resource.id.trim();
+        if let Some(slot) = base
+            .resources
+            .iter_mut()
+            .find(|r| r.id.trim() == incoming_id)
+        {
+            *slot = resource;
+        } else {
+            base.resources.push(resource);
+        }
+    }
+    base
 }
 
 fn compile_and_shadow_validate(
@@ -27905,5 +28319,990 @@ when temporal {
                 .decision,
             DecisionKind::Allow
         );
+    }
+
+    #[test]
+    fn apply_bundle_replace_merge_atomicity_cas_validation_and_redb_persistence() {
+        use dbox_proto::{ApplyBundlePolicyDocument, PolicyBindings, PolicyLayer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bundle-apply.redb");
+
+        let init_policy = r#"
+@id("init_allow_read")
+permit (principal, action == Box::Action::"fs:read", resource);
+"#;
+        let svc = PdpService::open(PdpConfig {
+            db_path: Some(db_path.clone()),
+            initial_policy: Some(init_policy.to_string()),
+            ..Default::default()
+        })
+        .expect("open persistent PDP");
+
+        // Record an initial retained event so `apply_bundle` exercises shadow replay.
+        let initial_dec = svc
+            .decide(DecideRequest::new(fs_read_event_json(
+                "coder-1",
+                "ws-dev",
+                KIND_REQUEST,
+                "req-pre-1",
+                "/workspace/main.rs",
+            )))
+            .expect("initial decide");
+        assert_eq!(initial_dec.decision, DecisionKind::Allow);
+        assert_eq!(initial_dec.generation, 0);
+
+        let before_bundle = svc.verification_bundle();
+        assert_eq!(before_bundle.generation, 0);
+        assert_eq!(before_bundle.documents.len(), 1);
+        assert_eq!(before_bundle.documents[0].id, "default");
+
+        // 1. Replace mode: single transaction replaces registry.toml + multi-layer .dw docs.
+        // Submit docs intentionally out of layer order to verify deterministic `(layer, priority, id)` assembly.
+        let reg_v1 = r#"
+[roles]
+readonly = []
+coder = ["readonly"]
+auditor = ["readonly"]
+
+[[agents]]
+id = "coder-1"
+roles = ["coder"]
+
+[[agents]]
+id = "auditor-1"
+roles = ["auditor"]
+
+[[resources]]
+id = "env-secrets"
+match = ["fs:/workspace/**/.env", "fs:/workspace/.env"]
+tags = ["res:env-secrets"]
+"#;
+        let doc_res = ApplyBundlePolicyDocument {
+            doc_id: "30-res-env".to_string(),
+            layer: PolicyLayer::Resource,
+            priority: 10,
+            enabled: true,
+            description: Some("block env secrets".to_string()),
+            bindings: PolicyBindings {
+                roles: Vec::new(),
+                workspaces: Vec::new(),
+                resource_tags: vec!["res:env-secrets".to_string()],
+            },
+            source: r#"
+@id("deny_env_secrets")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context has dbox && context.dbox has res_tags && context.dbox.res_tags.contains("res:env-secrets") };
+"#
+            .to_string(),
+        };
+        let doc_role = ApplyBundlePolicyDocument {
+            doc_id: "10-role-coder".to_string(),
+            layer: PolicyLayer::Role,
+            priority: 5,
+            enabled: true,
+            description: Some("coder shell permission".to_string()),
+            bindings: PolicyBindings {
+                roles: vec!["coder".to_string()],
+                workspaces: Vec::new(),
+                resource_tags: Vec::new(),
+            },
+            source: r#"
+@id("coder_allow_shell")
+permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", resource);
+"#
+            .to_string(),
+        };
+        let doc_global = ApplyBundlePolicyDocument {
+            doc_id: "00-global-base".to_string(),
+            layer: PolicyLayer::Global,
+            priority: 0,
+            enabled: true,
+            description: Some("readonly fs read".to_string()),
+            bindings: PolicyBindings {
+                roles: vec!["readonly".to_string()],
+                workspaces: Vec::new(),
+                resource_tags: Vec::new(),
+            },
+            source: r#"
+@id("readonly_allow_read")
+permit (principal in Box::Role::"readonly", action == Box::Action::"fs:read", resource);
+"#
+            .to_string(),
+        };
+
+        let replace_resp = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Replace,
+                registry_toml: reg_v1.to_string(),
+                documents: vec![doc_res, doc_role, doc_global],
+                expected_generation: Some(0),
+                author: Some("pack-cli".to_string()),
+                comment: Some("initial pack apply".to_string()),
+            })
+            .expect("replace bundle apply should succeed");
+
+        assert_eq!(replace_resp.generation, 1);
+        assert_eq!(replace_resp.document_count, 3);
+        assert!(replace_resp.replayed_events >= 1);
+        assert!(replace_resp.warnings.is_empty(), "warnings: {:?}", replace_resp.warnings);
+
+        let v1_bundle = svc.verification_bundle();
+        assert_eq!(v1_bundle.generation, 1);
+        assert_eq!(v1_bundle.model_hash, replace_resp.model_hash);
+        assert_eq!(v1_bundle.policy_hash, replace_resp.policy_hash);
+        assert_eq!(v1_bundle.registry_hash, replace_resp.registry_hash);
+        let doc_ids: Vec<&str> = v1_bundle.documents.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(doc_ids, vec!["00-global-base", "10-role-coder", "30-res-env"]);
+        assert!(v1_bundle.documents.iter().all(|d| d.version == 1));
+        assert!(
+            v1_bundle.assembled_source.find("00-global-base").unwrap()
+                < v1_bundle.assembled_source.find("10-role-coder").unwrap()
+        );
+        assert!(
+            v1_bundle.assembled_source.find("10-role-coder").unwrap()
+                < v1_bundle.assembled_source.find("30-res-env").unwrap()
+        );
+
+        // Immediately reflected in `/v1/decide`:
+        // - coder-1 inherits readonly -> can read regular file, denied `.env`, allowed shell:exec.
+        // - auditor-1 inherits readonly -> can read regular file, denied shell:exec.
+        // - unknown-1 has no role -> denied read.
+        assert_eq!(
+            svc.decide(DecideRequest::new(fs_read_event_json(
+                "coder-1",
+                "ws-dev",
+                KIND_REQUEST,
+                "req-v1-1",
+                "/workspace/src/lib.rs",
+            )))
+            .unwrap()
+            .decision,
+            DecisionKind::Allow
+        );
+        assert_eq!(
+            svc.decide(DecideRequest::new(fs_read_event_json(
+                "coder-1",
+                "ws-dev",
+                KIND_REQUEST,
+                "req-v1-2",
+                "/workspace/.env",
+            )))
+            .unwrap()
+            .decision,
+            DecisionKind::Deny
+        );
+        assert_eq!(
+            svc.decide(DecideRequest::new(shell_exec_event_json(
+                "coder-1",
+                "ws-dev",
+                "req-v1-3",
+            )))
+            .unwrap()
+            .decision,
+            DecisionKind::Allow
+        );
+        assert_eq!(
+            svc.decide(DecideRequest::new(shell_exec_event_json(
+                "auditor-1",
+                "ws-dev",
+                "req-v1-4",
+            )))
+            .unwrap()
+            .decision,
+            DecisionKind::Deny
+        );
+        assert_eq!(
+            svc.decide(DecideRequest::new(fs_read_event_json(
+                "unknown-1",
+                "ws-dev",
+                KIND_REQUEST,
+                "req-v1-5",
+                "/workspace/src/lib.rs",
+            )))
+            .unwrap()
+            .decision,
+            DecisionKind::Deny
+        );
+
+        // 2. Atomic failure checks: every error must leave generation=1, hashes, policies, registry untouched.
+        // 2a. Valid registry + syntax-error `.dw`.
+        let bad_dw_err = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Replace,
+                registry_toml: "[roles]\nops = []\n\n[[agents]]\nid = \"ops-1\"\nroles = [\"ops\"]\n"
+                    .to_string(),
+                documents: vec![ApplyBundlePolicyDocument {
+                    doc_id: "00-broken".to_string(),
+                    layer: PolicyLayer::Global,
+                    priority: 0,
+                    enabled: true,
+                    description: None,
+                    bindings: PolicyBindings::default(),
+                    source: "permit (broken syntax".to_string(),
+                }],
+                expected_generation: Some(1),
+                author: None,
+                comment: None,
+            })
+            .expect_err("syntax-error .dw must fail");
+        assert_eq!(bad_dw_err.status_code(), 400);
+        assert_eq!(bad_dw_err.error.code, error_code::POLICY_PARSE_ERROR);
+        assert_eq!(svc.verification_bundle(), v1_bundle);
+
+        // 2b. Invalid registry (TOML syntax error) + valid `.dw`.
+        let bad_reg_err = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Replace,
+                registry_toml: "[[agents]\nbroken".to_string(),
+                documents: vec![ApplyBundlePolicyDocument {
+                    doc_id: "00-ok".to_string(),
+                    layer: PolicyLayer::Global,
+                    priority: 0,
+                    enabled: true,
+                    description: None,
+                    bindings: PolicyBindings::default(),
+                    source: r#"@id("ok_rule") permit(principal, action == Box::Action::"fs:read", resource);"#
+                        .to_string(),
+                }],
+                expected_generation: Some(1),
+                author: None,
+                comment: None,
+            })
+            .expect_err("invalid registry TOML must fail");
+        assert_eq!(bad_reg_err.status_code(), 400);
+        assert_eq!(bad_reg_err.error.code, error_code::REGISTRY_VALIDATION_ERROR);
+        assert_eq!(svc.verification_bundle(), v1_bundle);
+
+        // 2c. Strict registry validation rejects undeclared role assigned to an agent.
+        let undeclared_role_err = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Replace,
+                registry_toml: "[roles]\ncoder = []\n\n[[agents]]\nid = \"typo-1\"\nroles = [\"codre\"]\n"
+                    .to_string(),
+                documents: vec![ApplyBundlePolicyDocument {
+                    doc_id: "00-ok".to_string(),
+                    layer: PolicyLayer::Global,
+                    priority: 0,
+                    enabled: true,
+                    description: None,
+                    bindings: PolicyBindings::default(),
+                    source: r#"@id("ok_rule") permit(principal, action == Box::Action::"fs:read", resource);"#
+                        .to_string(),
+                }],
+                expected_generation: Some(1),
+                author: None,
+                comment: None,
+            })
+            .expect_err("undeclared agent role must fail validate_strict");
+        assert_eq!(undeclared_role_err.status_code(), 400);
+        assert_eq!(
+            undeclared_role_err.error.code,
+            error_code::REGISTRY_VALIDATION_ERROR
+        );
+        assert_eq!(svc.verification_bundle(), v1_bundle);
+
+        // 2d. Stale expected_generation returns 409 Conflict with zero writes.
+        let cas_err = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Merge,
+                registry_toml: String::new(),
+                documents: vec![ApplyBundlePolicyDocument {
+                    doc_id: "99-extra".to_string(),
+                    layer: PolicyLayer::Global,
+                    priority: 0,
+                    enabled: true,
+                    description: None,
+                    bindings: PolicyBindings::default(),
+                    source: r#"@id("extra_rule") permit(principal, action == Box::Action::"fs:read", resource);"#
+                        .to_string(),
+                }],
+                expected_generation: Some(0),
+                author: None,
+                comment: None,
+            })
+            .expect_err("stale expected_generation must return 409");
+        assert_eq!(cas_err.status_code(), 409);
+        assert_eq!(cas_err.error.code, error_code::POLICY_GENERATION_CONFLICT);
+        assert_eq!(svc.verification_bundle(), v1_bundle);
+
+        // 2e. Duplicate doc_id, invalid doc_id, and empty request all return 400 with zero writes.
+        let dup_doc_err = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Replace,
+                registry_toml: reg_v1.to_string(),
+                documents: vec![
+                    ApplyBundlePolicyDocument {
+                        doc_id: "00-dup".to_string(),
+                        layer: PolicyLayer::Global,
+                        priority: 0,
+                        enabled: true,
+                        description: None,
+                        bindings: PolicyBindings::default(),
+                        source: r#"@id("r1") permit(principal, action == Box::Action::"fs:read", resource);"#
+                            .to_string(),
+                    },
+                    ApplyBundlePolicyDocument {
+                        doc_id: "00-dup".to_string(),
+                        layer: PolicyLayer::Role,
+                        priority: 1,
+                        enabled: true,
+                        description: None,
+                        bindings: PolicyBindings::default(),
+                        source: r#"@id("r2") permit(principal, action == Box::Action::"fs:read", resource);"#
+                            .to_string(),
+                    },
+                ],
+                expected_generation: Some(1),
+                author: None,
+                comment: None,
+            })
+            .expect_err("duplicate doc_id must fail");
+        assert_eq!(dup_doc_err.status_code(), 400);
+        assert_eq!(dup_doc_err.error.code, error_code::INVALID_EVENT_PAYLOAD);
+        assert_eq!(svc.verification_bundle(), v1_bundle);
+
+        for bad_id in ["", "../escape", "bad/id", "validate"] {
+            let bad_id_err = svc
+                .apply_bundle(ApplyBundleRequest {
+                    mode: BundleApplyMode::Merge,
+                    registry_toml: String::new(),
+                    documents: vec![ApplyBundlePolicyDocument {
+                        doc_id: bad_id.to_string(),
+                        layer: PolicyLayer::Global,
+                        priority: 0,
+                        enabled: true,
+                        description: None,
+                        bindings: PolicyBindings::default(),
+                        source: r#"@id("r1") permit(principal, action == Box::Action::"fs:read", resource);"#
+                            .to_string(),
+                    }],
+                    expected_generation: Some(1),
+                    author: None,
+                    comment: None,
+                })
+                .expect_err("invalid doc_id must fail");
+            assert_eq!(bad_id_err.status_code(), 400);
+            assert_eq!(bad_id_err.error.code, error_code::INVALID_EVENT_PAYLOAD);
+        }
+        let empty_err = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Merge,
+                registry_toml: "   ".to_string(),
+                documents: Vec::new(),
+                expected_generation: Some(1),
+                author: None,
+                comment: None,
+            })
+            .expect_err("empty bundle apply must fail");
+        assert_eq!(empty_err.status_code(), 400);
+        assert_eq!(empty_err.error.code, error_code::INVALID_EVENT_PAYLOAD);
+        assert_eq!(svc.verification_bundle(), v1_bundle);
+
+        // 3. Merge mode: retains untouched docs (`00-global-base`, `30-res-env`) and untouched
+        // registry entries (`auditor-1`, `env-secrets`), adds new role `ops` + new agent `coder-2`
+        // referencing existing role `coder` (without redeclaring `[roles] coder`) + new resource
+        // `ssh-keys`, updates `auditor-1`? No, keep `auditor-1` untouched and update `coder-1` + `10-role-coder`.
+        let merge_reg = r#"
+[roles]
+ops = ["coder"]
+
+[[agents]]
+id = "coder-1"
+roles = ["ops"]
+
+[[agents]]
+id = "coder-2"
+roles = ["coder"]
+
+[[resources]]
+id = "ssh-keys"
+match = ["fs:/workspace/.ssh/**"]
+tags = ["res:ssh-keys"]
+"#;
+        let merge_resp = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Merge,
+                registry_toml: merge_reg.to_string(),
+                documents: vec![
+                    ApplyBundlePolicyDocument {
+                        doc_id: "10-role-coder".to_string(),
+                        layer: PolicyLayer::Role,
+                        priority: 5,
+                        enabled: true,
+                        description: Some("coder and ops shell permission".to_string()),
+                        bindings: PolicyBindings {
+                            roles: vec!["coder".to_string()],
+                            workspaces: Vec::new(),
+                            resource_tags: Vec::new(),
+                        },
+                        source: r#"
+@id("coder_allow_shell")
+permit (principal in Box::Role::"coder", action == Box::Action::"shell:exec", resource);
+"#
+                        .to_string(),
+                    },
+                    ApplyBundlePolicyDocument {
+                        doc_id: "31-res-ssh".to_string(),
+                        layer: PolicyLayer::Resource,
+                        priority: 20,
+                        enabled: true,
+                        description: Some("block ssh keys".to_string()),
+                        bindings: PolicyBindings {
+                            roles: Vec::new(),
+                            workspaces: Vec::new(),
+                            resource_tags: vec!["res:ssh-keys".to_string()],
+                        },
+                        source: r#"
+@id("deny_ssh_keys")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context has dbox && context.dbox has res_tags && context.dbox.res_tags.contains("res:ssh-keys") };
+"#
+                        .to_string(),
+                    },
+                ],
+                expected_generation: Some(1),
+                author: Some("ops-admin".to_string()),
+                comment: Some("merge ops and ssh protection".to_string()),
+            })
+            .expect("merge bundle apply should succeed");
+
+        assert_eq!(merge_resp.generation, 2);
+        assert_eq!(merge_resp.document_count, 4);
+        assert!(merge_resp.warnings.is_empty(), "warnings: {:?}", merge_resp.warnings);
+
+        let v2_bundle = svc.verification_bundle();
+        assert_eq!(v2_bundle.generation, 2);
+        assert_eq!(v2_bundle.model_hash, merge_resp.model_hash);
+        assert_eq!(v2_bundle.policy_hash, merge_resp.policy_hash);
+        assert_eq!(v2_bundle.registry_hash, merge_resp.registry_hash);
+        let v2_doc_versions: Vec<(&str, u64)> = v2_bundle
+            .documents
+            .iter()
+            .map(|d| (d.id.as_str(), d.version))
+            .collect();
+        assert_eq!(
+            v2_doc_versions,
+            vec![
+                ("00-global-base", 1),
+                ("10-role-coder", 2),
+                ("30-res-env", 1),
+                ("31-res-ssh", 1),
+            ]
+        );
+        // Existing `auditor-1` and `env-secrets` preserved, `coder-1` updated, `coder-2` and `ssh-keys` added.
+        let agent_ids: BTreeSet<&str> = v2_bundle
+            .registry
+            .agents
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(
+            agent_ids,
+            BTreeSet::from(["auditor-1", "coder-1", "coder-2"])
+        );
+        assert_eq!(
+            v2_bundle
+                .registry
+                .agents
+                .iter()
+                .find(|a| a.id == "coder-1")
+                .unwrap()
+                .roles,
+            vec!["ops".to_string()]
+        );
+        let res_ids: BTreeSet<&str> = v2_bundle
+            .registry
+            .resources
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(res_ids, BTreeSet::from(["env-secrets", "ssh-keys"]));
+
+        // New agent `coder-2` inherits `coder -> readonly`; both old `.env` and new `.ssh/id_rsa` are denied.
+        assert_eq!(
+            svc.decide(DecideRequest::new(shell_exec_event_json(
+                "coder-2",
+                "ws-dev",
+                "req-v2-1",
+            )))
+            .unwrap()
+            .decision,
+            DecisionKind::Allow
+        );
+        assert_eq!(
+            svc.decide(DecideRequest::new(fs_read_event_json(
+                "coder-2",
+                "ws-dev",
+                KIND_REQUEST,
+                "req-v2-2",
+                "/workspace/.env",
+            )))
+            .unwrap()
+            .decision,
+            DecisionKind::Deny
+        );
+        assert_eq!(
+            svc.decide(DecideRequest::new(fs_read_event_json(
+                "coder-2",
+                "ws-dev",
+                KIND_REQUEST,
+                "req-v2-3",
+                "/workspace/.ssh/id_rsa",
+            )))
+            .unwrap()
+            .decision,
+            DecisionKind::Deny
+        );
+
+        // 4. Merge cross-existing-and-incoming duplicate @id fails with zero writes.
+        let cross_dup_err = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Merge,
+                registry_toml: String::new(),
+                documents: vec![ApplyBundlePolicyDocument {
+                    doc_id: "99-dup-id".to_string(),
+                    layer: PolicyLayer::Resource,
+                    priority: 99,
+                    enabled: true,
+                    description: None,
+                    bindings: PolicyBindings::default(),
+                    source: r#"@id("deny_env_secrets") forbid(principal, action == Box::Action::"fs:write", resource);"#
+                        .to_string(),
+                }],
+                expected_generation: Some(2),
+                author: None,
+                comment: None,
+            })
+            .expect_err("cross-document duplicate @id on merge must fail");
+        assert_eq!(cross_dup_err.status_code(), 400);
+        assert_eq!(cross_dup_err.error.code, error_code::POLICY_ID_ERROR);
+        assert_eq!(svc.verification_bundle(), v2_bundle);
+
+        // 4b. Merge introducing a cross-existing-and-incoming role cycle fails with zero writes.
+        let cycle_err = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Merge,
+                registry_toml: "[roles]\nreadonly = [\"ops\"]\n".to_string(),
+                documents: Vec::new(),
+                expected_generation: Some(2),
+                author: None,
+                comment: None,
+            })
+            .expect_err("merge introducing role cycle must fail");
+        assert_eq!(cycle_err.status_code(), 400);
+        assert_eq!(cycle_err.error.code, error_code::REGISTRY_VALIDATION_ERROR);
+        assert_eq!(svc.verification_bundle(), v2_bundle);
+
+        // 4c. Merge overwriting an existing resource by ID updates its matchers while preserving others.
+        let res_overwrite_resp = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Merge,
+                registry_toml: r#"
+[[resources]]
+id = "env-secrets"
+match = ["fs:/workspace/**/.env", "fs:/workspace/.env", "fs:/workspace/.env.local"]
+tags = ["res:env-secrets"]
+"#
+                .to_string(),
+                documents: Vec::new(),
+                expected_generation: Some(2),
+                author: Some("ops-admin".to_string()),
+                comment: Some("extend env-secrets matcher".to_string()),
+            })
+            .expect("merge resource overwrite should succeed");
+        assert_eq!(res_overwrite_resp.generation, 3);
+        assert_eq!(res_overwrite_resp.document_count, 4);
+        assert_eq!(
+            svc.decide(DecideRequest::new(fs_read_event_json(
+                "coder-2",
+                "ws-dev",
+                KIND_REQUEST,
+                "req-v3-env-local",
+                "/workspace/.env.local",
+            )))
+            .unwrap()
+            .decision,
+            DecisionKind::Deny
+        );
+        let v3_bundle = svc.verification_bundle();
+        assert_eq!(v3_bundle.generation, 3);
+        assert_eq!(v3_bundle.registry.resources.len(), 2);
+
+        // 5. Cold restart from persistent redb verifies zero phantom writes and exact durability.
+        let wait_close = svc.debug_storage_close_waiter();
+        drop(svc);
+        wait_close();
+
+        let reopened = PdpService::open(PdpConfig {
+            db_path: Some(db_path),
+            ..Default::default()
+        })
+        .expect("reopen persistent PDP");
+        let reopened_bundle = reopened.verification_bundle();
+        assert_eq!(reopened_bundle.generation, 3);
+        assert_eq!(reopened_bundle.model_hash, v3_bundle.model_hash);
+        assert_eq!(reopened_bundle.policy_hash, v3_bundle.policy_hash);
+        assert_eq!(reopened_bundle.registry_hash, v3_bundle.registry_hash);
+        assert_eq!(reopened_bundle.documents.len(), 4);
+        assert_eq!(reopened_bundle.registry, v3_bundle.registry);
+
+        // Rollback to generation 1 atomically restores pre-merge registry and documents.
+        let rb = reopened
+            .rollback_policies(RollbackPolicyRequest {
+                target_generation: 1,
+                expected_generation: Some(3),
+                author: Some("ops-admin".to_string()),
+                comment: Some("rollback to v1".to_string()),
+            })
+            .expect("rollback to gen 1");
+        assert_eq!(rb.generation, 4);
+        assert_eq!(reopened.list_policy_documents().documents.len(), 3);
+        assert!(
+            !reopened
+                .get_registry()
+                .registry
+                .agents
+                .iter()
+                .any(|a| a.id == "coder-2")
+        );
+
+        // Replace mode supports restoring an empty Day-0 baseline (empty registry TOML + 0 docs).
+        let baseline_resp = reopened
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Replace,
+                registry_toml: "agents = []\nresources = []\n".to_string(),
+                documents: Vec::new(),
+                expected_generation: Some(4),
+                author: Some("pack-detach".to_string()),
+                comment: Some("restore empty baseline".to_string()),
+            })
+            .expect("replace with empty baseline should succeed");
+        assert_eq!(baseline_resp.generation, 5);
+        assert_eq!(baseline_resp.document_count, 0);
+        assert!(
+            baseline_resp
+                .warnings
+                .iter()
+                .any(|w| w.contains("no enabled policy documents")),
+            "empty baseline replace must emit zero-enabled warning, got: {:?}",
+            baseline_resp.warnings
+        );
+        assert!(reopened.list_policy_documents().documents.is_empty());
+        assert!(reopened.get_registry().registry.agents.is_empty());
+        assert!(reopened.get_registry().registry.resources.is_empty());
+        assert!(reopened.get_registry().registry.roles.is_empty());
+    }
+
+    #[test]
+    fn apply_bundle_normalizes_whitespace_validates_role_ids_handles_empty_replace_vs_merge_and_enforces_post_merge_size_cap()
+     {
+        use dbox_proto::{ApplyBundlePolicyDocument, PolicyBindings, PolicyLayer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bundle-apply-review-fixes.redb");
+
+        let init_policy = r#"
+@id("init_read")
+permit (principal, action == Box::Action::"fs:read", resource);
+"#;
+        let svc = PdpService::open(PdpConfig {
+            db_path: Some(db_path.clone()),
+            initial_policy: Some(init_policy.to_string()),
+            ..Default::default()
+        })
+        .expect("open persistent PDP");
+
+        // 1. Seed whitespace-padded role/agent/resource keys via PUT /v1/registry, then Merge
+        // cleanly overwrites the role parents without keeping stale `legacy_parent` and allows
+        // single-item deletion by canonical ID.
+        svc.put_registry(PutRegistryRequest {
+            registry: None,
+            toml: Some(
+                r#"
+[roles]
+legacy_parent = []
+" coder " = ["legacy_parent"]
+
+[[agents]]
+id = " agent-ws "
+roles = [" coder "]
+workspace = " ws-alpha "
+
+[[resources]]
+id = " res-ws "
+match = ["fs:/workspace/secret/**"]
+tags = ["res:secret"]
+"#
+                .to_string(),
+            ),
+            expected_generation: Some(0),
+            author: None,
+            comment: None,
+        })
+        .expect("seed whitespace-padded registry");
+
+        let merge_norm = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Merge,
+                registry_toml: r#"
+[roles]
+new_parent = []
+coder = ["new_parent"]
+
+[[agents]]
+id = "agent-ws"
+roles = ["coder"]
+workspace = "ws-alpha"
+
+[[resources]]
+id = "res-ws"
+match = ["fs:/workspace/secret-v2/**"]
+tags = ["res:secret"]
+"#
+                .to_string(),
+                documents: Vec::new(),
+                expected_generation: Some(1),
+                author: Some("admin".to_string()),
+                comment: Some("normalize and replace coder parents".to_string()),
+            })
+            .expect("merge overwriting padded entries should succeed");
+        assert_eq!(merge_norm.generation, 2);
+
+        let reg_after_merge = svc.get_registry();
+        assert!(reg_after_merge.registry.roles.contains_key("coder"));
+        assert!(!reg_after_merge.registry.roles.contains_key(" coder "));
+        assert_eq!(
+            reg_after_merge.registry.roles.get("coder"),
+            Some(&vec!["new_parent".to_string()])
+        );
+        let eff_coder = reg_after_merge
+            .effective_roles
+            .get("coder")
+            .expect("effective roles for coder");
+        assert!(eff_coder.contains(&"new_parent".to_string()));
+        assert!(
+            !eff_coder.contains(&"legacy_parent".to_string()),
+            "stale parent must not survive merge overwrite: {eff_coder:?}"
+        );
+        assert!(
+            reg_after_merge
+                .registry
+                .agents
+                .iter()
+                .any(|a| a.id == "agent-ws" && a.workspace.as_deref() == Some("ws-alpha"))
+        );
+        assert!(
+            reg_after_merge
+                .registry
+                .resources
+                .iter()
+                .any(|r| r.id == "res-ws")
+        );
+
+        // Single-item DELETE operations find and delete every normalized entry cleanly.
+        assert!(svc.delete_registry_agent("agent-ws").unwrap().deleted);
+        assert!(svc.delete_registry_resource("res-ws").unwrap().deleted);
+        assert!(svc.delete_registry_role("coder").unwrap().deleted);
+        let snap_after_deletes = svc.verification_bundle();
+        assert_eq!(snap_after_deletes.generation, 5);
+
+        // 2. Duplicate trimmed role keys within one registry.toml are rejected with zero writes.
+        let dup_role_err = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Replace,
+                registry_toml: "[roles]\nbase = []\n\" base \" = []\n".to_string(),
+                documents: Vec::new(),
+                expected_generation: Some(5),
+                author: None,
+                comment: None,
+            })
+            .expect_err("duplicate trimmed role keys must fail");
+        assert_eq!(dup_role_err.status_code(), 400);
+        assert_eq!(dup_role_err.error.code, error_code::REGISTRY_VALIDATION_ERROR);
+        assert_eq!(svc.verification_bundle(), snap_after_deletes);
+
+        // 3. Invalid role IDs (slash, internal whitespace, invalid parent) are rejected by
+        // `validate_role_id` mapped to `REGISTRY_VALIDATION_ERROR` with zero writes.
+        for bad_reg in [
+            "[roles]\n\"ops/admin\" = []\n",
+            "[roles]\n\"bad role\" = []\n",
+            "[roles]\nchild = [\"bad/parent\"]\n",
+        ] {
+            let err = svc
+                .apply_bundle(ApplyBundleRequest {
+                    mode: BundleApplyMode::Replace,
+                    registry_toml: bad_reg.to_string(),
+                    documents: Vec::new(),
+                    expected_generation: Some(5),
+                    author: None,
+                    comment: None,
+                })
+                .expect_err("invalid role id must be rejected");
+            assert_eq!(err.status_code(), 400);
+            assert_eq!(err.error.code, error_code::REGISTRY_VALIDATION_ERROR);
+        }
+        assert_eq!(svc.verification_bundle(), snap_after_deletes);
+
+        // 4. Merge mode rejects comment-only and empty-array no-op requests with 400.
+        for noop_toml in ["", "   \n# comment only\n", "agents = []\nresources = []\n"] {
+            let err = svc
+                .apply_bundle(ApplyBundleRequest {
+                    mode: BundleApplyMode::Merge,
+                    registry_toml: noop_toml.to_string(),
+                    documents: Vec::new(),
+                    expected_generation: Some(5),
+                    author: None,
+                    comment: None,
+                })
+                .expect_err("no-op merge must fail");
+            assert_eq!(err.status_code(), 400);
+            assert_eq!(err.error.code, error_code::INVALID_EVENT_PAYLOAD);
+        }
+        assert_eq!(svc.verification_bundle(), snap_after_deletes);
+
+        // 5. Replace mode supports empty `registry_toml = ""` + `documents = []` and emits
+        // zero-enabled default-deny warning.
+        let empty_replace = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Replace,
+                registry_toml: String::new(),
+                documents: Vec::new(),
+                expected_generation: Some(5),
+                author: Some("pack-detach".to_string()),
+                comment: Some("reset to empty baseline".to_string()),
+            })
+            .expect("replace with empty registry_toml and empty documents must succeed");
+        assert_eq!(empty_replace.generation, 6);
+        assert_eq!(empty_replace.document_count, 0);
+        assert!(
+            empty_replace
+                .warnings
+                .iter()
+                .any(|w| w.contains("no enabled policy documents")),
+            "expected zero-enabled warning, got: {:?}",
+            empty_replace.warnings
+        );
+        assert_eq!(
+            svc.decide(DecideRequest::new(fs_read_event_json(
+                "any-agent",
+                "ws-alpha",
+                KIND_REQUEST,
+                "req-empty-deny",
+                "/workspace/a.txt",
+            )))
+            .unwrap()
+            .decision,
+            DecisionKind::Deny
+        );
+
+        // All-disabled documents in Replace mode also emit the zero-enabled warning.
+        let disabled_only = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Replace,
+                registry_toml: String::new(),
+                documents: vec![ApplyBundlePolicyDocument {
+                    doc_id: "00-disabled".to_string(),
+                    layer: PolicyLayer::Global,
+                    priority: 0,
+                    enabled: false,
+                    description: Some("temporarily disabled".to_string()),
+                    bindings: PolicyBindings::default(),
+                    source: r#"@id("disabled_read") permit(principal, action == Box::Action::"fs:read", resource);"#
+                        .to_string(),
+                }],
+                expected_generation: Some(6),
+                author: None,
+                comment: None,
+            })
+            .expect("replace with disabled-only docs should succeed");
+        assert_eq!(disabled_only.generation, 7);
+        assert_eq!(disabled_only.document_count, 1);
+        assert!(
+            disabled_only
+                .warnings
+                .iter()
+                .any(|w| w.contains("no enabled policy documents")),
+            "expected zero-enabled warning for all-disabled bundle, got: {:?}",
+            disabled_only.warnings
+        );
+
+        // 6. Post-merge total byte size cap: multiple small Merge calls whose cumulative bundle
+        // exceeds MAX_BUNDLE_BYTES (512 KiB) must fail with 413 PAYLOAD_TOO_LARGE and zero writes
+        // to both memory and redb.
+        let pad_line = format!("// {}\n", "p".repeat(120));
+        let make_chunk_doc = |doc_id: &str, rule_id: &str| {
+            let mut src = String::with_capacity(210 * 1024);
+            while src.len() < 200 * 1024 {
+                src.push_str(&pad_line);
+            }
+            src.push_str(&format!(
+                "@id(\"{rule_id}\")\npermit (principal, action == Box::Action::\"fs:read\", resource);\n"
+            ));
+            ApplyBundlePolicyDocument {
+                doc_id: doc_id.to_string(),
+                layer: PolicyLayer::Global,
+                priority: 0,
+                enabled: true,
+                description: None,
+                bindings: PolicyBindings::default(),
+                source: src,
+            }
+        };
+
+        let m1 = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Replace,
+                registry_toml: String::new(),
+                documents: vec![make_chunk_doc("00-chunk-1", "chunk_rule_1")],
+                expected_generation: Some(7),
+                author: None,
+                comment: None,
+            })
+            .expect("first 200 KiB chunk should succeed");
+        assert_eq!(m1.generation, 8);
+
+        let m2 = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Merge,
+                registry_toml: String::new(),
+                documents: vec![make_chunk_doc("01-chunk-2", "chunk_rule_2")],
+                expected_generation: Some(8),
+                author: None,
+                comment: None,
+            })
+            .expect("second 200 KiB chunk (400 KiB total) should succeed");
+        assert_eq!(m2.generation, 9);
+        let pre_overflow_bundle = svc.verification_bundle();
+
+        // Third 200 KiB chunk is individually < 512 KiB, but merged bundle (~600 KiB) exceeds 512 KiB.
+        let overflow_err = svc
+            .apply_bundle(ApplyBundleRequest {
+                mode: BundleApplyMode::Merge,
+                registry_toml: String::new(),
+                documents: vec![make_chunk_doc("02-chunk-3", "chunk_rule_3")],
+                expected_generation: Some(9),
+                author: None,
+                comment: None,
+            })
+            .expect_err("cumulative merge exceeding MAX_BUNDLE_BYTES must return 413");
+        assert_eq!(overflow_err.status_code(), 413);
+        assert_eq!(overflow_err.error.code, error_code::PAYLOAD_TOO_LARGE);
+        assert_eq!(svc.verification_bundle(), pre_overflow_bundle);
+
+        // Verify zero writes in persistent redb on restart.
+        let wait_close = svc.debug_storage_close_waiter();
+        drop(svc);
+        wait_close();
+
+        let reopened = PdpService::open(PdpConfig {
+            db_path: Some(db_path),
+            ..Default::default()
+        })
+        .expect("reopen persistent PDP after 413");
+        let reopened_bundle = reopened.verification_bundle();
+        assert_eq!(reopened_bundle.generation, 9);
+        assert_eq!(reopened_bundle.model_hash, pre_overflow_bundle.model_hash);
+        assert_eq!(reopened_bundle.documents.len(), 2);
     }
 }

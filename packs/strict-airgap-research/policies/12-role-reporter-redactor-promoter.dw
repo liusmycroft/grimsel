@@ -1,0 +1,183 @@
+// Layer 1 (role): Zero-network research reporter, direct-role airgap redactor, and zero-taint promoter (v1.2.0).
+
+@id("role_research_reporter_fs_read")
+@description("[direct: Aliyun:ram-user-login-check-v2] Allow zero-network research-reporter principals to read private research metadata, endorsed candidates, approved specs, and outbox.")
+permit (
+    principal in Box::Role::"research-reporter",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/private" ||
+    context.input.path like "/workspace/private/*" ||
+    context.input.path == "{{candidates_dir}}" ||
+    context.input.path like "{{candidates_dir}}/*" ||
+    context.input.path == "/workspace/approved" ||
+    context.input.path like "/workspace/approved/*" ||
+    context.input.path == "/workspace/outbox" ||
+    context.input.path like "/workspace/outbox/*"
+};
+
+@id("research_reporter_forbid_unendorsed_candidate_read")
+@description("[direct: AWS:CT.S3.PV.4] Block research-reporter from reading unendorsed candidate artifacts (non-empty res_integ or absent dbox) to prevent unrecoverable dual-taint outbox deadlocks.")
+forbid (
+    principal in Box::Role::"research-reporter",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (context.input.path == "{{candidates_dir}}" ||
+     context.input.path like "{{candidates_dir}}/*" ||
+     (context has dbox &&
+      context.dbox has res_tags &&
+      context.dbox.res_tags.contains("res:candidate"))) &&
+    (!(context has dbox) ||
+     (context has dbox &&
+      context.dbox has res_integ &&
+      !context.dbox.res_integ.isEmpty()))
+};
+
+@id("role_research_reporter_outbox_write")
+@description("[direct: AWS:CT.S3.PV.4] Allow research-reporter principals to stage summary drafts exclusively under /workspace/outbox/*.")
+permit (
+    principal in Box::Role::"research-reporter",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context.input.path like "/workspace/outbox/*"
+};
+
+@id("role_airgap_redactor_outbox_read")
+@description("[direct: AWS:CT.S3.PV.4] Allow direct airgap-redactor principals to inspect summary drafts staged under /workspace/outbox/*.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("airgap-redactor") &&
+    (context.input.path == "/workspace/outbox" ||
+     context.input.path like "/workspace/outbox/*")
+};
+
+@id("role_airgap_redactor_review_status")
+@description("[direct: Aliyun:actiontrail-trail-intact-enabled] Allow direct airgap-redactor principals to transition completion review statuses.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("airgap-redactor")
+};
+
+@id("role_airgap_redactor_declassify")
+@description("[direct: AWS:CT.S3.PV.4] Allow direct airgap-redactor principals to declassify outbox summaries carrying only secret:env or secret:research classes (never secret:harness).")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("airgap-redactor") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:env", "secret:research"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};
+
+@id("outbox_block_unredacted_read")
+@description("[direct: AWS:CT.S3.PV.4,Aliyun:oss-bucket-public-read-prohibited] Block downstream principals from reading outbox files until declassification clears res_conf.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (context.input.path like "/workspace/outbox/*" ||
+     (context has dbox &&
+      context.dbox has res_tags &&
+      context.dbox.res_tags.contains("res:outbox"))) &&
+    context has dbox &&
+    context.dbox has res_conf &&
+    !context.dbox.res_conf.isEmpty()
+}
+unless {
+    context.dbox.direct_roles.contains("airgap-redactor")
+};
+
+@id("role_promoter_fs_read")
+@description("[direct: AWS:S3.15] Allow zero-network promoter principals to read verified candidates, cleared outbox summaries, knowledge, and delivery subject to strict zero-taint gates.")
+permit (
+    principal in Box::Role::"promoter",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "{{candidates_dir}}" ||
+    context.input.path like "{{candidates_dir}}/*" ||
+    context.input.path == "/workspace/outbox" ||
+    context.input.path like "/workspace/outbox/*" ||
+    context.input.path == "/workspace/knowledge" ||
+    context.input.path like "/workspace/knowledge/*" ||
+    context.input.path == "{{delivery_dir}}" ||
+    context.input.path like "{{delivery_dir}}/*"
+};
+
+@id("role_promoter_delivery_and_knowledge_write")
+@description("[direct: AWS:S3.15] Allow promoter principals to publish clean deliverables into {{delivery_dir}}/* and curated findings into /workspace/knowledge/*.")
+permit (
+    principal in Box::Role::"promoter",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context.input.path like "{{delivery_dir}}/*" ||
+    context.input.path like "/workspace/knowledge/*"
+};
+
+@id("promoter_require_trusted_dbox_context")
+@description("[direct: AWS:BedrockAgentCore.2] Fail closed for promoter filesystem actions whenever trusted context.dbox is absent.")
+forbid (
+    principal in Box::Role::"promoter",
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    !(context has dbox)
+};
+
+@id("promoter_forbid_tainted_read_or_write")
+@description("[direct: AWS:CT.S3.PV.4] Strict zero-taint promotion gate: reject any promoter read, write, or move whenever any confidentiality or integrity label remains.")
+forbid (
+    principal in Box::Role::"promoter",
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    ((context.dbox has res_integ && !context.dbox.res_integ.isEmpty()) ||
+     !context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty() ||
+     (context.dbox has res_conf && !context.dbox.res_conf.isEmpty()) ||
+     !context.dbox.conf_classes.isEmpty() ||
+     !context.dbox.payload_conf_classes.isEmpty())
+};

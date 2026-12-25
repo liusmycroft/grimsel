@@ -93,6 +93,10 @@ impl StagedRegistryCommit {
         &self.inner.config
     }
 
+    pub(crate) fn classifier(&self) -> &WorldClassifier {
+        &self.inner.classifier
+    }
+
     pub(crate) fn warning_messages(&self) -> Vec<String> {
         self.inner.classifier.warning_messages()
     }

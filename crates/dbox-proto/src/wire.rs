@@ -2916,6 +2916,84 @@ pub struct DeleteGroupScopedSetsResponse {
     pub deleted: bool,
 }
 
+// ---------------------------------------------------------------------------
+// Atomic Security Model Bundle Apply DTOs (`POST /v1/bundles/apply`)
+// ---------------------------------------------------------------------------
+
+/// Merge strategy for atomic bundle application via `POST /v1/bundles/apply`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleApplyMode {
+    /// Replace the active World Registry and the entire managed policy document set.
+    Replace,
+    /// Merge registry entries by ID and upsert supplied policy documents, retaining
+    /// non-conflicting existing registry entries and policy documents.
+    Merge,
+}
+
+/// One named layered policy document submitted inside [`ApplyBundleRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyBundlePolicyDocument {
+    /// Unique policy document identifier (`1..=128` ASCII `[a-zA-Z0-9._-]`).
+    pub doc_id: String,
+    /// Governance layer determining deterministic compilation order.
+    pub layer: PolicyLayer,
+    /// Deterministic ordering priority within `layer` (ascending, defaults to `0`).
+    #[serde(default)]
+    pub priority: i32,
+    /// Whether the document is enabled in the compiled bundle (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional human-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Declarative role, workspace, and resource-tag bindings.
+    #[serde(default)]
+    pub bindings: PolicyBindings,
+    /// Raw Dogwood `.dw` policy source text for this document.
+    pub source: String,
+}
+
+/// Request body for `POST /v1/bundles/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyBundleRequest {
+    /// Apply strategy (`"replace"` or `"merge"`).
+    pub mode: BundleApplyMode,
+    /// Unified two-block `registry.toml` text (full target in `replace` mode, delta in `merge` mode).
+    pub registry_toml: String,
+    /// Layered policy documents to install or merge atomically alongside `registry_toml`.
+    pub documents: Vec<ApplyBundlePolicyDocument>,
+    /// Optional CAS precondition requiring the active model generation to match (`409 Conflict`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+    /// Optional operator identifier recorded in policy version history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Optional change comment recorded in policy version history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+/// Response body for `POST /v1/bundles/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyBundleResponse {
+    /// Newly activated Security Model Bundle generation number.
+    pub generation: u64,
+    /// Unified cryptographic digest of the activated Security Model Bundle.
+    pub model_hash: String,
+    /// Cryptographic digest of the active assembled policy bundle.
+    pub policy_hash: String,
+    /// Cryptographic digest of the activated World Registry.
+    pub registry_hash: String,
+    /// Total number of managed policy documents in the active bundle after applying.
+    pub document_count: usize,
+    /// Number of retained historical events replayed into the updated authorizers.
+    pub replayed_events: usize,
+    /// Non-fatal warnings emitted during validation, compilation, or replay.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3512,5 +3590,95 @@ mod tests {
                 .unwrap();
         assert!(legacy_rule.pairs.is_empty());
         assert!(!legacy_rule.case_insensitive);
+    }
+
+    #[test]
+    fn bundle_apply_dtos_roundtrip_and_apply_defaults() {
+        assert_eq!(
+            serde_json::to_string(&BundleApplyMode::Replace).unwrap(),
+            r#""replace""#
+        );
+        assert_eq!(
+            serde_json::to_string(&BundleApplyMode::Merge).unwrap(),
+            r#""merge""#
+        );
+        assert!(serde_json::from_str::<BundleApplyMode>(r#""overwrite""#).is_err());
+
+        // Minimal document omits optional priority/enabled/description/bindings.
+        let minimal_req: ApplyBundleRequest = serde_json::from_str(
+            r#"{
+                "mode": "replace",
+                "registry_toml": "[roles]\ncoder = []\n",
+                "documents": [
+                    {
+                        "doc_id": "00-global",
+                        "layer": "global",
+                        "source": "@id(\"r1\") permit(principal, action, resource);"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(minimal_req.mode, BundleApplyMode::Replace);
+        assert_eq!(minimal_req.expected_generation, None);
+        assert_eq!(minimal_req.author, None);
+        assert_eq!(minimal_req.comment, None);
+        assert_eq!(minimal_req.documents.len(), 1);
+        let doc = &minimal_req.documents[0];
+        assert_eq!(doc.doc_id, "00-global");
+        assert_eq!(doc.layer, PolicyLayer::Global);
+        assert_eq!(doc.priority, 0);
+        assert!(doc.enabled);
+        assert_eq!(doc.description, None);
+        assert_eq!(doc.bindings, PolicyBindings::default());
+
+        let full_req = ApplyBundleRequest {
+            mode: BundleApplyMode::Merge,
+            registry_toml: "[roles]\nops = []\n".to_string(),
+            documents: vec![ApplyBundlePolicyDocument {
+                doc_id: "10-role-ops".to_string(),
+                layer: PolicyLayer::Role,
+                priority: 10,
+                enabled: false,
+                description: Some("ops policy".to_string()),
+                bindings: PolicyBindings {
+                    roles: vec!["ops".to_string()],
+                    workspaces: vec!["prod".to_string()],
+                    resource_tags: vec!["res:infra".to_string()],
+                },
+                source: "@id(\"ops_read\") permit(principal, action, resource);".to_string(),
+            }],
+            expected_generation: Some(3),
+            author: Some("cli".to_string()),
+            comment: Some("pack apply".to_string()),
+        };
+        let req_wire = serde_json::to_string(&full_req).unwrap();
+        assert!(req_wire.contains(r#""mode":"merge""#));
+        assert_eq!(
+            serde_json::from_str::<ApplyBundleRequest>(&req_wire).unwrap(),
+            full_req
+        );
+
+        let resp = ApplyBundleResponse {
+            generation: 4,
+            model_hash: "mhash".to_string(),
+            policy_hash: "phash".to_string(),
+            registry_hash: "rhash".to_string(),
+            document_count: 2,
+            replayed_events: 5,
+            warnings: vec!["w1".to_string()],
+        };
+        let resp_wire = serde_json::to_string(&resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ApplyBundleResponse>(&resp_wire).unwrap(),
+            resp
+        );
+
+        // Response without `warnings` deserializes cleanly with empty vec.
+        let minimal_resp: ApplyBundleResponse = serde_json::from_str(
+            r#"{"generation":1,"model_hash":"m","policy_hash":"p","registry_hash":"r","document_count":1,"replayed_events":0}"#,
+        )
+        .unwrap();
+        assert!(minimal_resp.warnings.is_empty());
     }
 }

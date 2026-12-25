@@ -748,6 +748,18 @@ fn extract_res_tag_literals(source: &str) -> BTreeSet<String> {
     found
 }
 
+/// Compiled single policy document staged for atomic bundle application.
+pub(crate) struct StagedBundleDocumentInput {
+    pub(crate) id: String,
+    pub(crate) layer: PolicyLayer,
+    pub(crate) priority: i32,
+    pub(crate) enabled: bool,
+    pub(crate) description: Option<String>,
+    pub(crate) bindings: PolicyBindings,
+    pub(crate) source: String,
+    pub(crate) rules: Vec<PolicyRuleInfo>,
+}
+
 /// Durable store of named, layered Dogwood policy documents.
 #[derive(Default)]
 pub(crate) struct PolicyDocumentStore {
@@ -968,6 +980,55 @@ impl PolicyDocumentStore {
         }
         sort_policy_documents(&mut next);
         Ok(next)
+    }
+
+    pub(crate) fn stage_bundle_documents(
+        &self,
+        replace: bool,
+        inputs: Vec<StagedBundleDocumentInput>,
+        now_ns: i64,
+        author: Option<String>,
+        comment: Option<String>,
+    ) -> Vec<PersistedPolicyDocument> {
+        let existing = read_lock(&self.documents).clone();
+        let existing_versions: BTreeMap<String, u64> =
+            existing.iter().map(|d| (d.id.clone(), d.version)).collect();
+        let mut next = if replace {
+            Vec::with_capacity(inputs.len())
+        } else {
+            existing
+        };
+
+        for input in inputs {
+            let version = existing_versions
+                .get(&input.id)
+                .copied()
+                .map_or(1, |v| v.saturating_add(1));
+            let policy_hash = sha256_hex(input.source.as_bytes());
+            let doc = PersistedPolicyDocument {
+                id: input.id,
+                layer: input.layer,
+                description: input.description.unwrap_or_default().trim().to_string(),
+                enabled: input.enabled,
+                priority: input.priority,
+                source: input.source,
+                rule_count: input.rules.len(),
+                policy_hash,
+                rules: input.rules,
+                version,
+                updated_at_ns: now_ns,
+                author: author.clone(),
+                comment: comment.clone(),
+                bindings: normalize_bindings(input.bindings),
+            };
+            if let Some(slot) = next.iter_mut().find(|d| d.id == doc.id) {
+                *slot = doc;
+            } else {
+                next.push(doc);
+            }
+        }
+        sort_policy_documents(&mut next);
+        next
     }
 
     pub(crate) fn commit(&self, mut next: Vec<PersistedPolicyDocument>) {

@@ -1,0 +1,112 @@
+// Layer 1 (role): Developer coding agent permissions with explicit registry and LLM allowlists.
+
+@id("role_coder_fs_read")
+@description("[direct: AWS:ECS.5,Aliyun:ram-user-no-policy-check] Allow coder principals to read workspace and home-folded project files; host credentials stay blocked globally.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "~" ||
+    context.input.path like "~/*" ||
+    context.input.path == "{{workspace_root}}" ||
+    context.input.path like "{{workspace_root}}/*"
+};
+
+@id("role_coder_fs_write_move")
+@description("[direct: AWS:ECS.5 | translated: Aliyun:ecs-instance-deletion-protection-enabled] Restrict coder writes and moves to workspace, home-folded project, and /tmp paths.")
+permit (
+    principal in Box::Role::"coder",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context.input.path like "~/*" ||
+    context.input.path like "{{workspace_root}}/*" ||
+    context.input.path like "/tmp/*"
+};
+
+@id("role_coder_fs_delete")
+@description("[direct: AWS:ECS.5 | translated: Aliyun:oss-bucket-versioning-enabled] Restrict coder deletions to workspace and /tmp; git history and integrity guards remain enforced.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"fs:delete",
+    resource
+)
+when {
+    context.input.path like "~/*" ||
+    context.input.path like "{{workspace_root}}/*" ||
+    context.input.path like "/tmp/*"
+};
+
+@id("role_coder_shell_exec")
+@description("[direct: AWS:BedrockAgentCore.7] Allow coder principals to run build and test commands inside sandbox; privilege escalation and integrity guards still apply.")
+permit (
+    principal in Box::Role::"coder",
+    action in [
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+);
+
+@id("role_coder_approved_registries_http")
+@description("[direct: AWS:EC2.2,AWS:CODEBUILD_PROJECT_SOURCE_REPO_URL_CHECK,Aliyun:ecs-security-group-egress-not-all-access] Allow coder HTTP egress strictly to approved package registries, GitHub, LLM APIs, and internal hosts.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"http:request",
+    resource
+)
+when {
+    ({{allowed_registry_hosts:cedar_host_or}}) ||
+    ({{allowed_llm_hosts:cedar_host_or}}) ||
+    context.input.host like "*.internal"
+};
+
+@id("role_coder_approved_registries_net")
+@description("[direct: AWS:EC2.2,AWS:EC2.18,Aliyun:ecs-security-group-egress-not-all-access] Allow coder L4 connections strictly to approved package registries, GitHub, LLM APIs, and internal hosts.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"net:connect",
+    resource
+)
+when {
+    ({{allowed_registry_hosts:cedar_host_or}}) ||
+    ({{allowed_llm_hosts:cedar_host_or}}) ||
+    context.input.host like "*.internal"
+};
+
+@id("role_coder_approved_endpoints_websocket")
+@description("[direct: AWS:EC2.2,Aliyun:ecs-security-group-egress-not-all-access] Allow coder WebSocket egress strictly to approved LLM APIs and internal hosts.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"websocket:connect",
+    resource
+)
+when {
+    ({{allowed_llm_hosts:cedar_host_or}}) ||
+    context.input.host like "*.internal"
+};
+
+@id("role_coder_mcp_call")
+@description("[direct: AWS:BedrockAgentCore.2] Allow coder principals to call standard workspace MCP servers under global IFC guards.")
+permit (
+    principal in Box::Role::"coder",
+    action == Box::Action::"mcp:call",
+    resource
+);
+
+@id("role_coder_agent_collab")
+@description("[direct: AWS:CT.STS.PV.1] Allow coder principals to collaborate via mediated agent messages and task handoffs subject to delegation limits.")
+permit (
+    principal in Box::Role::"coder",
+    action in [
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+);

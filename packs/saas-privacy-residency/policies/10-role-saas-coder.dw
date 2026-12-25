@@ -1,0 +1,104 @@
+// Layer 1 (role): SaaS product coding agent (excluded from raw PII directories, regional allowlist).
+
+@id("role_saas_coder_fs_read")
+@description("[direct: ISO27001-A.9.4,AWS:ECS.5] Allow saas-coder principals to read workspace source and non-PII project files.")
+permit (
+    principal in Box::Role::"saas-coder",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/repo" ||
+    context.input.path like "/workspace/repo/*" ||
+    context.input.path == "/workspace/public" ||
+    context.input.path like "/workspace/public/*"
+};
+
+@id("role_saas_coder_fs_write_move_delete")
+@description("[direct: AWS:ECS.5] Allow saas-coder writes, moves, and deletes inside /workspace/repo/*, /workspace/public/*, and /tmp/*.")
+permit (
+    principal in Box::Role::"saas-coder",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    context.input.path like "/workspace/repo/*" ||
+    context.input.path like "/workspace/public/*" ||
+    context.input.path like "/tmp/*"
+};
+
+@id("role_saas_coder_shell_exec")
+@description("[direct: AWS:BedrockAgentCore.7] Allow saas-coder shell execution strictly inside /workspace/repo or /tmp.")
+permit (
+    principal in Box::Role::"saas-coder",
+    action in [
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+)
+when {
+    context.input.cwd == "/workspace/repo" ||
+    context.input.cwd like "/workspace/repo/*" ||
+    context.input.cwd == "/tmp" ||
+    context.input.cwd like "/tmp/*"
+};
+
+@id("role_saas_coder_approved_regional_http_net")
+@description("[direct: SOC2-CC6.6,Aliyun:resource-region-limit] Allow saas-coder HTTP/L4 egress strictly to approved EU/CN regional LLM gateways, package registries, GitHub, and regional corporate endpoints.")
+permit (
+    principal in Box::Role::"saas-coder",
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect"
+    ],
+    resource
+)
+when {
+    ({{eu_llm_hosts:cedar_host_or}}) ||
+    ({{cn_llm_hosts:cedar_host_or}}) ||
+    ({{eu_vault_hosts:cedar_host_or}}) ||
+    ({{cn_vault_hosts:cedar_host_or}}) ||
+    ({{eu_pii_vault_hosts:cedar_host_or}}) ||
+    ({{cn_pii_vault_hosts:cedar_host_or}}) ||
+    context.input.host == "github.com" ||
+    context.input.host == "api.github.com" ||
+    context.input.host == "registry.npmjs.org" ||
+    context.input.host == "pypi.org" ||
+    context.input.host == "files.pythonhosted.org"
+};
+
+@id("role_saas_coder_approved_regional_ws")
+@description("[direct: Aliyun:resource-region-limit] Allow saas-coder WebSocket egress strictly to approved EU/CN regional LLM gateways and internal services.")
+permit (
+    principal in Box::Role::"saas-coder",
+    action == Box::Action::"websocket:connect",
+    resource
+)
+when {
+    ({{eu_llm_hosts:cedar_host_or}}) ||
+    ({{cn_llm_hosts:cedar_host_or}})
+};
+
+@id("role_saas_coder_mcp_call")
+@description("[direct: AWS:BedrockAgentCore.2] Allow saas-coder MCP calls subject to workspace residency locks and global IFC.")
+permit (
+    principal in Box::Role::"saas-coder",
+    action == Box::Action::"mcp:call",
+    resource
+);
+
+@id("role_saas_coder_agent_collab")
+@description("[direct: AWS:CT.STS.PV.1] Allow saas-coder mediated task handoffs and messages.")
+permit (
+    principal in Box::Role::"saas-coder",
+    action in [
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+);

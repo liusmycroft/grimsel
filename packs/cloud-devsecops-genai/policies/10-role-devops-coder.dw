@@ -1,0 +1,97 @@
+// Layer 1 (role): DevSecOps automation coding role.
+
+@id("role_devops_coder_fs_read")
+@description("[direct: AWS:ECS.5] Allow devops-coder principals to read workspace repositories and IaC staging files.")
+permit (
+    principal in Box::Role::"devops-coder",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace" ||
+    context.input.path like "/workspace/*"
+};
+
+@id("role_devops_coder_fs_write_move_delete")
+@description("[direct: AWS:ECS.5] Allow devops-coder writes, moves, and deletes inside /workspace/* and /tmp/*; prod IaC/K8s/secret locks remain enforced.")
+permit (
+    principal in Box::Role::"devops-coder",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    context.input.path like "/workspace/*" ||
+    context.input.path like "/tmp/*"
+};
+
+@id("role_devops_coder_shell_exec")
+@description("[direct: AWS:BedrockAgentCore.7] Allow devops-coder sandboxed CLI execution inside /workspace or /tmp; destructive cloud/IaC CLI blocks and integrity guards still apply.")
+permit (
+    principal in Box::Role::"devops-coder",
+    action in [
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+)
+when {
+    context.input.cwd == "/workspace" ||
+    context.input.cwd like "/workspace/*" ||
+    context.input.cwd == "/tmp" ||
+    context.input.cwd like "/tmp/*"
+};
+
+@id("role_devops_coder_approved_egress")
+@description("[direct: AWS:EC2.2,AWS:ECR.2 | translated: Aliyun:cr-repository-type-private,Aliyun:bailian-response-guard-malicious-url-enabled] Allow devops-coder TLS egress strictly to private ops infrastructure, GitHub, and guarded GenAI endpoints.")
+permit (
+    principal in Box::Role::"devops-coder",
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect"
+    ],
+    resource
+)
+when {
+    ({{ops_internal_domain:cedar_host_or}}) ||
+    ({{ops_vault_hosts:cedar_host_or}}) ||
+    ({{ops_registry_hosts:cedar_host_or}}) ||
+    ({{ops_shared_kv_hosts:cedar_host_or}}) ||
+    context.input.host == "github.com" ||
+    context.input.host == "api.github.com" ||
+    ({{allowed_genai_hosts:cedar_host_or}})
+};
+
+@id("role_devops_coder_approved_ws")
+@description("[direct: AWS:EC2.2] Allow devops-coder WebSocket egress strictly to private ops infrastructure and guarded GenAI endpoints.")
+permit (
+    principal in Box::Role::"devops-coder",
+    action == Box::Action::"websocket:connect",
+    resource
+)
+when {
+    ({{ops_internal_domain:cedar_host_or}}) ||
+    ({{allowed_genai_hosts:cedar_host_or}})
+};
+
+@id("role_devops_coder_mcp_call")
+@description("[direct: AWS:BedrockAgentCore.2] Allow devops-coder calls to standard MCP servers (browser/RAG); restricted K8s/Cloud/DB MCP servers stay blocked by resource tag guards.")
+permit (
+    principal in Box::Role::"devops-coder",
+    action == Box::Action::"mcp:call",
+    resource
+);
+
+@id("role_devops_coder_agent_collab")
+@description("[direct: AWS:CT.STS.PV.1] Allow devops-coder mediated handoffs and messages within 2-hop delegation limits.")
+permit (
+    principal in Box::Role::"devops-coder",
+    action in [
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+);

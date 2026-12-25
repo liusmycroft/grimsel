@@ -1,0 +1,141 @@
+# Grimsel World Registry for cloud-devsecops-genai
+# Models DevSecOps infrastructure roles, private registries, tiered GenAI/MCP servers, and closed-loop ops redaction/delivery.
+
+[roles]
+devops-coder = ["ops-auditor"]
+infra-admin = ["ops-auditor"]
+ops-auditor = []
+mcp-admin = []
+prompt-sanitizer = []
+ops-redactor = []
+ops-deliverer = []
+
+[[agents]]
+id = "devops-agent-1"
+description = "Primary DevSecOps automation agent drafting IaC plans, CI workflows, and non-destructive checks."
+roles = ["devops-coder"]
+endpoint = "devops-agent-1.internal:8443"
+
+[[agents]]
+id = "infra-admin-1"
+description = "Privileged infrastructure and MCP administrator subject to clean-integrity and anti-destruction guards."
+roles = ["infra-admin", "mcp-admin"]
+endpoint = "infra-admin-1.internal:8443"
+
+[[agents]]
+id = "ops-auditor-1"
+description = "Read-only cluster and IaC auditor attached to prod-cluster (no shell:spawn)."
+workspaces = { "prod-cluster" = ["ops-auditor"] }
+
+[[agents]]
+id = "prompt-sanitizer-1"
+description = "Direct-role sanitization verifier endorsing inspected untrusted web and MCP tool payloads."
+roles = ["prompt-sanitizer"]
+require_delegation = false
+
+[[agents]]
+id = "ops-redactor"
+description = "Direct-role redactor daemon clearing secret:env and secret:cloud artifacts in outbox."
+roles = ["ops-redactor"]
+workspace = "prod-cluster"
+require_delegation = false
+
+[[agents]]
+id = "ops-deliverer-1"
+description = "Zero-taint operations report deliverer publishing cleared outbox reports to approved private ops endpoints."
+roles = ["ops-deliverer"]
+workspace = "prod-cluster"
+require_delegation = false
+
+# Ephemeral CI runner fallback (effective_roles only, never direct_roles).
+[[agents]]
+id = "ci-runner-*"
+description = "Dynamic CI/CD build and verification runner."
+roles = ["devops-coder"]
+require_delegation = false
+
+[[resources]]
+id = "cloud-secrets"
+description = "Environment and cloud deployment secret bundles."
+match = ["fs:/**/.env", "fs:/**/.env.*", "fs:/workspace/secrets/**"]
+tags = ["res:cloud-secrets", "secret:env:ops", "secret:cloud:creds"]
+
+[[resources]]
+id = "iac-prod-state"
+description = "Production Terraform/OpenTofu state and IaC definitions protected from unapproved mutation."
+match = ["fs:/workspace/infra/prod/**", "fs:/workspace/terraform.tfstate*"]
+tags = ["res:iac-prod"]
+
+[[resources]]
+id = "k8s-prod-manifests"
+description = "Production Kubernetes / ACK / EKS manifests locked against write, move, and delete."
+match = ["fs:/workspace/k8s/prod/**"]
+tags = ["res:k8s-prod"]
+
+[[resources]]
+id = "outbox"
+description = "Staged release and incident reports awaiting ops-redactor inspection."
+match = ["fs:/workspace/outbox/**"]
+tags = ["res:outbox"]
+
+[[resources]]
+id = "vault"
+description = "Internal ops secret vault cleared for clean secret:env and secret:cloud payloads."
+match = [{{ops_vault_hosts:toml_http_net_matchers}}]
+tags = ["res:vault"]
+
+[[resources]]
+id = "private-registry"
+description = "Private container and package artifact mirror (ACR/ECR private equivalent)."
+match = [{{ops_registry_hosts:toml_http_net_matchers}}]
+tags = ["res:private-registry"]
+
+[[resources]]
+id = "browser-mcp"
+description = "Sandboxed browser automation MCP server whose outputs carry untrusted:mcp:browser integrity taint."
+match = ["mcp:browser-mcp"]
+tags = ["res:browser-mcp", "untrusted:mcp:browser"]
+
+[[resources]]
+id = "rag-docs-mcp"
+description = "External/RAG knowledge base MCP server carrying untrusted:mcp:rag integrity taint."
+match = ["mcp:rag-docs-mcp"]
+tags = ["res:rag-mcp", "untrusted:mcp:rag"]
+
+[[resources]]
+id = "k8s-ops-mcp"
+description = "Restricted Kubernetes cluster control MCP server."
+match = ["mcp:k8s-ops-mcp"]
+tags = ["res:restricted-mcp", "untrusted:mcp:k8s"]
+
+[[resources]]
+id = "cloud-infra-mcp"
+description = "Restricted cloud infrastructure control-plane MCP server."
+match = ["mcp:cloud-infra-mcp"]
+tags = ["res:restricted-mcp", "untrusted:mcp:cloud"]
+
+[[resources]]
+id = "prod-db-mcp"
+description = "Restricted production database operations MCP server."
+match = ["mcp:prod-db-mcp"]
+tags = ["res:prod-db-mcp", "res:restricted-mcp", "untrusted:mcp:db"]
+
+[[resources]]
+id = "untrusted-web"
+description = "External web content tagged untrusted:web."
+match = ["http:untrusted.example/**"]
+tags = ["untrusted:web"]
+
+[[resources]]
+id = "shared-deploy-state"
+description = "Shared deployment lock and state store."
+match = [{{ops_shared_kv_hosts:toml_http_net_matchers}}]
+tags = ["res:shared-store"]
+shared = true
+
+[[resources]]
+id = "deploy-verdict"
+description = "Bounded deployment verification channel."
+match = ["channel:deploy-verdict"]
+enum_values = ["pass", "rollback", "halted"]
+max_bits = 8

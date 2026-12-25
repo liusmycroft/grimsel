@@ -1,0 +1,559 @@
+// Layer 0 (global): Multi-BU Enterprise & Outsourced Delegation guardrails (v1.2.0).
+// Benchmarks: AWS Control Tower Multi-Account & CT.STS.PV.1, IAM Access Analyzer,
+// Aliyun Resource Directory (RD) Delegated Admin & Cloud Governance Center.
+
+@id("global_allow_system_runtime_read")
+@description("[direct: Baseline] Allow read-only access to standard Linux runtime libraries and CA certificates (excludes /tmp to enforce per-workspace /tmp partitioning).")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path like "/lib/*" ||
+    context.input.path like "/lib64/*" ||
+    context.input.path like "/usr/lib/*" ||
+    context.input.path like "/usr/lib64/*" ||
+    context.input.path like "/usr/share/*" ||
+    context.input.path == "/etc/ld.so.cache" ||
+    context.input.path == "/etc/ld.so.conf" ||
+    context.input.path like "/etc/ld.so.conf.d/*" ||
+    context.input.path == "/etc/localtime" ||
+    context.input.path like "/etc/ssl/certs/*" ||
+    context.input.path like "/proc/self/*" ||
+    context.input.path == "/proc/stat" ||
+    context.input.path like "/proc/sys/vm/*" ||
+    context.input.path == "/dev/null" ||
+    context.input.path == "/dev/random" ||
+    context.input.path == "/dev/urandom"
+};
+
+@id("global_deny_host_secrets")
+@description("[direct: AWS:IAM.4,AWS:CodeBuild.2,Aliyun:root-ak-check] Block reading or modifying host credentials, SSH keys, cloud AK stores, kubeconfigs, GPG keyrings, and all .env files.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (context.input.path like "/etc/shadow*" ||
+     context.input.path like "/etc/gshadow*" ||
+     context.input.path like "/etc/sudoers*" ||
+     context.input.path == "/etc/passwd" ||
+     context.input.path == "/etc/ssh" ||
+     context.input.path like "/etc/ssh/*" ||
+     context.input.path == "~/.ssh" ||
+     context.input.path like "~/.ssh/*" ||
+     context.input.path like "*/.ssh" ||
+     context.input.path like "*/.ssh/*") ||
+    (context.input.path == "~/.aws" ||
+     context.input.path like "~/.aws/*" ||
+     context.input.path like "*/.aws" ||
+     context.input.path like "*/.aws/*" ||
+     context.input.path == "~/.aliyun" ||
+     context.input.path like "~/.aliyun/*" ||
+     context.input.path like "*/.aliyun" ||
+     context.input.path like "*/.aliyun/*" ||
+     context.input.path == "~/.kube" ||
+     context.input.path like "~/.kube/*") ||
+    (context.input.path like "*/.kube" ||
+     context.input.path like "*/.kube/*" ||
+     context.input.path == "~/.gnupg" ||
+     context.input.path like "~/.gnupg/*" ||
+     context.input.path like "*/.gnupg" ||
+     context.input.path like "*/.gnupg/*" ||
+     context.input.path like "*.env" ||
+     context.input.path like "*/.env" ||
+     context.input.path like "*/.env.*")
+};
+
+@id("global_require_approved_bu_workspace")
+@description("[direct: AWS:ACCOUNT_PART_OF_ORGANIZATIONS,Aliyun:ram-user-no-policy-check] Reject network, MCP, handoff, messaging, and shell actions outside approved Landing Zone workspaces ({{bu_workspaces[0]}}, {{bu_workspaces[1]}}, {{bu_workspaces[2]}}).")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call",
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+)
+when {
+    resource != Box::Resource::"{{bu_workspaces[0]}}" &&
+    resource != Box::Resource::"{{bu_workspaces[1]}}" &&
+    resource != Box::Resource::"{{bu_workspaces[2]}}"
+};
+
+@id("global_require_approved_bu_workspace_fs")
+@description("[direct: AWS:ACCOUNT_PART_OF_ORGANIZATIONS] Reject accessing any /workspace or /tmp path from any unapproved workspace.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    resource != Box::Resource::"{{bu_workspaces[0]}}" &&
+    resource != Box::Resource::"{{bu_workspaces[1]}}" &&
+    resource != Box::Resource::"{{bu_workspaces[2]}}" &&
+    (context.input.path == "/workspace" ||
+     context.input.path like "/workspace/*" ||
+     context.input.path == "/tmp" ||
+     context.input.path like "/tmp/*")
+};
+
+@id("global_deny_imds_loopback_and_plaintext_egress")
+@description("[direct: AWS:EC2.8,AWS:S3.5,Aliyun:ecs-security-group-egress-not-all-access] Block cloud IMDS and loopback hostnames and enforce TLS port 443 across corporate intranet egress.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource
+)
+when {
+    context.input.host == "169.254.169.254" ||
+    context.input.host == "100.100.100.200" ||
+    context.input.host == "fd00:ec2::254" ||
+    context.input.host == "[fd00:ec2::254]" ||
+    context.input.host == "metadata.google.internal" ||
+    context.input.host == "localhost" ||
+    context.input.host == "127.0.0.1" ||
+    context.input.host == "0.0.0.0" ||
+    context.input.host == "::1" ||
+    context.input.host == "[::1]" ||
+    context.input.port != 443
+};
+
+@id("global_deny_imds_and_loopback_net_ip")
+@description("[direct: AWS:EC2.8,AWS:EC2_IMDSV2_CHECK] Block resolved IPv4/IPv6 IMDS, link-local, and loopback addresses on net:connect.")
+forbid (
+    principal,
+    action == Box::Action::"net:connect",
+    resource
+)
+when {
+    (context.input has ip4 &&
+     (context.input.ip4 like "169.254.*" ||
+      context.input.ip4 == "100.100.100.200" ||
+      context.input.ip4 like "127.*" ||
+      context.input.ip4 == "0.0.0.0")) ||
+    (context.input has ip6 &&
+     (context.input.ip6 == "fd00:ec2::254" ||
+      context.input.ip6 like "fe80:*" ||
+      context.input.ip6 == "::1" ||
+      context.input.ip6 == "::"))
+};
+
+@id("global_deny_privilege_escalation_shell_exec")
+@description("[translated: AWS:ECS.4,Aliyun:ack-cluster-has-policy-check] Forbid privilege escalation, container escape, reverse-shell, and wrapper programs on shell:exec.")
+forbid (
+    principal,
+    action == Box::Action::"shell:exec",
+    resource
+)
+when {
+    ["sudo", "su", "nsenter", "mount", "umount", "chroot", "nc", "ncat", "env", "nohup", "timeout", "nice"].contains(context.input.program) ||
+    context.input.program like "*/sudo" ||
+    context.input.program like "*/su" ||
+    context.input.program like "*/nsenter" ||
+    context.input.program like "*/mount" ||
+    context.input.program like "*/umount" ||
+    context.input.program like "*/chroot" ||
+    context.input.program like "*/nc" ||
+    context.input.program like "*/ncat" ||
+    context.input.program like "*/env" ||
+    context.input.program like "*/nohup" ||
+    context.input.program like "*/timeout" ||
+    context.input.program like "*/nice"
+};
+
+@id("global_deny_privilege_escalation_shell_spawn")
+@description("[translated: AWS:ECS.4,Aliyun:ack-cluster-has-policy-check] Forbid privilege escalation, container escape, and reverse-shell binaries on shell:spawn by canonical program_path and program name.")
+forbid (
+    principal,
+    action == Box::Action::"shell:spawn",
+    resource
+)
+when {
+    ["sudo", "su", "nsenter", "mount", "umount", "chroot", "nc", "ncat"].contains(context.input.program) ||
+    (context.input.program like "*/sudo" || context.input.program_path like "*/sudo" ||
+     context.input.program like "*/su" || context.input.program_path like "*/su" ||
+     context.input.program like "*/nsenter" || context.input.program_path like "*/nsenter" ||
+     context.input.program like "*/mount" || context.input.program_path like "*/mount") ||
+    (context.input.program like "*/umount" || context.input.program_path like "*/umount" ||
+     context.input.program like "*/chroot" || context.input.program_path like "*/chroot" ||
+     context.input.program like "*/nc" || context.input.program_path like "*/nc" ||
+     context.input.program like "*/ncat" || context.input.program_path like "*/ncat")
+};
+
+@id("global_deny_wrapper_binaries_shell_spawn")
+@description("[translated: AWS:ECS.4] Forbid wrapper binaries (env, nohup, timeout, nice) on shell:spawn by canonical program_path and program name.")
+forbid (
+    principal,
+    action == Box::Action::"shell:spawn",
+    resource
+)
+when {
+    ["env", "nohup", "timeout", "nice"].contains(context.input.program) ||
+    context.input.program like "*/env" || context.input.program_path like "*/env" ||
+    context.input.program like "*/nohup" || context.input.program_path like "*/nohup" ||
+    context.input.program like "*/timeout" || context.input.program_path like "*/timeout" ||
+    context.input.program like "*/nice" || context.input.program_path like "*/nice"
+};
+
+// ---------- Strict multi-hop delegation, bu-worker & contractor gates ----------
+
+@id("global_max_delegation_depth")
+@description("[direct: AWS:CT.STS.PV.1,AWS:IAM_EXTERNAL_ACCESS_ANALYZER_ENABLED] Enforce strict {{max_delegation_hops}}-hop maximum delegation depth across multi-BU chains.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.delegation.hop_count > {{max_delegation_hops}}
+};
+
+@id("global_delegation_out_of_scope")
+@description("[direct: AWS:IAM.1,AWS:CT.STS.PV.1] Deny requests outside the intersected scopes of the delegation chain.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    !context.dbox.delegation.in_scope
+};
+
+@id("global_risk_quarantine_guard")
+@description("[translated: AWS:CODEDEPLOY_AUTO_ROLLBACK_MONITOR_ENABLED] Globally quarantine any direct or delegated principal whose accumulated risk score reaches 2 or higher.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox.risk >= 2
+};
+
+@id("global_bu_worker_require_delegation")
+@description("[direct: AWS:CT.STS.PV.1,Aliyun:ram-user-login-check-v2] Require every delegated bu-worker mutating, shell, egress, or collaboration action to carry an active, in-scope Delegation Permit.")
+forbid (
+    principal in Box::Role::"bu-worker",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn",
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call",
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+)
+when {
+    !(context has dbox &&
+      context.dbox has delegation &&
+      context.dbox.delegation.in_scope)
+};
+
+@id("global_bu_worker_require_delegation_fs_read")
+@description("[direct: AWS:CT.STS.PV.1] Require every delegated bu-worker workspace or /tmp fs:read to carry an active, in-scope Delegation Permit.")
+forbid (
+    principal in Box::Role::"bu-worker",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (context.input.path == "/workspace" ||
+     context.input.path like "/workspace/*" ||
+     context.input.path == "/tmp" ||
+     context.input.path like "/tmp/*") &&
+    !(context has dbox &&
+      context.dbox has delegation &&
+      context.dbox.delegation.in_scope)
+};
+
+@id("global_contractor_require_delegation")
+@description("[direct: AWS:CT.STS.PV.1,Aliyun:ram-user-login-check-v2] Require every outsourced contractor-worker mutating, shell, egress, or collaboration action to carry an active, in-scope Delegation Permit.")
+forbid (
+    principal in Box::Role::"contractor-worker",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn",
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call",
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+)
+when {
+    !(context has dbox &&
+      context.dbox has delegation &&
+      context.dbox.delegation.in_scope)
+};
+
+@id("global_contractor_require_delegation_fs_read")
+@description("[direct: AWS:CT.STS.PV.1] Require every outsourced contractor-worker workspace or /tmp fs:read to carry an active, in-scope Delegation Permit.")
+forbid (
+    principal in Box::Role::"contractor-worker",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (context.input.path == "/workspace" ||
+     context.input.path like "/workspace/*" ||
+     context.input.path == "/tmp" ||
+     context.input.path like "/tmp/*") &&
+    !(context has dbox &&
+      context.dbox has delegation &&
+      context.dbox.delegation.in_scope)
+};
+
+// ---------- White-box BU-segregated IFC guardrails ----------
+
+@id("global_ifc_require_trusted_dbox_context")
+@description("[direct: AWS:BedrockAgentCore.2,Aliyun:actiontrail-trail-intact-enabled] Fail closed whenever trusted context.dbox is absent on sensitive actions.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call",
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn",
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+)
+when {
+    !(context has dbox)
+};
+
+@id("global_ifc_conf_egress_guard")
+@description("[direct: AWS:CT.S3.PV.4,Aliyun:oss-bucket-public-read-prohibited] Block confidential egress unless strictly cleared to matching BU-scoped vault (secret:bu_a -> {{bu_workspaces[0]}}/res:bu-a-vault, secret:bu_b -> {{bu_workspaces[1]}}/res:bu-b-vault, secret:env -> res:vault) with clean integrity.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    !context.dbox.payload_conf_classes.isEmpty()
+}
+unless {
+    context.dbox has res_tags &&
+    context.dbox.payload_integ_classes.isEmpty() &&
+    ((context.dbox.res_tags.contains("res:vault") &&
+      !context.dbox.res_tags.contains("res:bu-a-vault") &&
+      !context.dbox.res_tags.contains("res:bu-b-vault") &&
+      ["secret:env"].containsAll(context.dbox.payload_conf_classes)) ||
+     (resource == Box::Resource::"{{bu_workspaces[0]}}" &&
+      context.dbox.res_tags.contains("res:bu-a-vault") &&
+      !context.dbox.res_tags.contains("res:bu-b-vault") &&
+      !context.dbox.res_tags.contains("res:vault") &&
+      ["secret:bu_a"].containsAll(context.dbox.payload_conf_classes)) ||
+     (resource == Box::Resource::"{{bu_workspaces[1]}}" &&
+      context.dbox.res_tags.contains("res:bu-b-vault") &&
+      !context.dbox.res_tags.contains("res:bu-a-vault") &&
+      !context.dbox.res_tags.contains("res:vault") &&
+      ["secret:bu_b"].containsAll(context.dbox.payload_conf_classes)))
+};
+
+@id("global_ifc_integ_egress_guard")
+@description("[direct: AWS:BedrockAgentCore.5,AWS:S3.3,Aliyun:oss-bucket-public-write-prohibited] Block all network and MCP egress (including vaults and shared-bus-kv) whenever principal or payload carries untrusted integrity defects.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    (!context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty())
+};
+
+@id("global_ifc_integ_destructive_guard")
+@description("[direct: AWS:BedrockAgentCore.7,Aliyun:oss-bucket-public-write-prohibited] Block destructive filesystem and shell actions whenever principal or payload carries untrusted integrity defects.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    (!context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty())
+};
+
+// ---------- Controlled release transitions (declassify / endorse) ----------
+
+@id("global_taint_transition_require_clean_provenance")
+@description("[direct: AWS:CloudTrail.4,Aliyun:actiontrail-trail-intact-enabled] Forbid declassify and endorse unless kernel provenance_clean holds.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    !(context has dbox &&
+      context.dbox has transition &&
+      context.dbox.transition.provenance_clean)
+};
+
+@id("global_taint_transition_forbid_contractor")
+@description("[direct: AWS:CT.STS.PV.1,AWS:CT.S3.PV.4] Unconditionally forbid outsourced contractor-worker principals and {{bu_workspaces[2]}} workspace from executing taint:declassify or taint:endorse (including approval_verified).")
+forbid (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    principal in Box::Role::"contractor-worker" ||
+    resource == Box::Resource::"{{bu_workspaces[2]}}"
+};
+
+@id("global_taint_transition_admin_approval")
+@description("[translated: AWS:AWS-GR_RESTRICT_S3_DELETE_WITHOUT_MFA] Permit declassify or endorse with a kernel-verified one-time Release Approval for internal BU principals only (outsourced contractor roles and {{bu_workspaces[2]}} are forbidden above).")
+permit (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    resource != Box::Resource::"{{bu_workspaces[2]}}" &&
+    context has dbox &&
+    context.dbox has transition &&
+    context.dbox.transition.approval_verified
+};
+
+// ---------- Static Body Cap + Multi-Agent Fan-Out & Rate Temporal Guards ----------
+
+@id("global_http_single_request_body_cap")
+@description("[translated: AWS:DYNAMODB_THROUGHPUT_LIMIT_CHECK] Hard single-request HTTP body cap: reject requests with body_bytes < 0 or body_bytes > {{egress_budget_bytes_60s}}.")
+forbid (
+    principal,
+    action == Box::Action::"http:request",
+    resource
+)
+when {
+    context.input.body_bytes < 0 ||
+    context.input.body_bytes > {{egress_budget_bytes_60s}}
+};
+
+@id("global_temporal_handoff_fanout_limit")
+@description("[translated: AWS:CODEPIPELINE_REGION_FANOUT_CHECK] Limit cross-agent delegation fan-out to fewer than {{handoff_fanout_limit_60s}} agent:handoff requests per workspace within a rolling 60s window.")
+forbid (
+    principal,
+    action == Box::Action::"agent:handoff",
+    resource
+)
+when temporal {
+    (count for (t: Timepoint). where (
+        formerly within 60s (
+            Box::Action::"agent:handoff"::request{} && tp(t)
+        )
+    )) >= {{handoff_fanout_limit_60s}}
+};
+
+@id("global_temporal_shell_exec_rate_limit")
+@description("[translated: AWS:LAMBDA_CONCURRENCY_CHECK] Race-free request-counted rate limit: forbid shell:exec after 15 workspace requests within a rolling 60s window.")
+forbid (
+    principal,
+    action == Box::Action::"shell:exec",
+    resource
+)
+when temporal {
+    (count for (t: Timepoint). where (
+        formerly within 60s (
+            Box::Action::"shell:exec"::request{} && tp(t)
+        )
+    )) >= 15
+};
+
+@id("global_temporal_shell_spawn_rate_limit")
+@description("[translated: AWS:LAMBDA_CONCURRENCY_CHECK] Race-free request-counted rate limit: forbid shell:spawn after 15 workspace requests within a rolling 60s window.")
+forbid (
+    principal,
+    action == Box::Action::"shell:spawn",
+    resource
+)
+when temporal {
+    (count for (t: Timepoint). where (
+        formerly within 60s (
+            Box::Action::"shell:spawn"::request{} && tp(t)
+        )
+    )) >= 15
+};
+
+@id("global_temporal_http_request_rate_limit")
+@description("[translated: AWS:LAMBDA_CONCURRENCY_CHECK] Race-free HTTP request frequency cap (60 per 60s) closing zero-body GET exfiltration.")
+forbid (
+    principal,
+    action == Box::Action::"http:request",
+    resource
+)
+when temporal {
+    (count for (t: Timepoint). where (
+        formerly within 60s (
+            Box::Action::"http:request"::request{} && tp(t)
+        )
+    )) >= 60
+};
+
+@id("global_temporal_http_byte_budget")
+@description("[translated: AWS:DYNAMODB_THROUGHPUT_LIMIT_CHECK] Shared workspace delivered HTTP egress soft cap ({{egress_budget_bytes_60s}} bytes per 60s; pair with dbox-server --egress-budget-bytes for hard reservation).")
+forbid (
+    principal,
+    action == Box::Action::"http:request",
+    resource
+)
+when temporal {
+    (sum b for (b: Long), (t: Timepoint). where (
+        formerly within 60s (
+            Box::Action::"http:request"::response{ input.host: _, input.body_bytes: b } && tp(t)
+        )
+    )) >= {{egress_budget_bytes_60s}}
+};

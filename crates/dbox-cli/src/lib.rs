@@ -8,6 +8,7 @@ pub mod k8s;
 pub mod lifecycle;
 pub mod manifest;
 pub mod openhands;
+pub mod pack;
 pub mod paseo;
 pub mod paths;
 pub mod redactor;

@@ -1,0 +1,166 @@
+# Grimsel World Registry for strict-airgap-research (v1.2.0)
+# Non-transitive 8-role air-gapped R&D and InferRSI pipeline unifying
+# secure-coding-pipeline and plugins/inferrsi/templates under zero-internet isolation.
+
+[roles]
+intake-verifier = []
+evolver = []
+sub-evolver = []
+test-runner = []
+harness-evaluator = []
+research-reporter = []
+airgap-redactor = []
+promoter = []
+
+[[agents]]
+id = "airgap-intake-verifier"
+description = "Direct-role verifier validating intake specifications and endorsing untrusted:intake inputs."
+workspaces = { "airgap-lab" = ["intake-verifier"] }
+require_delegation = false
+
+[[agents]]
+id = "airgap-evolver-1"
+description = "Primary air-gapped R&D / coding agent modifying {{target_repo_dir}} and staging candidates."
+workspaces = { "airgap-lab" = ["evolver"], "airgap-sealed" = ["evolver"] }
+endpoint = "evolver-1.internal:8443"
+require_delegation = false
+
+[[agents]]
+id = "airgap-sub-evolver-1"
+description = "Delegated air-gapped worker sub-session requiring a chained-HMAC Delegation Permit with zero network."
+workspaces = { "airgap-lab" = ["sub-evolver"] }
+require_delegation = true
+
+[[agents]]
+id = "airgap-test-runner-1"
+description = "Zero-network isolated verification runner executing frozen acceptance tests."
+workspaces = { "airgap-sealed" = ["test-runner"] }
+require_delegation = false
+
+[[agents]]
+id = "airgap-evaluator-1"
+description = "Direct-role independent evaluator endorsing passing candidates without shell:spawn."
+workspaces = { "airgap-sealed" = ["harness-evaluator"] }
+require_delegation = false
+
+[[agents]]
+id = "airgap-reporter-1"
+description = "Zero-network research summary reporter drafting redacted summaries into /workspace/outbox."
+workspaces = { "airgap-sealed" = ["research-reporter"] }
+require_delegation = false
+
+[[agents]]
+id = "airgap-redactor"
+description = "Direct-role automated redactor daemon (dbox-redactor) declassifying secret:env and secret:research (never secret:harness)."
+workspaces = { "airgap-sealed" = ["airgap-redactor"] }
+require_delegation = false
+
+[[agents]]
+id = "airgap-promoter-1"
+description = "Zero-taint final promotion gate publishing verified, endorsed, and declassified deliverables."
+workspaces = { "airgap-sealed" = ["promoter"] }
+require_delegation = false
+
+# Dynamic per-round worker fallbacks (effective_roles only, never direct_roles).
+[[agents]]
+id = "airgap-evolver-*"
+description = "Dynamic per-round air-gapped evolver session."
+workspaces = { "airgap-lab" = ["evolver"], "airgap-sealed" = ["evolver"] }
+require_delegation = false
+
+[[agents]]
+id = "airgap-sub-*"
+description = "Dynamic delegated air-gapped sub-evolver session."
+workspaces = { "airgap-lab" = ["sub-evolver"], "airgap-sealed" = ["sub-evolver"] }
+require_delegation = true
+
+[[resources]]
+id = "airgap-intake"
+description = "Unverified intake task specifications staged for deterministic validation."
+match = ["fs:/workspace/intake/**"]
+tags = ["res:intake", "untrusted:intake:spec"]
+
+[[resources]]
+id = "airgap-approved"
+description = "Schema-verified task specifications endorsed for air-gapped research."
+match = ["fs:/workspace/approved/**"]
+tags = ["res:approved"]
+
+[[resources]]
+id = "airgap-repo"
+description = "Mutable target repository checkout under research or optimization."
+match = ["fs:{{target_repo_dir}}/**"]
+tags = ["res:repo"]
+
+[[resources]]
+id = "airgap-candidates"
+description = "Unverified candidate patches and experimental outputs produced by evolver runs."
+match = ["fs:{{candidates_dir}}/**"]
+tags = ["res:candidate", "untrusted:candidate:patch"]
+
+[[resources]]
+id = "airgap-frozen-harness"
+description = "Frozen evaluation harness, benchmark suites, and baseline references tagged secret:harness:frozen to prevent leakage."
+match = ["fs:{{frozen_harness_dir}}/**"]
+tags = ["res:frozen-harness", "secret:harness:frozen"]
+
+[[resources]]
+id = "airgap-eval-scratch"
+description = "Dedicated isolated scratch directory for zero-network test-runner execution outputs (inaccessible to evolvers)."
+match = ["fs:/workspace/eval-scratch/**"]
+tags = ["res:eval-scratch"]
+
+[[resources]]
+id = "airgap-knowledge"
+description = "Curated long-term research knowledge base (read-only to evolvers)."
+match = ["fs:/workspace/knowledge/**"]
+tags = ["res:knowledge"]
+
+[[resources]]
+id = "airgap-outbox"
+description = "Staged release notes and summaries awaiting airgap-redactor declassification."
+match = ["fs:/workspace/outbox/**"]
+tags = ["res:outbox"]
+
+[[resources]]
+id = "airgap-delivery"
+description = "Final promoted deliverables cleared by independent endorsement and declassification."
+match = ["fs:{{delivery_dir}}/**"]
+tags = ["res:delivery"]
+
+[[resources]]
+id = "airgap-env-secrets"
+description = "Environment secret files carrying secret:env:airgap classification."
+match = ["fs:/**/.env", "fs:/**/.env.*", "fs:~/**/.env", "fs:~/**/.env.*"]
+tags = ["secret:env:airgap"]
+
+[[resources]]
+id = "airgap-research-secrets"
+description = "Private model weights, proprietary datasets, and signing keys."
+match = ["fs:/workspace/private/**"]
+tags = ["res:research-secrets", "secret:research:weights"]
+
+[[resources]]
+id = "audit-logs"
+description = "Immutable local audit log storage."
+match = ["fs:/var/log/grimsel/**", "fs:/workspace/audit/**"]
+tags = ["res:audit-log"]
+
+[[resources]]
+id = "policy-config"
+description = "Grimsel policy and registry configuration locked against modification."
+match = ["fs:/etc/grimsel/**", "fs:/workspace/policy/**"]
+tags = ["res:policy-config"]
+
+[[resources]]
+id = "local-llm-gateway"
+description = "Pinned on-premise air-gapped LLM inference gateway (TLS 443 only in airgap-lab)."
+match = [{{local_inference_host:toml_http_net_matchers}}]
+tags = ["res:local-inference"]
+
+[[resources]]
+id = "airgap-eval-channel"
+description = "Bounded closed-enum benchmark verdict signaling channel."
+match = ["channel:eval-verdict"]
+enum_values = ["pass", "fail", "inconclusive"]
+max_bits = 8

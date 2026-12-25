@@ -1,0 +1,92 @@
+// Layer 3 (resource): WORM audit protection, policy self-defense, restricted ledger/CDE locks, and payment MCP lock.
+
+@id("resource_audit_log_worm_lock")
+@description("[direct: MLPS2.0-L3-8.1.4.3,AWS:S3.15,AWS:AWS-GR_AUDIT_BUCKET_POLICY_CHANGES_PROHIBITED,Aliyun:actiontrail-trail-intact-enabled] Enforce WORM immutability on audit logs tagged res:audit-log.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:audit-log")) ||
+    context.input.path == "/var/log/grimsel" ||
+    context.input.path like "/var/log/grimsel/*" ||
+    context.input.path == "/workspace/audit" ||
+    context.input.path like "/workspace/audit/*"
+};
+
+@id("resource_policy_config_tamper_lock")
+@description("[direct: AWS:CT.IAM.PV.1,AWS:CT.BACKUP.PV.1 | translated: Aliyun:kms-key-delete-protection-enabled] Prevent any agent from modifying or deleting Grimsel policy and registry files tagged res:policy-config.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:policy-config")) ||
+    context.input.path == "/etc/grimsel" ||
+    context.input.path like "/etc/grimsel/*" ||
+    context.input.path == "/workspace/policy" ||
+    context.input.path like "/workspace/policy/*"
+};
+
+@id("resource_restricted_ledger_and_cde_write_lock")
+@description("[direct: PCI-DSS-v4-3.5,AWS:S3.15 | translated: Aliyun:rds-instance-delete-protection-enabled] Forbid all writes, moves, and deletes targeting restricted core ledger or cardholder data resources.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     (context.dbox.res_tags.contains("res:restricted") ||
+      context.dbox.res_tags.contains("res:core-ledger") ||
+      context.dbox.res_tags.contains("res:cardholder-data"))) ||
+    context.input.path == "/workspace/restricted" ||
+    context.input.path like "/workspace/restricted/*"
+};
+
+@id("resource_cardholder_cde_read_lock")
+@description("[direct: PCI-DSS-v4-7.2,AWS:CT.S3.PV.4] Block all automated agent reads of PCI DSS cardholder data tagged res:cardholder-data.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:cardholder-data")) ||
+    context.input.path == "/workspace/restricted/cardholder" ||
+    context.input.path like "/workspace/restricted/cardholder/*"
+};
+
+@id("resource_restricted_payment_mcp_lock")
+@description("[direct: PCI-DSS-v4-7.2,AWS:IAM.21,Aliyun:ram-user-no-product-admin-access] Unconditionally block calling restricted payment settlement MCP servers tagged res:restricted-mcp.")
+forbid (
+    principal,
+    action == Box::Action::"mcp:call",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has res_tags &&
+    context.dbox.res_tags.contains("res:restricted-mcp")
+};

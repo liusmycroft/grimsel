@@ -1,0 +1,65 @@
+# dbox-redactor configuration for multi-agent-enterprise (BU-A: {{bu_workspaces[0]}})
+# Single-workspace daemon dedicated to {{bu_workspaces[0]}}; inspects /workspace/outbox/{{bu_workspaces[0]}} read-only
+# and blocks cloud AKs, JSON/KV delegation secrets, payment card PANs, PRC IDs, and IBANs
+# before declassifying secret:env / secret:bu_a.
+
+[server]
+url = "http://127.0.0.1:8080"
+agent_id = "bu-a-redactor"
+workspace = "{{bu_workspaces[0]}}"
+agent_key_env = "GRIMSEL_BU_A_REDACTOR_KEY"
+cursor_file = "/var/lib/grimsel/bu-a-redactor-cursor.json"
+poll_interval_secs = 10
+reconnect_backoff_ms = 1000
+
+[watch]
+path_mappings = [
+  { sandbox_prefix = "/workspace/outbox/{{bu_workspaces[0]}}", host_dir = "/mnt/{{bu_workspaces[0]}}-outbox-ro" },
+]
+include_globs = ["/workspace/outbox/{{bu_workspaces[0]}}/**"]
+exclude_globs = ["/workspace/outbox/{{bu_workspaces[0]}}/**/*.tmp", "/workspace/outbox/{{bu_workspaces[0]}}/**/*.part"]
+max_file_bytes = 2097152
+reject_binary = true
+
+[review]
+allowed_conf_classes = ["secret:env", "secret:bu_a"]
+allow_untrusted_integ = false
+
+[filters]
+builtin_presets = ["secrets-default"]
+
+[[filters.regex]]
+id = "deny_aliyun_access_key"
+mode = "deny"
+pattern = '\bLTAI[0-9A-Za-z]{12,24}\b'
+message = "detected Aliyun AccessKey ID"
+
+[[filters.regex]]
+id = "deny_aws_access_key"
+mode = "deny"
+pattern = '\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'
+message = "detected AWS AccessKey or temporary STS key ID"
+
+[[filters.regex]]
+id = "deny_corp_delegation_or_sso_token"
+mode = "deny"
+pattern = '''(?i)(?:delegation_key|sso_client_secret|bu_internal_token|corp_signing_key)["']?\s*[:=]\s*["']?[^\s"',}]+'''
+message = "detected corporate delegation key or internal SSO secret"
+
+[[filters.regex]]
+id = "deny_bank_card_pan"
+mode = "deny"
+pattern = '(?:^|[^0-9A-Za-z_.])(?:62\d{2}(?:[ -]?\d{4}){3}(?:[ -]?\d{1,3})?|4\d{3}(?:[ -]?\d{4}){3}|5[1-5]\d{2}(?:[ -]?\d{4}){3})(?:$|[^0-9A-Za-z_])'
+message = "detected payment card PAN (UnionPay/Visa/Mastercard)"
+
+[[filters.regex]]
+id = "deny_china_resident_id"
+mode = "deny"
+pattern = '\b[1-9]\d{5}(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}[0-9Xx]\b'
+message = "detected PRC 18-digit resident identity number"
+
+[[filters.regex]]
+id = "deny_iban_account"
+mode = "deny"
+pattern = '(?:^|[^0-9A-Za-z_])(?:NO\d{2} \d{4} \d{4} \d{3}|NO(?:0[2-9]|1[0-8]|2[1-9]|[3-9]\d)\d{11}|NO20[013-9]\d\d{9}|BE\d{2}(?: ?\d{4}){3}|(?:DK|FI|FO|GL)\d{2}(?: ?\d{4}){3} ?\d{2}|NL\d{2} ?[A-Z]{4}(?: ?\d{4}){2} ?\d{2}|SI\d{2}(?: ?\d{4}){3} ?\d{3}|(?:AT|EE|LT|BA|ME|RS)\d{2}(?: ?\d{4}){4}|LU\d{2} ?\d{3}[A-Z0-9](?: ?[A-Z0-9]{4}){3}|(?:CH|LI)\d{2} ?\d{4} ?\d[A-Z0-9]{3}(?: ?[A-Z0-9]{4}){2} ?[A-Z0-9]|HR\d{2}(?: ?\d{4}){4} ?\d|LV\d{2} ?[A-Z]{4}(?: ?[A-Z0-9]{4}){3} ?[A-Z0-9]|DE\d{2}(?: ?\d{4}){4} ?\d{2}|(?:GB|IE)\d{2} ?[A-Z]{4}(?: ?\d{4}){3} ?\d{2}|BG\d{2} ?[A-Z]{4} ?\d{4} ?\d{2}[A-Z0-9]{2} ?[A-Z0-9]{4} ?[A-Z0-9]{2}|(?:AE|IL)\d{2}(?: ?\d{4}){4} ?\d{3}|GI\d{2} ?[A-Z]{4}(?: ?[A-Z0-9]{4}){3} ?[A-Z0-9]{3}|(?:ES|SE|CZ|SK|AD|RO|SA|MD|TN)\d{2}(?: ?[A-Z0-9]{4}){5}|PT\d{2}(?: ?\d{4}){5} ?\d|(?:IS|TR)\d{2}(?: ?[A-Z0-9]{4}){5} ?[A-Z0-9]{2}|(?:FR|MC)\d{2}(?: ?\d{4}){2} ?\d{2}[A-Z0-9]{2}(?: ?[A-Z0-9]{4}){2} ?[A-Z0-9]{3}|(?:IT|SM)\d{2} ?[A-Z]\d{3} ?\d{4} ?\d{2}[A-Z0-9]{2}(?: ?[A-Z0-9]{4}){2} ?[A-Z0-9]{3}|GR\d{2} ?\d{4} ?\d{3}[A-Z0-9](?: ?[A-Z0-9]{4}){3} ?[A-Z0-9]{3}|(?:PL|HU|AL|AZ|BY|CY|DO|GT)\d{2}(?: ?[A-Z0-9]{4}){6}|(?:BR|QA|UA)\d{2}(?: ?[A-Z0-9]{4}){6} ?[A-Z0-9]|(?:KW|JO)\d{2} ?[A-Z]{4}(?: ?[A-Z0-9]{4}){5} ?[A-Z0-9]{2}|MT\d{2} ?[A-Z]{4}(?: ?[A-Z0-9]{4}){5} ?[A-Z0-9]{3})(?:$|[^0-9A-Za-z_])'
+message = "detected IBAN financial account identifier"

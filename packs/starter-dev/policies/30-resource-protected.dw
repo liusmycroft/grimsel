@@ -1,0 +1,44 @@
+// Layer 3 (resource): Tag-driven asset protection rules.
+
+@id("resource_protect_git_history_delete")
+@description("[direct: AWS:BACKUP_RECOVERY_POINT_MANUAL_DELETION_DISABLED | translated: Aliyun:oss-bucket-versioning-enabled] Forbid deleting or moving repository git history tagged res:git-history.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:delete",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:git-history")) ||
+    context.input.path == "{{workspace_root}}/.git" ||
+    context.input.path like "{{workspace_root}}/.git/*" ||
+    context.input.path == "~/proj/.git" ||
+    context.input.path like "~/proj/.git/*"
+};
+
+@id("resource_protect_ci_workflows")
+@description("[direct: AWS:ECR.2,AWS:CODEBUILD_PROJECT_SOURCE_REPO_URL_CHECK | translated: Aliyun:ecs-instance-deletion-protection-enabled] Forbid modifying, moving, or deleting CI workflow files and directories tagged res:ci-config.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:delete",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:ci-config")) ||
+    context.input.path == "{{workspace_root}}/.github" ||
+    context.input.path == "{{workspace_root}}/.github/workflows" ||
+    context.input.path like "{{workspace_root}}/.github/workflows/*" ||
+    context.input.path == "~/proj/.github" ||
+    context.input.path == "~/proj/.github/workflows" ||
+    context.input.path like "~/proj/.github/workflows/*"
+};

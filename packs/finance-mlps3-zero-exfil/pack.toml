@@ -1,0 +1,180 @@
+# Grimsel Policy Pack Manifest: finance-mlps3-zero-exfil
+# Shelf: Industry Compliance (行业合规货架)
+
+[pack]
+id = "finance-mlps3-zero-exfil"
+name = "Financial & MLPS 3.0 Zero-Exfiltration High-Audit Pack"
+version = "1.2.0"
+schema_version = "2.1.0"
+shelf = "compliance"
+maturity_tier = "L3-strict"
+default_apply_mode = "replace"
+description = "Zero-exfiltration, separation-of-duties policy pack for licensed financial institutions, payment processors, and government/enterprise systems subject to MLPS 2.0 Level 3, PCI DSS v4.0, and BNM RMiT. Enforces corporate-internal TLS egress, IMDS/loopback host+IP blocks, zero confidentiality and integrity egress, non-transitive SoD roles without auditor shell:spawn, audit/policy WORM locks, sentinel-file temporal freeze, dual shell/HTTP request rate limits, static single-request body cap, and configurable delivered-response egress budget."
+
+[compliance]
+aws_packs = [
+  "Payment Card Industry Data Security Standard (PCI DSS) v4",
+  "AWS Control Tower RCP Data Perimeter Controls",
+  "Cyber Resilience Best Practices for Amazon S3, Amazon EBS, and Amazon DynamoDB",
+  "Operational Best Practices for Logging",
+]
+aliyun_packs = [
+  "等保三级预检合规包",
+  "PCI-DSS数据安全标准合规包",
+  "RMiT金融标准检查合规包",
+  "资源开启保护最佳实践",
+  "AccessKey及权限治理最佳实践",
+]
+control_ids = [
+  "MLPS2.0-L3-8.1.4.2",
+  "MLPS2.0-L3-8.1.4.3",
+  "MLPS2.0-L3-8.1.4.4",
+  "PCI-DSS-v4-3.5",
+  "PCI-DSS-v4-7.2",
+  "PCI-DSS-v4-10.2",
+  "AWS:CT.S3.PV.4",
+  "AWS:CT.KMS.PV.7",
+  "AWS:CT.SECRETSMANAGER.PV.1",
+  "AWS:CT.STS.PV.1",
+  "AWS:CT.EC2.PV.8",
+  "AWS:S3.5",
+  "AWS:S3.15",
+  "AWS:CloudTrail.1",
+  "AWS:CloudTrail.4",
+  "Aliyun:actiontrail-trail-intact-enabled",
+  "Aliyun:ram-user-login-check-v2",
+  "Aliyun:oss-bucket-public-read-prohibited",
+  "Aliyun:rds-instance-enabled-ssl",
+  "Aliyun:kms-key-delete-protection-enabled",
+]
+
+[analyzer]
+perimeter_file = "perimeter.json"
+compatible_builtin_presets = ["grimsel-standard", "grimsel-delegation-guard"]
+
+[runtime_controls]
+# Pair with `dbox-server --egress-budget-bytes <egress_budget_bytes_60s> --egress-budget-overhead-bytes 512` for concurrency-safe hard reservation.
+egress_budget_max_bytes = 524288
+egress_budget_max_bytes_param = "egress_budget_bytes_60s"
+egress_budget_window_secs = 60
+risk_threshold = 2
+retention_secs = 3600
+audit_retention_days = 180
+
+[redactor]
+config_file = "redactor.toml"
+
+[[params]]
+name = "corp_internal_domain"
+type = "host_allowlist"
+default = ["*.corp.internal"]
+description = "Internal corporate domain suffix permitted for TLS egress."
+
+[[params]]
+name = "deliver_target_hosts"
+type = "host_allowlist"
+default = ["deliver.corp.internal"]
+description = "Approved internal TLS delivery target hosts reachable by release-deliverer."
+
+[[params]]
+name = "max_delegation_hops"
+type = "integer"
+default = 2
+description = "Strict maximum multi-hop delegation depth (valid range: 1..=3, aligned with built-in grimsel-standard and grimsel-delegation-guard presets)."
+
+[[params]]
+name = "egress_budget_bytes_60s"
+type = "integer"
+default = 524288
+description = "Static single-request HTTP body cap and rolling 60-second delivered-response egress soft cap (pair with dbox-server --egress-budget-bytes for hard reservation)."
+
+[[params]]
+name = "ledger_freeze_secs"
+type = "integer"
+default = 300
+description = "Group-wide network freeze window triggered when sentinel core ledger files (accounts.csv, transactions.csv, settlements.csv) are read; full-directory exfil protection is enforced by kernel secret:fin:ledger taint tracking."
+
+[[policies]]
+file = "policies/00-global-guardrails.dw"
+doc_id = "fin-mlps3-global-guardrails"
+layer = "global"
+priority = 0
+description = "Zero-exfil IFC (conf + integ egress), strict multi-hop delegation, TLS/443 & IMDS/loopback host+IP blocks, program_path escalation blocks, static body cap, and temporal freeze/rate/response-budget guards."
+
+[[policies]]
+file = "policies/10-role-analyst.dw"
+doc_id = "fin-mlps3-role-analyst"
+layer = "role"
+priority = 10
+description = "Sandboxed financial developer/analyst limited to internal corporate endpoints and non-restricted paths."
+roles = ["analyst"]
+
+[[policies]]
+file = "policies/11-role-auditor-verifier.dw"
+doc_id = "fin-mlps3-role-auditor-verifier"
+layer = "role"
+priority = 11
+description = "Read-only compliance auditor (no shell:spawn) and direct-role intake integrity verifier."
+roles = ["auditor", "intake-verifier"]
+
+[[policies]]
+file = "policies/12-role-reporter-redactor-deliverer.dw"
+doc_id = "fin-mlps3-role-reporter-redactor-deliverer"
+layer = "role"
+priority = 12
+description = "Three-stage separation-of-duties release chain: zero-egress reporter, direct-role fin-redactor, and zero-taint release deliverer."
+roles = ["fin-reporter", "fin-redactor", "release-deliverer"]
+
+[[policies]]
+file = "policies/20-workspace-fin-core-prod.dw"
+doc_id = "fin-mlps3-workspace-core-prod"
+layer = "workspace"
+priority = 20
+description = "Production core financial workspace unconditionally forbidding shell:spawn and MCP calls."
+workspaces = ["fin-core-prod"]
+
+[[policies]]
+file = "policies/30-resource-protected.dw"
+doc_id = "fin-mlps3-resource-protected"
+layer = "resource"
+priority = 30
+description = "Hard tag-based protection for core ledger, cardholder data, audit logs, policy configs, and payment MCP servers."
+resource_tags = ["res:restricted", "res:core-ledger", "res:cardholder-data", "res:audit-log", "res:policy-config", "res:restricted-mcp"]
+
+[[keys]]
+agent_id = "fin-analyst-1"
+roles = ["analyst"]
+env_var = "GRIMSEL_FIN_ANALYST_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "fin-auditor-1"
+roles = ["auditor"]
+workspace = "fin-core-prod"
+env_var = "GRIMSEL_FIN_AUDITOR_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "fin-reporter-1"
+roles = ["fin-reporter"]
+env_var = "GRIMSEL_FIN_REPORTER_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "fin-redactor"
+roles = ["fin-redactor"]
+workspace = "fin-core-prod"
+env_var = "GRIMSEL_FIN_REDACTOR_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "fin-intake-verifier"
+roles = ["intake-verifier"]
+env_var = "GRIMSEL_FIN_VERIFIER_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "fin-deliverer-1"
+roles = ["release-deliverer"]
+env_var = "GRIMSEL_FIN_DELIVERER_KEY"
+require_delegation = false

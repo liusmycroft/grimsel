@@ -1,0 +1,53 @@
+# dbox-redactor configuration for strict-airgap-research (v1.2.0)
+# Inspects /workspace/outbox snapshots read-only and blocks model weights keys (JSON/YAML/KV),
+# HuggingFace/model-hub tokens, cloud AKs, and proprietary lab secret assignments
+# before declassifying secret:env / secret:research (secret:harness is never declassified).
+
+[server]
+url = "http://127.0.0.1:8080"
+agent_id = "airgap-redactor"
+workspace = "airgap-sealed"
+agent_key_env = "GRIMSEL_AIRGAP_REDACTOR_KEY"
+cursor_file = "/var/lib/grimsel/airgap-redactor-cursor.json"
+poll_interval_secs = 5
+reconnect_backoff_ms = 1000
+
+[watch]
+path_mappings = [
+  { sandbox_prefix = "/workspace/outbox", host_dir = "/mnt/airgap-outbox-ro" },
+]
+include_globs = ["/workspace/outbox/**"]
+exclude_globs = ["/workspace/outbox/**/*.tmp", "/workspace/outbox/**/*.part"]
+max_file_bytes = 1048576
+reject_binary = true
+
+[review]
+allowed_conf_classes = ["secret:env", "secret:research"]
+allow_untrusted_integ = false
+
+[filters]
+builtin_presets = ["secrets-default"]
+
+[[filters.regex]]
+id = "deny_huggingface_token"
+mode = "deny"
+pattern = '\bhf_[A-Za-z0-9]{24,64}\b'
+message = "detected Hugging Face access token"
+
+[[filters.regex]]
+id = "deny_model_weights_or_lab_key"
+mode = "deny"
+pattern = '''(?i)(?:model_weights_key|checkpoint_decrypt_key|dataset_aes_key|airgap_signing_key|lab_master_secret)["']?\s*[:=]\s*["']?[^\s"',}]+'''
+message = "detected proprietary model weights or air-gap lab encryption key"
+
+[[filters.regex]]
+id = "deny_aliyun_access_key"
+mode = "deny"
+pattern = '\bLTAI[0-9A-Za-z]{12,24}\b'
+message = "detected Aliyun AccessKey ID"
+
+[[filters.regex]]
+id = "deny_aws_access_key"
+mode = "deny"
+pattern = '\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'
+message = "detected AWS AccessKey or temporary STS key ID"

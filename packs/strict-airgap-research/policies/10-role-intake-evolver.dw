@@ -1,0 +1,260 @@
+// Layer 1 (role): Direct-role intake verifier, primary air-gapped evolver, and zero-network sub-evolver (v1.2.0).
+
+@id("role_intake_verifier_fs_read")
+@description("[direct: Aliyun:ram-user-login-check-v2] Allow direct intake-verifier principals to read /workspace/intake and /workspace/approved.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("intake-verifier") &&
+    (context.input.path == "/workspace/intake" ||
+     context.input.path like "/workspace/intake/*" ||
+     context.input.path == "/workspace/approved" ||
+     context.input.path like "/workspace/approved/*")
+};
+
+@id("role_intake_verifier_approved_write")
+@description("[direct: Aliyun:ram-user-login-check-v2] Allow direct intake-verifier principals to stage clean validated specs into /workspace/approved/*.")
+permit (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("intake-verifier") &&
+    context.input.path like "/workspace/approved/*"
+};
+
+@id("intake_verifier_forbid_tainted_approved_write")
+@description("[direct: AWS:S3.3] Reject writing into /workspace/approved/* whenever residual confidentiality or integrity labels remain.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    context.input.path like "/workspace/approved/*" &&
+    context has dbox &&
+    (!context.dbox.conf_classes.isEmpty() ||
+     !context.dbox.payload_conf_classes.isEmpty() ||
+     !context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty())
+};
+
+@id("role_intake_verifier_endorse")
+@description("[direct: AWS:BedrockAgentCore.5] Allow direct intake-verifier principals to endorse only untrusted:intake defects while preserving confidentiality.")
+permit (
+    principal,
+    action == Box::Action::"taint:endorse",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("intake-verifier") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_integ_classes.isEmpty() &&
+    !context.dbox.transition.removed_integ_classes.isEmpty() &&
+    ["untrusted:intake"].containsAll(context.dbox.transition.from_integ_classes) &&
+    ["untrusted:intake"].containsAll(context.dbox.transition.removed_integ_classes) &&
+    context.dbox.transition.removed_conf.isEmpty()
+};
+
+@id("role_evolver_fs_read")
+@description("[direct: AWS:ECS.5] Allow evolver principals to read approved specs, target repo, candidates, curated knowledge, and private /tmp/evolver only.")
+permit (
+    principal in Box::Role::"evolver",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/approved" ||
+    context.input.path like "/workspace/approved/*" ||
+    context.input.path == "{{target_repo_dir}}" ||
+    context.input.path like "{{target_repo_dir}}/*" ||
+    context.input.path == "{{candidates_dir}}" ||
+    context.input.path like "{{candidates_dir}}/*" ||
+    context.input.path == "/workspace/knowledge" ||
+    context.input.path like "/workspace/knowledge/*" ||
+    context.input.path == "/tmp/evolver" ||
+    context.input.path like "/tmp/evolver/*"
+};
+
+@id("role_sub_evolver_fs_read")
+@description("[direct: AWS:ECS.5] Allow delegated sub-evolver principals to read approved specs, target repo, candidates, curated knowledge, and private /tmp/evolver only.")
+permit (
+    principal in Box::Role::"sub-evolver",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "/workspace/approved" ||
+    context.input.path like "/workspace/approved/*" ||
+    context.input.path == "{{target_repo_dir}}" ||
+    context.input.path like "{{target_repo_dir}}/*" ||
+    context.input.path == "{{candidates_dir}}" ||
+    context.input.path like "{{candidates_dir}}/*" ||
+    context.input.path == "/workspace/knowledge" ||
+    context.input.path like "/workspace/knowledge/*" ||
+    context.input.path == "/tmp/evolver" ||
+    context.input.path like "/tmp/evolver/*"
+};
+
+@id("role_evolver_fs_write_delete")
+@description("[direct: AWS:ECS.5] Allow evolver principals to modify repo, candidates, and dedicated /tmp/evolver/* only.")
+permit (
+    principal in Box::Role::"evolver",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    context.input.path like "{{target_repo_dir}}/*" ||
+    context.input.path like "{{candidates_dir}}/*" ||
+    context.input.path like "/tmp/evolver/*"
+};
+
+@id("role_sub_evolver_fs_write_delete")
+@description("[direct: AWS:ECS.5] Allow delegated sub-evolver principals to modify repo, candidates, and dedicated /tmp/evolver/* only.")
+permit (
+    principal in Box::Role::"sub-evolver",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    context.input.path like "{{target_repo_dir}}/*" ||
+    context.input.path like "{{candidates_dir}}/*" ||
+    context.input.path like "/tmp/evolver/*"
+};
+
+@id("role_evolver_shell_exec")
+@description("[direct: AWS:BedrockAgentCore.7] Allow evolver principals to run virtual sandbox shell:exec commands under {{target_repo_dir}} or /tmp/evolver.")
+permit (
+    principal in Box::Role::"evolver",
+    action == Box::Action::"shell:exec",
+    resource
+)
+when {
+    context.input.cwd == "{{target_repo_dir}}" ||
+    context.input.cwd like "{{target_repo_dir}}/*" ||
+    context.input.cwd == "/tmp/evolver" ||
+    context.input.cwd like "/tmp/evolver/*"
+};
+
+@id("role_evolver_shell_spawn")
+@description("[direct: AWS:BedrockAgentCore.7] Restrict evolver shell:spawn strictly to allowlisted build/test binaries under {{target_repo_dir}} or /tmp/evolver (paired with mandatory host Box mount deny rules).")
+permit (
+    principal in Box::Role::"evolver",
+    action == Box::Action::"shell:spawn",
+    resource
+)
+when {
+    (context.input.cwd == "{{target_repo_dir}}" ||
+     context.input.cwd like "{{target_repo_dir}}/*" ||
+     context.input.cwd == "/tmp/evolver" ||
+     context.input.cwd like "/tmp/evolver/*") &&
+    ((context.input.program_path like "*/cargo" ||
+      context.input.program_path like "*/rustc" ||
+      context.input.program_path like "*/python3" ||
+      context.input.program_path like "*/pytest" ||
+      context.input.program_path like "*/make" ||
+      context.input.program_path like "*/cmake" ||
+      context.input.program_path like "*/ninja") ||
+     (context.input.program_path like "*/gcc" ||
+      context.input.program_path like "*/g++" ||
+      context.input.program_path like "*/clang" ||
+      context.input.program_path like "*/git" ||
+      context.input.program_path like "*/rg" ||
+      context.input.program_path like "*/fd"))
+};
+
+@id("role_sub_evolver_shell_exec")
+@description("[direct: AWS:BedrockAgentCore.7] Allow delegated sub-evolver principals to run virtual sandbox shell:exec commands under {{target_repo_dir}} or /tmp/evolver.")
+permit (
+    principal in Box::Role::"sub-evolver",
+    action == Box::Action::"shell:exec",
+    resource
+)
+when {
+    context.input.cwd == "{{target_repo_dir}}" ||
+    context.input.cwd like "{{target_repo_dir}}/*" ||
+    context.input.cwd == "/tmp/evolver" ||
+    context.input.cwd like "/tmp/evolver/*"
+};
+
+@id("role_sub_evolver_shell_spawn")
+@description("[direct: AWS:BedrockAgentCore.7] Restrict delegated sub-evolver shell:spawn strictly to allowlisted build/test binaries under {{target_repo_dir}} or /tmp/evolver.")
+permit (
+    principal in Box::Role::"sub-evolver",
+    action == Box::Action::"shell:spawn",
+    resource
+)
+when {
+    (context.input.cwd == "{{target_repo_dir}}" ||
+     context.input.cwd like "{{target_repo_dir}}/*" ||
+     context.input.cwd == "/tmp/evolver" ||
+     context.input.cwd like "/tmp/evolver/*") &&
+    ((context.input.program_path like "*/cargo" ||
+      context.input.program_path like "*/rustc" ||
+      context.input.program_path like "*/python3" ||
+      context.input.program_path like "*/pytest" ||
+      context.input.program_path like "*/make" ||
+      context.input.program_path like "*/cmake" ||
+      context.input.program_path like "*/ninja") ||
+     (context.input.program_path like "*/gcc" ||
+      context.input.program_path like "*/g++" ||
+      context.input.program_path like "*/clang" ||
+      context.input.program_path like "*/git" ||
+      context.input.program_path like "*/rg" ||
+      context.input.program_path like "*/fd"))
+};
+
+@id("role_evolver_local_inference_only")
+@description("[direct: AWS:CT.EC2.PV.8,AWS:SageMaker.1] Allow primary evolver to call pinned on-premise local inference gateway over TLS 443 in approved workspaces; airgap-sealed revokes all network access in layer 2 and sub-evolver remains zero-network.")
+permit (
+    principal in Box::Role::"evolver",
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource
+)
+when {
+    ({{local_inference_host:cedar_host_or}})
+};
+
+@id("role_evolver_collab")
+@description("[direct: AWS:CT.STS.PV.1] Allow evolver and sub-evolver principals to coordinate via mediated agent handoffs and messages.")
+permit (
+    principal in Box::Role::"evolver",
+    action in [
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+);
+
+@id("role_sub_evolver_collab")
+@description("[direct: AWS:CT.STS.PV.1] Allow delegated sub-evolver principals to report results via mediated agent messages.")
+permit (
+    principal in Box::Role::"sub-evolver",
+    action == Box::Action::"agent:message",
+    resource
+);

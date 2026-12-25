@@ -15,8 +15,9 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use dbox_proto::{
     AdvanceEpochRequest, AdvanceEpochResponse, AgentRegistryEntry, AgentRolesResponse, AgentsQuery,
-    AgentsResponse, ApiError, AuditDecisionsQuery, AuditDecisionsResponse, AuditStreamQuery,
-    CloseTaskRequest, CloseTaskResponse, CompletionsQuery, CompletionsResponse,
+    AgentsResponse, ApiError, ApplyBundleRequest, ApplyBundleResponse, AuditDecisionsQuery,
+    AuditDecisionsResponse, AuditStreamQuery, CloseTaskRequest, CloseTaskResponse,
+    CompletionsQuery, CompletionsResponse,
     CompletionsStreamQuery, CreateKeyRequest, CreateKeyResponse, CreateTokenRequest,
     CreateTokenResponse, DecideRequest, DecideResponse, DecisionKind, DeclassifyRequest,
     DeclassifyResponse, DeleteGroupScopedSetsResponse, DeleteMcpSchemaResponse,
@@ -378,6 +379,10 @@ pub fn build_router_with_options(
                 .layer(DefaultBodyLimit::max(POLICY_BODY_LIMIT)),
         )
         .route("/v1/verification/bundle", get(verification_bundle_handler))
+        .route(
+            "/v1/bundles/apply",
+            post(apply_bundle_handler).layer(DefaultBodyLimit::max(POLICY_BODY_LIMIT)),
+        )
         .route(
             "/v1/registry",
             get(get_registry_handler)
@@ -1765,6 +1770,23 @@ async fn verification_bundle_handler(
 ) -> Result<Json<VerificationBundleResponse>, HttpError> {
     let service = Arc::clone(&state.service);
     let resp = run_blocking(move || Ok(service.verification_bundle())).await?;
+    Ok(Json(resp))
+}
+
+async fn apply_bundle_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    payload: Result<Json<ApplyBundleRequest>, JsonRejection>,
+) -> Result<Json<ApplyBundleResponse>, HttpError> {
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::INVALID_EVENT_PAYLOAD,
+            "bundle apply request",
+        )
+    })?;
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || service.apply_bundle(req)).await?;
     Ok(Json(resp))
 }
 
@@ -6847,5 +6869,771 @@ namespace orders_mcp {
         );
 
         handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bundles_apply_http_replace_merge_rollback_cas_auth_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("http-bundles-apply.redb");
+        let service = Arc::new(
+            PdpService::open(PdpConfig {
+                db_path: Some(db_path.clone()),
+                initial_policy: Some(ALLOW_READ_POLICY.to_string()),
+                override_policy: false,
+                retention: RetentionConfig::default(),
+                egress_budget: None,
+            })
+            .expect("open persistent HTTP test PDP"),
+        );
+
+        let admin_secret = test_admin_key("bundle-admin-1");
+        let agent_secret = test_agent_key("bundle-agent-1");
+        let auth = AuthConfig {
+            admin_token: Some(admin_secret.clone()),
+            scoped_tokens: vec![ScopedToken {
+                token: agent_secret.clone(),
+                agent_id: "coder-1".to_string(),
+                group_id: "ws-prod".to_string(),
+            }],
+        };
+        let (addr, handle) = spawn_router(build_router_with_auth(Arc::clone(&service), auth)).await;
+
+        let adm_bearer = test_bearer(&admin_secret);
+        let agt_bearer = test_bearer(&agent_secret);
+        let bad_bearer = test_bearer("wrong-admin-secret");
+        let adm_hdrs = [("Authorization", adm_bearer.as_str())];
+        let adm_json_hdrs = [
+            ("Authorization", adm_bearer.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        let agt_json_hdrs = [
+            ("Authorization", agt_bearer.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        let bad_json_hdrs = [
+            ("Authorization", bad_bearer.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+
+        let reg_v1 = r#"
+[roles]
+readonly = []
+coder = ["readonly"]
+reviewer = ["readonly"]
+
+[[agents]]
+id = "coder-1"
+roles = ["coder"]
+
+[[agents]]
+id = "reviewer-1"
+roles = ["reviewer"]
+
+[[resources]]
+id = "prod-secrets"
+match = ["fs:/workspace/.env", "fs:/workspace/secrets/**"]
+tags = ["res:prod-secrets"]
+"#;
+        let replace_payload = serde_json::json!({
+            "mode": "replace",
+            "registry_toml": reg_v1,
+            "documents": [
+                {
+                    "doc_id": "30-res-secrets",
+                    "layer": "resource",
+                    "priority": 10,
+                    "enabled": true,
+                    "description": "deny prod secrets",
+                    "bindings": { "resource_tags": ["res:prod-secrets"] },
+                    "source": "@id(\"deny_prod_secrets\") forbid(principal, action == Box::Action::\"fs:read\", resource) when { context has dbox && context.dbox has res_tags && context.dbox.res_tags.contains(\"res:prod-secrets\") };"
+                },
+                {
+                    "doc_id": "00-global-base",
+                    "layer": "global",
+                    "priority": 0,
+                    "bindings": { "roles": ["readonly"] },
+                    "source": "@id(\"readonly_read\") permit(principal in Box::Role::\"readonly\", action == Box::Action::\"fs:read\", resource);"
+                },
+                {
+                    "doc_id": "10-role-coder",
+                    "layer": "role",
+                    "priority": 5,
+                    "bindings": { "roles": ["coder"] },
+                    "source": "@id(\"coder_shell\") permit(principal in Box::Role::\"coder\", action == Box::Action::\"shell:exec\", resource);"
+                }
+            ],
+            "expected_generation": 0,
+            "author": "ci-bot",
+            "comment": "apply initial bundle"
+        });
+        let replace_bytes = serde_json::to_vec(&replace_payload).unwrap();
+
+        // 1. Auth enforcement: missing Bearer -> 401, wrong token -> 403, Agent Key -> 403.
+        let (st_unauth, body_unauth) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &[("Content-Type", "application/json")],
+            &replace_bytes,
+        )
+        .await;
+        assert_eq!(st_unauth, 401);
+        assert_eq!(body_unauth["error"]["code"], ERR_UNAUTHORIZED);
+
+        let (st_bad_tok, body_bad_tok) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &bad_json_hdrs,
+            &replace_bytes,
+        )
+        .await;
+        assert_eq!(st_bad_tok, 403);
+        assert_eq!(body_bad_tok["error"]["code"], ERR_FORBIDDEN);
+
+        let (st_agent_tok, body_agent_tok) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &agt_json_hdrs,
+            &replace_bytes,
+        )
+        .await;
+        assert_eq!(st_agent_tok, 403);
+        assert_eq!(body_agent_tok["error"]["code"], ERR_FORBIDDEN);
+
+        // Wrong Content-Type -> 415; oversized body -> 413.
+        let (st_ct, body_ct) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &[
+                ("Authorization", adm_bearer.as_str()),
+                ("Content-Type", "text/plain"),
+            ],
+            &replace_bytes,
+        )
+        .await;
+        assert_eq!(st_ct, 415);
+        assert_eq!(body_ct["error"]["code"], ERR_UNSUPPORTED_MEDIA_TYPE);
+
+        let oversized = format!(
+            "{{\"mode\":\"replace\",\"registry_toml\":\"{}\",\"documents\":[]}}",
+            "a".repeat(POLICY_BODY_LIMIT + 64)
+        );
+        let (st_big, body_big) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &adm_json_hdrs,
+            oversized.as_bytes(),
+        )
+        .await;
+        assert_eq!(st_big, 413);
+        assert_eq!(body_big["error"]["code"], ERR_PAYLOAD_TOO_LARGE);
+
+        // 2. Replace mode atomic commit: generation jumps 0 -> 1 in a single transaction.
+        let (st_rep, rep_val) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &adm_json_hdrs,
+            &replace_bytes,
+        )
+        .await;
+        assert_eq!(st_rep, 200, "replace bundle failed: {rep_val}");
+        let rep_resp: ApplyBundleResponse = serde_json::from_value(rep_val).unwrap();
+        assert_eq!(rep_resp.generation, 1);
+        assert_eq!(rep_resp.document_count, 3);
+        assert!(!rep_resp.model_hash.is_empty());
+        assert!(!rep_resp.policy_hash.is_empty());
+        assert!(!rep_resp.registry_hash.is_empty());
+        assert!(rep_resp.warnings.is_empty(), "warnings: {:?}", rep_resp.warnings);
+
+        // `/v1/verification/bundle` matches returned hashes and document count immediately.
+        let (st_vb, vb_v1) =
+            send_http(addr, "GET", "/v1/verification/bundle", &adm_hdrs, b"").await;
+        assert_eq!(st_vb, 200);
+        assert_eq!(vb_v1["generation"], 1);
+        assert_eq!(vb_v1["model_hash"], rep_resp.model_hash);
+        assert_eq!(vb_v1["policy_hash"], rep_resp.policy_hash);
+        assert_eq!(vb_v1["registry_hash"], rep_resp.registry_hash);
+        assert_eq!(vb_v1["documents"].as_array().unwrap().len(), 3);
+
+        // `/v1/decide` immediately enforces the new registry + layered policies.
+        let decide_allow_read = serde_json::to_vec(&serde_json::json!({
+            "event": fs_read_event_json("coder-1", "ws-prod", KIND_REQUEST, "http-r1", "/workspace/app.rs")
+        }))
+        .unwrap();
+        let (st_d1, d1_val) = send_http(
+            addr,
+            "POST",
+            "/v1/decide",
+            &adm_json_hdrs,
+            &decide_allow_read,
+        )
+        .await;
+        assert_eq!(st_d1, 200);
+        assert_eq!(d1_val["decision"], "allow");
+        assert_eq!(d1_val["generation"], 1);
+
+        let decide_deny_env = serde_json::to_vec(&serde_json::json!({
+            "event": fs_read_event_json("coder-1", "ws-prod", KIND_REQUEST, "http-r2", "/workspace/.env")
+        }))
+        .unwrap();
+        let (st_d2, d2_val) = send_http(
+            addr,
+            "POST",
+            "/v1/decide",
+            &adm_json_hdrs,
+            &decide_deny_env,
+        )
+        .await;
+        assert_eq!(st_d2, 200);
+        assert_eq!(d2_val["decision"], "deny");
+
+        let decide_coder_shell = serde_json::to_vec(&serde_json::json!({
+            "event": crate::test_helpers::shell_exec_event_json("coder-1", "ws-prod", "http-r3")
+        }))
+        .unwrap();
+        let (st_d3, d3_val) = send_http(
+            addr,
+            "POST",
+            "/v1/decide",
+            &adm_json_hdrs,
+            &decide_coder_shell,
+        )
+        .await;
+        assert_eq!(st_d3, 200);
+        assert_eq!(d3_val["decision"], "allow");
+
+        let decide_reviewer_shell = serde_json::to_vec(&serde_json::json!({
+            "event": crate::test_helpers::shell_exec_event_json("reviewer-1", "ws-prod", "http-r4")
+        }))
+        .unwrap();
+        let (st_d4, d4_val) = send_http(
+            addr,
+            "POST",
+            "/v1/decide",
+            &adm_json_hdrs,
+            &decide_reviewer_shell,
+        )
+        .await;
+        assert_eq!(st_d4, 200);
+        assert_eq!(d4_val["decision"], "deny");
+
+        // 3. Atomic rollback on valid registry + invalid `.dw`, and invalid registry + valid `.dw`.
+        let valid_reg_bad_dw = serde_json::to_vec(&serde_json::json!({
+            "mode": "replace",
+            "registry_toml": "[roles]\nadmin = []\n\n[[agents]]\nid = \"admin-1\"\nroles = [\"admin\"]\n",
+            "documents": [{
+                "doc_id": "00-bad",
+                "layer": "global",
+                "source": "permit (syntax error"
+            }],
+            "expected_generation": 1
+        }))
+        .unwrap();
+        let (st_bad_dw, bad_dw_val) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &adm_json_hdrs,
+            &valid_reg_bad_dw,
+        )
+        .await;
+        assert_eq!(st_bad_dw, 400);
+        assert_eq!(bad_dw_val["error"]["code"], error_code::POLICY_PARSE_ERROR);
+
+        let bad_reg_valid_dw = serde_json::to_vec(&serde_json::json!({
+            "mode": "replace",
+            "registry_toml": "[roles]\nadmin = []\n\n[[agents]]\nid = \"ghost\"\nroles = [\"missing_role\"]\n",
+            "documents": [{
+                "doc_id": "00-good",
+                "layer": "global",
+                "source": "@id(\"ok\") permit(principal, action == Box::Action::\"fs:read\", resource);"
+            }],
+            "expected_generation": 1
+        }))
+        .unwrap();
+        let (st_bad_reg, bad_reg_val) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &adm_json_hdrs,
+            &bad_reg_valid_dw,
+        )
+        .await;
+        assert_eq!(st_bad_reg, 400);
+        assert_eq!(
+            bad_reg_val["error"]["code"],
+            error_code::REGISTRY_VALIDATION_ERROR
+        );
+
+        // Verify zero mutations occurred after both failed attempts.
+        let (st_vb_after_err, vb_after_err) =
+            send_http(addr, "GET", "/v1/verification/bundle", &adm_hdrs, b"").await;
+        assert_eq!(st_vb_after_err, 200);
+        assert_eq!(vb_after_err, vb_v1);
+
+        // 4. Stale expected_generation returns 409 Conflict with zero writes.
+        let stale_cas = serde_json::to_vec(&serde_json::json!({
+            "mode": "merge",
+            "registry_toml": "",
+            "documents": [{
+                "doc_id": "20-ws",
+                "layer": "workspace",
+                "source": "@id(\"ws_read\") permit(principal, action == Box::Action::\"fs:read\", resource);"
+            }],
+            "expected_generation": 0
+        }))
+        .unwrap();
+        let (st_cas, cas_val) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &adm_json_hdrs,
+            &stale_cas,
+        )
+        .await;
+        assert_eq!(st_cas, 409);
+        assert_eq!(
+            cas_val["error"]["code"],
+            error_code::POLICY_GENERATION_CONFLICT
+        );
+
+        // 5. Duplicate doc_id and invalid doc_id return 400 with zero writes.
+        let dup_doc_body = serde_json::to_vec(&serde_json::json!({
+            "mode": "replace",
+            "registry_toml": reg_v1,
+            "documents": [
+                {
+                    "doc_id": "dup-id",
+                    "layer": "global",
+                    "source": "@id(\"a\") permit(principal, action == Box::Action::\"fs:read\", resource);"
+                },
+                {
+                    "doc_id": "dup-id",
+                    "layer": "role",
+                    "source": "@id(\"b\") permit(principal, action == Box::Action::\"fs:read\", resource);"
+                }
+            ],
+            "expected_generation": 1
+        }))
+        .unwrap();
+        let (st_dup, dup_val) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &adm_json_hdrs,
+            &dup_doc_body,
+        )
+        .await;
+        assert_eq!(st_dup, 400);
+        assert_eq!(dup_val["error"]["code"], error_code::INVALID_EVENT_PAYLOAD);
+
+        let bad_id_body = serde_json::to_vec(&serde_json::json!({
+            "mode": "merge",
+            "registry_toml": "",
+            "documents": [{
+                "doc_id": "../bad",
+                "layer": "global",
+                "source": "@id(\"a\") permit(principal, action == Box::Action::\"fs:read\", resource);"
+            }],
+            "expected_generation": 1
+        }))
+        .unwrap();
+        let (st_bad_id, bad_id_val) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &adm_json_hdrs,
+            &bad_id_body,
+        )
+        .await;
+        assert_eq!(st_bad_id, 400);
+        assert_eq!(
+            bad_id_val["error"]["code"],
+            error_code::INVALID_EVENT_PAYLOAD
+        );
+
+        let (st_vb_still_v1, vb_still_v1) =
+            send_http(addr, "GET", "/v1/verification/bundle", &adm_hdrs, b"").await;
+        assert_eq!(st_vb_still_v1, 200);
+        assert_eq!(vb_still_v1, vb_v1);
+
+        // 6. Merge mode: keeps existing `00-global-base`, `30-res-secrets`, `reviewer-1`, `prod-secrets`,
+        // updates `10-role-coder` and `coder-1`, and adds `ops` role, `coder-2`, and `31-res-keys`.
+        let merge_body = serde_json::to_vec(&serde_json::json!({
+            "mode": "merge",
+            "registry_toml": "[roles]\nops = [\"coder\"]\n\n[[agents]]\nid = \"coder-1\"\nroles = [\"ops\"]\n\n[[agents]]\nid = \"coder-2\"\nroles = [\"coder\"]\n\n[[resources]]\nid = \"ssh-keys\"\nmatch = [\"fs:/workspace/.ssh/**\"]\ntags = [\"res:ssh-keys\"]\n",
+            "documents": [
+                {
+                    "doc_id": "10-role-coder",
+                    "layer": "role",
+                    "priority": 5,
+                    "bindings": { "roles": ["coder"] },
+                    "source": "@id(\"coder_shell\") permit(principal in Box::Role::\"coder\", action == Box::Action::\"shell:exec\", resource);"
+                },
+                {
+                    "doc_id": "31-res-keys",
+                    "layer": "resource",
+                    "priority": 20,
+                    "bindings": { "resource_tags": ["res:ssh-keys"] },
+                    "source": "@id(\"deny_ssh_keys\") forbid(principal, action == Box::Action::\"fs:read\", resource) when { context has dbox && context.dbox has res_tags && context.dbox.res_tags.contains(\"res:ssh-keys\") };"
+                }
+            ],
+            "expected_generation": 1,
+            "author": "ops-admin",
+            "comment": "merge ops role and ssh key block"
+        }))
+        .unwrap();
+        let (st_merge, merge_val) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &adm_json_hdrs,
+            &merge_body,
+        )
+        .await;
+        assert_eq!(st_merge, 200, "merge bundle failed: {merge_val}");
+        let merge_resp: ApplyBundleResponse = serde_json::from_value(merge_val).unwrap();
+        assert_eq!(merge_resp.generation, 2);
+        assert_eq!(merge_resp.document_count, 4);
+        assert!(merge_resp.replayed_events >= 1);
+
+        let (st_vb2, vb_v2) =
+            send_http(addr, "GET", "/v1/verification/bundle", &adm_hdrs, b"").await;
+        assert_eq!(st_vb2, 200);
+        assert_eq!(vb_v2["generation"], 2);
+        assert_eq!(vb_v2["model_hash"], merge_resp.model_hash);
+        assert_eq!(vb_v2["policy_hash"], merge_resp.policy_hash);
+        assert_eq!(vb_v2["registry_hash"], merge_resp.registry_hash);
+        assert_eq!(vb_v2["documents"].as_array().unwrap().len(), 4);
+
+        // Merged `coder-2` is allowed shell:exec and denied both existing `.env` and newly added `.ssh/id_ed25519`.
+        let decide_coder2_shell = serde_json::to_vec(&serde_json::json!({
+            "event": crate::test_helpers::shell_exec_event_json("coder-2", "ws-prod", "http-m1")
+        }))
+        .unwrap();
+        let (st_m1, m1_val) = send_http(
+            addr,
+            "POST",
+            "/v1/decide",
+            &adm_json_hdrs,
+            &decide_coder2_shell,
+        )
+        .await;
+        assert_eq!(st_m1, 200);
+        assert_eq!(m1_val["decision"], "allow");
+
+        let decide_coder2_ssh = serde_json::to_vec(&serde_json::json!({
+            "event": fs_read_event_json("coder-2", "ws-prod", KIND_REQUEST, "http-m2", "/workspace/.ssh/id_ed25519")
+        }))
+        .unwrap();
+        let (st_m2, m2_val) = send_http(
+            addr,
+            "POST",
+            "/v1/decide",
+            &adm_json_hdrs,
+            &decide_coder2_ssh,
+        )
+        .await;
+        assert_eq!(st_m2, 200);
+        assert_eq!(m2_val["decision"], "deny");
+
+        // Retained `reviewer-1` still has readonly fs:read access.
+        let decide_reviewer_read = serde_json::to_vec(&serde_json::json!({
+            "event": fs_read_event_json("reviewer-1", "ws-prod", KIND_REQUEST, "http-m3", "/workspace/README.md")
+        }))
+        .unwrap();
+        let (st_m3, m3_val) = send_http(
+            addr,
+            "POST",
+            "/v1/decide",
+            &adm_json_hdrs,
+            &decide_reviewer_read,
+        )
+        .await;
+        assert_eq!(st_m3, 200);
+        assert_eq!(m3_val["decision"], "allow");
+
+        handle.abort();
+        let wait_close = service.debug_storage_close_waiter();
+        drop(service);
+        wait_close();
+
+        // Confirm redb persistence after HTTP router teardown matches generation 2 exactly.
+        let reopened = PdpService::open(PdpConfig {
+            db_path: Some(db_path),
+            ..Default::default()
+        })
+        .expect("reopen persistent PDP after HTTP test");
+        let reopened_bundle = reopened.verification_bundle();
+        assert_eq!(reopened_bundle.generation, 2);
+        assert_eq!(reopened_bundle.model_hash, merge_resp.model_hash);
+        assert_eq!(reopened_bundle.policy_hash, merge_resp.policy_hash);
+        assert_eq!(reopened_bundle.registry_hash, merge_resp.registry_hash);
+        assert_eq!(reopened_bundle.documents.len(), 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bundles_apply_http_whitespace_delete_empty_replace_merge_noop_and_post_merge_413() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("http-bundles-review-fixes.redb");
+        let service = Arc::new(
+            PdpService::open(PdpConfig {
+                db_path: Some(db_path.clone()),
+                initial_policy: Some(ALLOW_READ_POLICY.to_string()),
+                override_policy: false,
+                retention: RetentionConfig::default(),
+                egress_budget: None,
+            })
+            .expect("open persistent HTTP test PDP"),
+        );
+
+        let admin_secret = test_admin_key("bundle-review-admin");
+        let auth = AuthConfig {
+            admin_token: Some(admin_secret.clone()),
+            scoped_tokens: Vec::new(),
+        };
+        let (addr, handle) = spawn_router(build_router_with_auth(Arc::clone(&service), auth)).await;
+
+        let adm_bearer = test_bearer(&admin_secret);
+        let adm_hdrs = [("Authorization", adm_bearer.as_str())];
+        let adm_json_hdrs = [
+            ("Authorization", adm_bearer.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+
+        // 1. Seed whitespace-padded registry entries via PUT /v1/registry, then overwrite via
+        // Merge and verify single-item DELETE endpoints succeed cleanly.
+        let seed_reg = serde_json::to_vec(&serde_json::json!({
+            "toml": "[roles]\nold_parent = []\n\" dev \" = [\"old_parent\"]\n\n[[agents]]\nid = \" dev-1 \"\nroles = [\" dev \"]\n\n[[resources]]\nid = \" cfg-1 \"\nmatch = [\"fs:/workspace/cfg/**\"]\ntags = [\"res:cfg\"]\n",
+            "expected_generation": 0
+        }))
+        .unwrap();
+        let (st_seed, _) =
+            send_http(addr, "PUT", "/v1/registry", &adm_json_hdrs, &seed_reg).await;
+        assert_eq!(st_seed, 200);
+
+        let merge_clean = serde_json::to_vec(&serde_json::json!({
+            "mode": "merge",
+            "registry_toml": "[roles]\nnew_parent = []\ndev = [\"new_parent\"]\n\n[[agents]]\nid = \"dev-1\"\nroles = [\"dev\"]\n\n[[resources]]\nid = \"cfg-1\"\nmatch = [\"fs:/workspace/cfg-v2/**\"]\ntags = [\"res:cfg\"]\n",
+            "documents": [],
+            "expected_generation": 1
+        }))
+        .unwrap();
+        let (st_merge, merge_val) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &adm_json_hdrs,
+            &merge_clean,
+        )
+        .await;
+        assert_eq!(st_merge, 200, "merge failed: {merge_val}");
+        assert_eq!(merge_val["generation"], 2);
+
+        let (st_reg, reg_val) = send_http(addr, "GET", "/v1/registry", &adm_hdrs, b"").await;
+        assert_eq!(st_reg, 200);
+        let dev_eff = reg_val["effective_roles"]["dev"].as_array().unwrap();
+        assert!(dev_eff.iter().any(|v| v == "new_parent"));
+        assert!(!dev_eff.iter().any(|v| v == "old_parent"));
+
+        let (st_del_a, _) = send_http(
+            addr,
+            "DELETE",
+            "/v1/registry/agents/dev-1",
+            &adm_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st_del_a, 200);
+        let (st_del_r, _) = send_http(
+            addr,
+            "DELETE",
+            "/v1/registry/resources/cfg-1",
+            &adm_hdrs,
+            b"",
+        )
+        .await;
+        assert_eq!(st_del_r, 200);
+        let (st_del_role, _) =
+            send_http(addr, "DELETE", "/v1/registry/roles/dev", &adm_hdrs, b"").await;
+        assert_eq!(st_del_role, 200);
+
+        // 2. Duplicate trimmed role keys and invalid role names return 400 REGISTRY_VALIDATION_ERROR.
+        let dup_role_req = serde_json::to_vec(&serde_json::json!({
+            "mode": "replace",
+            "registry_toml": "[roles]\nops = []\n\" ops \" = []\n",
+            "documents": [],
+            "expected_generation": 5
+        }))
+        .unwrap();
+        let (st_dup_r, dup_r_val) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &adm_json_hdrs,
+            &dup_role_req,
+        )
+        .await;
+        assert_eq!(st_dup_r, 400);
+        assert_eq!(
+            dup_r_val["error"]["code"],
+            error_code::REGISTRY_VALIDATION_ERROR
+        );
+
+        let bad_role_req = serde_json::to_vec(&serde_json::json!({
+            "mode": "replace",
+            "registry_toml": "[roles]\n\"ops/admin\" = []\n",
+            "documents": [],
+            "expected_generation": 5
+        }))
+        .unwrap();
+        let (st_bad_r, bad_r_val) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &adm_json_hdrs,
+            &bad_role_req,
+        )
+        .await;
+        assert_eq!(st_bad_r, 400);
+        assert_eq!(
+            bad_r_val["error"]["code"],
+            error_code::REGISTRY_VALIDATION_ERROR
+        );
+
+        // 3. Merge no-op (comment only / empty arrays) returns 400; Replace empty baseline returns 200 + warning.
+        for noop_toml in ["# comment only\n", "agents = []\nresources = []\n"] {
+            let noop_body = serde_json::to_vec(&serde_json::json!({
+                "mode": "merge",
+                "registry_toml": noop_toml,
+                "documents": [],
+                "expected_generation": 5
+            }))
+            .unwrap();
+            let (st_noop, noop_val) = send_http(
+                addr,
+                "POST",
+                "/v1/bundles/apply",
+                &adm_json_hdrs,
+                &noop_body,
+            )
+            .await;
+            assert_eq!(st_noop, 400);
+            assert_eq!(
+                noop_val["error"]["code"],
+                error_code::INVALID_EVENT_PAYLOAD
+            );
+        }
+
+        let empty_replace = serde_json::to_vec(&serde_json::json!({
+            "mode": "replace",
+            "registry_toml": "",
+            "documents": [],
+            "expected_generation": 5
+        }))
+        .unwrap();
+        let (st_empty, empty_val) = send_http(
+            addr,
+            "POST",
+            "/v1/bundles/apply",
+            &adm_json_hdrs,
+            &empty_replace,
+        )
+        .await;
+        assert_eq!(st_empty, 200, "empty replace failed: {empty_val}");
+        assert_eq!(empty_val["generation"], 6);
+        assert_eq!(empty_val["document_count"], 0);
+        assert!(
+            empty_val["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("no enabled policy documents"))
+        );
+
+        // 4. Cumulative Merge exceeding MAX_BUNDLE_BYTES returns 413 PAYLOAD_TOO_LARGE with zero writes.
+        let pad_line = format!("// {}\n", "x".repeat(120));
+        let make_chunk = |rule_id: &str| {
+            let mut s = String::with_capacity(210 * 1024);
+            while s.len() < 200 * 1024 {
+                s.push_str(&pad_line);
+            }
+            s.push_str(&format!(
+                "@id(\"{rule_id}\")\npermit (principal, action == Box::Action::\"fs:read\", resource);\n"
+            ));
+            s
+        };
+        let chunk1 = serde_json::to_vec(&serde_json::json!({
+            "mode": "replace",
+            "registry_toml": "",
+            "documents": [{
+                "doc_id": "00-c1",
+                "layer": "global",
+                "source": make_chunk("http_c1")
+            }],
+            "expected_generation": 6
+        }))
+        .unwrap();
+        let (st_c1, _) =
+            send_http(addr, "POST", "/v1/bundles/apply", &adm_json_hdrs, &chunk1).await;
+        assert_eq!(st_c1, 200);
+
+        let chunk2 = serde_json::to_vec(&serde_json::json!({
+            "mode": "merge",
+            "registry_toml": "",
+            "documents": [{
+                "doc_id": "01-c2",
+                "layer": "global",
+                "source": make_chunk("http_c2")
+            }],
+            "expected_generation": 7
+        }))
+        .unwrap();
+        let (st_c2, _) =
+            send_http(addr, "POST", "/v1/bundles/apply", &adm_json_hdrs, &chunk2).await;
+        assert_eq!(st_c2, 200);
+
+        let (st_vb_pre, vb_pre) =
+            send_http(addr, "GET", "/v1/verification/bundle", &adm_hdrs, b"").await;
+        assert_eq!(st_vb_pre, 200);
+
+        let chunk3 = serde_json::to_vec(&serde_json::json!({
+            "mode": "merge",
+            "registry_toml": "",
+            "documents": [{
+                "doc_id": "02-c3",
+                "layer": "global",
+                "source": make_chunk("http_c3")
+            }],
+            "expected_generation": 8
+        }))
+        .unwrap();
+        let (st_c3, c3_val) =
+            send_http(addr, "POST", "/v1/bundles/apply", &adm_json_hdrs, &chunk3).await;
+        assert_eq!(st_c3, 413);
+        assert_eq!(c3_val["error"]["code"], ERR_PAYLOAD_TOO_LARGE);
+
+        let (st_vb_post, vb_post) =
+            send_http(addr, "GET", "/v1/verification/bundle", &adm_hdrs, b"").await;
+        assert_eq!(st_vb_post, 200);
+        assert_eq!(vb_post, vb_pre);
+
+        handle.abort();
+        let wait_close = service.debug_storage_close_waiter();
+        drop(service);
+        wait_close();
+
+        let reopened = PdpService::open(PdpConfig {
+            db_path: Some(db_path),
+            ..Default::default()
+        })
+        .expect("reopen persistent PDP after HTTP 413");
+        assert_eq!(reopened.verification_bundle().generation, 8);
+        assert_eq!(reopened.verification_bundle().documents.len(), 2);
     }
 }

@@ -1,0 +1,191 @@
+# Grimsel World Registry for multi-agent-enterprise (v1.2.0)
+# Multi-BU Landing Zone topology: explicit workspace-scoped roles, BU-separated two-segment
+# confidentiality classes (secret:bu_a / secret:bu_b), per-BU direct redactor/deliverer daemons,
+# direct-role bu-intake-verifier endorsement, contractor inbox/output separation, mandatory
+# delegation for sub-workers and outsourced contractors, shared internal bus, and bounded status channel.
+
+[roles]
+bu-orchestrator = []
+bu-worker = []
+contractor-worker = []
+group-auditor = []
+bu-intake-verifier = []
+bu-a-redactor = []
+bu-b-redactor = []
+bu-a-deliverer = []
+bu-b-deliverer = []
+
+[[agents]]
+id = "bu-payments-orch"
+description = "BU-A orchestrator delegating scoped subtasks within {{bu_workspaces[0]}}."
+workspaces = { "{{bu_workspaces[0]}}" = ["bu-orchestrator"] }
+endpoint = "bu-a-orch.internal:8443"
+require_delegation = false
+
+[[agents]]
+id = "bu-payments-worker-1"
+description = "Delegated BU-A internal worker requiring a chained-HMAC Delegation Permit."
+workspaces = { "{{bu_workspaces[0]}}" = ["bu-worker"] }
+endpoint = "bu-a-worker-1.internal:8443"
+require_delegation = true
+
+[[agents]]
+id = "bu-analytics-orch"
+description = "BU-B orchestrator delegating scoped subtasks within {{bu_workspaces[1]}}."
+workspaces = { "{{bu_workspaces[1]}}" = ["bu-orchestrator"] }
+endpoint = "bu-b-orch.internal:8443"
+require_delegation = false
+
+[[agents]]
+id = "bu-analytics-worker-1"
+description = "Delegated BU-B internal worker requiring a chained-HMAC Delegation Permit."
+workspaces = { "{{bu_workspaces[1]}}" = ["bu-worker"] }
+endpoint = "bu-b-worker-1.internal:8443"
+require_delegation = true
+
+[[agents]]
+id = "contractor-agent-1"
+description = "Outsourced contractor sub-agent confined to {{bu_workspaces[2]}} with mandatory delegation."
+workspaces = { "{{bu_workspaces[2]}}" = ["contractor-worker"] }
+require_delegation = true
+
+[[agents]]
+id = "group-auditor-1"
+description = "Delegated-admin read-only compliance auditor spanning {{bu_workspaces[0]}}, {{bu_workspaces[1]}}, and {{bu_workspaces[2]}}."
+workspaces = { "{{bu_workspaces[0]}}" = ["group-auditor"], "{{bu_workspaces[1]}}" = ["group-auditor"], "{{bu_workspaces[2]}}" = ["group-auditor"] }
+require_delegation = false
+
+[[agents]]
+id = "bu-intake-verifier-1"
+description = "Direct-role integrity verifier endorsing vetted contractor deliverables and corp-docs-mcp payloads."
+workspaces = { "{{bu_workspaces[0]}}" = ["bu-intake-verifier"], "{{bu_workspaces[1]}}" = ["bu-intake-verifier"] }
+require_delegation = false
+
+[[agents]]
+id = "bu-a-redactor"
+description = "Direct-role BU-A automated redactor daemon (dbox-redactor) inspecting /workspace/outbox/{{bu_workspaces[0]}}."
+workspaces = { "{{bu_workspaces[0]}}" = ["bu-a-redactor"] }
+require_delegation = false
+
+[[agents]]
+id = "bu-b-redactor"
+description = "Direct-role BU-B automated redactor daemon (dbox-redactor) inspecting /workspace/outbox/{{bu_workspaces[1]}}."
+workspaces = { "{{bu_workspaces[1]}}" = ["bu-b-redactor"] }
+require_delegation = false
+
+[[agents]]
+id = "bu-a-deliverer-1"
+description = "Zero-taint BU-A artifact deliverer operating strictly inside {{bu_workspaces[0]}}."
+workspaces = { "{{bu_workspaces[0]}}" = ["bu-a-deliverer"] }
+require_delegation = false
+
+[[agents]]
+id = "bu-b-deliverer-1"
+description = "Zero-taint BU-B artifact deliverer operating strictly inside {{bu_workspaces[1]}}."
+workspaces = { "{{bu_workspaces[1]}}" = ["bu-b-deliverer"] }
+require_delegation = false
+
+# Dynamic delegated BU worker fallback (effective_roles only, never direct_roles).
+[[agents]]
+id = "bu-sub-worker-*"
+description = "Dynamic delegated worker sandbox scoped strictly to {{bu_workspaces[2]}}."
+workspaces = { "{{bu_workspaces[2]}}" = ["contractor-worker"] }
+require_delegation = true
+
+[[resources]]
+id = "env-secrets"
+description = "Environment secret files carrying secret:env:prod classification."
+match = ["fs:/**/.env", "fs:/**/.env.*", "fs:~/**/.env", "fs:~/**/.env.*"]
+tags = ["secret:env:prod"]
+
+[[resources]]
+id = "bu-a-data"
+description = "BU-A confidential workspace assets projected to secret:bu_a."
+match = ["fs:/workspace/{{bu_workspaces[0]}}/**"]
+tags = ["res:bu-a-data", "secret:bu_a:internal"]
+
+[[resources]]
+id = "bu-b-data"
+description = "BU-B confidential workspace assets projected to secret:bu_b."
+match = ["fs:/workspace/{{bu_workspaces[1]}}/**"]
+tags = ["res:bu-b-data", "secret:bu_b:internal"]
+
+[[resources]]
+id = "contractor-inbox"
+description = "Read-only clean task specification inbox for outsourced contractors (untagged to avoid shell:exec self-lock)."
+match = ["fs:/workspace/contractor/inbox/**"]
+tags = ["res:contractor-inbox"]
+
+[[resources]]
+id = "contractor-output"
+description = "Untrusted deliverable staging area written by outsourced contractors and endorsed by bu-intake-verifier."
+match = ["fs:/workspace/contractor/output/**"]
+tags = ["res:contractor-output", "untrusted:contractor:staging"]
+
+[[resources]]
+id = "bu-a-outbox"
+description = "BU-A outbox directory pending bu-a-redactor review."
+match = ["fs:/workspace/outbox/{{bu_workspaces[0]}}/**"]
+tags = ["res:outbox", "res:bu-a-outbox"]
+
+[[resources]]
+id = "bu-b-outbox"
+description = "BU-B outbox directory pending bu-b-redactor review."
+match = ["fs:/workspace/outbox/{{bu_workspaces[1]}}/**"]
+tags = ["res:outbox", "res:bu-b-outbox"]
+
+[[resources]]
+id = "corp-baseline"
+description = "Group-managed immutable policy baseline and Landing Zone manifests."
+match = ["fs:/etc/grimsel/**", "fs:/workspace/corp-baseline/**"]
+tags = ["res:corp-baseline"]
+
+[[resources]]
+id = "audit-logs"
+description = "Immutable central audit trail directory."
+match = ["fs:/var/log/grimsel/**", "fs:/workspace/audit/**"]
+tags = ["res:audit-log"]
+
+[[resources]]
+id = "vault"
+description = "Central corporate secrets vault cleared exclusively for secret:env."
+match = [{{corp_vault_hosts:toml_http_net_matchers}}]
+tags = ["res:vault"]
+
+[[resources]]
+id = "bu-a-vault"
+description = "BU-A dedicated internal vault cleared exclusively for secret:bu_a within {{bu_workspaces[0]}}."
+match = [{{bu_a_vault_hosts:toml_http_net_matchers}}]
+tags = ["res:bu-a-vault"]
+
+[[resources]]
+id = "bu-b-vault"
+description = "BU-B dedicated internal vault cleared exclusively for secret:bu_b within {{bu_workspaces[1]}}."
+match = [{{bu_b_vault_hosts:toml_http_net_matchers}}]
+tags = ["res:bu-b-vault"]
+
+[[resources]]
+id = "shared-bus-kv"
+description = "Shared internal message and artifact bus tracked as a shared external store."
+match = [{{corp_bus_hosts:toml_http_net_matchers}}]
+tags = ["res:shared-store"]
+shared = true
+
+[[resources]]
+id = "internal-mcp"
+description = "Standard corporate intranet MCP service."
+match = ["mcp:corp-docs-mcp"]
+tags = ["untrusted:mcp:docs"]
+
+[[resources]]
+id = "restricted-org-mcp"
+description = "Restricted organization-admin MCP gateway blocked for BU and contractor roles."
+match = ["mcp:org-admin-mcp"]
+tags = ["res:restricted-mcp", "untrusted:mcp:org-admin"]
+
+[[resources]]
+id = "bu-task-status"
+description = "Bounded closed-enum cross-BU task status signaling channel."
+match = ["channel:bu-task-status"]
+enum_values = ["queued", "in_progress", "verified", "blocked"]
+max_bits = 8

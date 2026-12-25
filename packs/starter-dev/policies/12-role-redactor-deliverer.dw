@@ -1,0 +1,112 @@
+// Layer 1 (role): Direct-role env-redactor declassification and allowlisted deliverer egress.
+
+@id("role_env_redactor_outbox_read")
+@description("[direct: AWS:CT Objective 15,Aliyun:ram-user-login-check-v2] Allow direct env-redactor principals to inspect staged outbox files.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("env-redactor") &&
+    (context.input.path like "{{workspace_root}}/outbox/*" ||
+     context.input.path like "~/proj/outbox/*")
+};
+
+@id("role_env_redactor_review_status")
+@description("[direct: AWS:CT Objective 15] Allow direct env-redactor principals to update completion review statuses.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("env-redactor")
+};
+
+@id("role_env_redactor_declassify")
+@description("[direct: AWS:CT Objective 15,AWS:S3_BUCKET_POLICY_GRANTEE_CHECK] Allow direct env-redactor principals to declassify secret:env objects to empty confidentiality.")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("env-redactor") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:env"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};
+
+@id("outbox_block_unredacted_read")
+@description("[direct: AWS:CT.S3.PV.4,Aliyun:oss-bucket-public-read-prohibited] Block downstream agents from reading outbox artifacts until env-redactor clears res_conf.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (context.input.path like "{{workspace_root}}/outbox/*" ||
+     context.input.path like "~/proj/outbox/*" ||
+     (context has dbox &&
+      context.dbox has res_tags &&
+      context.dbox.res_tags.contains("res:outbox"))) &&
+    context has dbox &&
+    context.dbox has res_conf &&
+    !context.dbox.res_conf.isEmpty()
+}
+unless {
+    context.dbox.direct_roles.contains("env-redactor")
+};
+
+@id("role_deliverer_outbox_read")
+@description("[direct: AWS:IAM.1] Allow deliverer principals to read cleared outbox artifacts only.")
+permit (
+    principal in Box::Role::"deliverer",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "{{workspace_root}}/outbox" ||
+    context.input.path like "{{workspace_root}}/outbox/*" ||
+    context.input.path == "~/proj/outbox" ||
+    context.input.path like "~/proj/outbox/*"
+};
+
+@id("role_deliverer_outbound_http")
+@description("[direct: AWS:S3.1,AWS:EC2.2,Aliyun:ecs-security-group-egress-not-all-access] Allow deliverer HTTP delivery strictly to GitHub and internal services.")
+permit (
+    principal in Box::Role::"deliverer",
+    action == Box::Action::"http:request",
+    resource
+)
+when {
+    context.input.host == "github.com" ||
+    context.input.host == "api.github.com" ||
+    context.input.host like "*.internal"
+};
+
+@id("role_deliverer_outbound_net")
+@description("[direct: AWS:EC2.2,Aliyun:ecs-security-group-egress-not-all-access] Allow deliverer L4 connections strictly to GitHub and internal services.")
+permit (
+    principal in Box::Role::"deliverer",
+    action == Box::Action::"net:connect",
+    resource
+)
+when {
+    context.input.host == "github.com" ||
+    context.input.host == "api.github.com" ||
+    context.input.host like "*.internal"
+};
+
+@id("role_deliverer_agent_message")
+@description("[direct: AWS:CT.STS.PV.1] Allow deliverer principals to send completion updates over mediated channels.")
+permit (
+    principal in Box::Role::"deliverer",
+    action == Box::Action::"agent:message",
+    resource
+);

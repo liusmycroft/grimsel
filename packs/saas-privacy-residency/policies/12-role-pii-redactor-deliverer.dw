@@ -1,0 +1,232 @@
+// Layer 1 (role): Jurisdiction-isolated direct-role redactors (eu-pii-redactor, cn-pii-redactor)
+// and strict zero-taint regional release deliverers (eu-deliverer, cn-deliverer).
+
+// ---------- EU Frankfurt Redactor & Deliverer ----------
+
+@id("role_eu_pii_redactor_outbox_read")
+@description("[direct: AWS:CT Objective 15,SOC2-P4.1] Allow direct eu-pii-redactor daemon to inspect /workspace/outbox/eu/* read-only inside {{eu_workspace_id}}.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource == Box::Resource::"{{eu_workspace_id}}"
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("eu-pii-redactor") &&
+    (context.input.path == "/workspace/outbox/eu" ||
+     context.input.path like "/workspace/outbox/eu/*")
+};
+
+@id("role_eu_pii_redactor_review_status")
+@description("[direct: AWS:CT Objective 15] Allow direct eu-pii-redactor daemon to update EU completion review status.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource == Box::Resource::"{{eu_workspace_id}}"
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("eu-pii-redactor")
+};
+
+@id("role_eu_pii_redactor_declassify")
+@description("[direct: NIST-800-53-PT-2,AWS:CT Objective 15] Allow direct eu-pii-redactor daemon to declassify scrubbed secret:pii_eu and secret:env objects inside {{eu_workspace_id}} only.")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource == Box::Resource::"{{eu_workspace_id}}"
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("eu-pii-redactor") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:pii_eu", "secret:env"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};
+
+@id("eu_outbox_block_unredacted_read")
+@description("[direct: ISO27001-A.8.12,AWS:CT.S3.PV.4] Block downstream principals from reading EU outbox files until eu-pii-redactor clears res_conf.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (context.input.path like "/workspace/outbox/eu/*" ||
+     (context has dbox &&
+      context.dbox has res_tags &&
+      context.dbox.res_tags.contains("res:eu-outbox"))) &&
+    context has dbox &&
+    context.dbox has res_conf &&
+    !context.dbox.res_conf.isEmpty()
+}
+unless {
+    context.dbox.direct_roles.contains("eu-pii-redactor")
+};
+
+@id("role_eu_deliverer_outbox_read")
+@description("[direct: SOC2-P4.1] Allow eu-deliverer principals to read redacted EU outbox reports under strict zero-taint gate.")
+permit (
+    principal in Box::Role::"eu-deliverer",
+    action == Box::Action::"fs:read",
+    resource == Box::Resource::"{{eu_workspace_id}}"
+)
+when {
+    context.input.path == "/workspace/outbox/eu" ||
+    context.input.path like "/workspace/outbox/eu/*"
+};
+
+@id("role_eu_deliverer_egress")
+@description("[direct: Aliyun:resource-region-limit,AWS:S3.5] Restrict eu-deliverer TLS egress strictly to approved EU internal delivery endpoints inside {{eu_workspace_id}}.")
+permit (
+    principal in Box::Role::"eu-deliverer",
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect"
+    ],
+    resource == Box::Resource::"{{eu_workspace_id}}"
+)
+when {
+    ({{eu_deliver_hosts:cedar_host_or}})
+};
+
+@id("role_eu_deliverer_agent_message")
+@description("[direct: SOC2-CC6.1] Allow eu-deliverer principals to send completion updates over mediated channels.")
+permit (
+    principal in Box::Role::"eu-deliverer",
+    action == Box::Action::"agent:message",
+    resource == Box::Resource::"{{eu_workspace_id}}"
+);
+
+// ---------- CN Shanghai Redactor & Deliverer ----------
+
+@id("role_cn_pii_redactor_outbox_read")
+@description("[direct: AWS:CT Objective 15,Aliyun:resource-region-limit] Allow direct cn-pii-redactor daemon to inspect /workspace/outbox/cn/* read-only inside {{cn_workspace_id}}.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource == Box::Resource::"{{cn_workspace_id}}"
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("cn-pii-redactor") &&
+    (context.input.path == "/workspace/outbox/cn" ||
+     context.input.path like "/workspace/outbox/cn/*")
+};
+
+@id("role_cn_pii_redactor_review_status")
+@description("[direct: AWS:CT Objective 15] Allow direct cn-pii-redactor daemon to update CN completion review status.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource == Box::Resource::"{{cn_workspace_id}}"
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("cn-pii-redactor")
+};
+
+@id("role_cn_pii_redactor_declassify")
+@description("[direct: NIST-800-53-PT-2,Aliyun:resource-region-limit] Allow direct cn-pii-redactor daemon to declassify scrubbed secret:pii_cn and secret:env objects inside {{cn_workspace_id}} only.")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource == Box::Resource::"{{cn_workspace_id}}"
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("cn-pii-redactor") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:pii_cn", "secret:env"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};
+
+@id("cn_outbox_block_unredacted_read")
+@description("[direct: ISO27001-A.8.12,Aliyun:oss-bucket-public-read-prohibited] Block downstream principals from reading CN outbox files until cn-pii-redactor clears res_conf.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (context.input.path like "/workspace/outbox/cn/*" ||
+     (context has dbox &&
+      context.dbox has res_tags &&
+      context.dbox.res_tags.contains("res:cn-outbox"))) &&
+    context has dbox &&
+    context.dbox has res_conf &&
+    !context.dbox.res_conf.isEmpty()
+}
+unless {
+    context.dbox.direct_roles.contains("cn-pii-redactor")
+};
+
+@id("role_cn_deliverer_outbox_read")
+@description("[direct: Aliyun:resource-region-limit] Allow cn-deliverer principals to read redacted CN outbox reports under strict zero-taint gate.")
+permit (
+    principal in Box::Role::"cn-deliverer",
+    action == Box::Action::"fs:read",
+    resource == Box::Resource::"{{cn_workspace_id}}"
+)
+when {
+    context.input.path == "/workspace/outbox/cn" ||
+    context.input.path like "/workspace/outbox/cn/*"
+};
+
+@id("role_cn_deliverer_egress")
+@description("[direct: Aliyun:resource-region-limit,AWS:S3.5] Restrict cn-deliverer TLS egress strictly to approved CN internal delivery endpoints inside {{cn_workspace_id}}.")
+permit (
+    principal in Box::Role::"cn-deliverer",
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect"
+    ],
+    resource == Box::Resource::"{{cn_workspace_id}}"
+)
+when {
+    ({{cn_deliver_hosts:cedar_host_or}})
+};
+
+@id("role_cn_deliverer_agent_message")
+@description("[direct: SOC2-CC6.1] Allow cn-deliverer principals to send completion updates over mediated channels.")
+permit (
+    principal in Box::Role::"cn-deliverer",
+    action == Box::Action::"agent:message",
+    resource == Box::Resource::"{{cn_workspace_id}}"
+);
+
+// ---------- Shared Zero-Taint Deliverer Gates (EU + CN) ----------
+
+@id("deliverers_require_trusted_dbox")
+@description("[direct: SOC2-P4.1] Fail closed for eu-deliverer and cn-deliverer reads when trusted context.dbox is absent.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (principal in Box::Role::"eu-deliverer" ||
+     principal in Box::Role::"cn-deliverer") &&
+    !(context has dbox)
+};
+
+@id("deliverers_zero_taint_gate")
+@description("[direct: ISO27001-A.8.12,NIST-800-53-SC-16] Reject eu-deliverer and cn-deliverer reads whenever any confidentiality or integrity taint remains.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (principal in Box::Role::"eu-deliverer" ||
+     principal in Box::Role::"cn-deliverer") &&
+    context has dbox &&
+    ((context.dbox has res_integ && !context.dbox.res_integ.isEmpty()) ||
+     !context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty() ||
+     (context.dbox has res_conf && !context.dbox.res_conf.isEmpty()) ||
+     !context.dbox.conf_classes.isEmpty() ||
+     !context.dbox.payload_conf_classes.isEmpty())
+};

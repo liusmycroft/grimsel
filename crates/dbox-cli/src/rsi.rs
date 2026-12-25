@@ -436,6 +436,11 @@ pub fn sanitize_workspace_dir_name(workspace: &str) -> Result<String> {
     Ok(cleaned.to_string())
 }
 
+/// Shared POSIX directory validator reused by `grimsel pack` and `grimsel rsi`.
+pub(crate) fn validate_posix_dir(raw: &str, name: &str) -> Result<String> {
+    validate_rsi_dir(raw, name)
+}
+
 /// Validates and lexically normalizes a custom POSIX directory override.
 /// Rejects empty strings, control chars (NUL/CR/LF/TAB), backslashes, double quotes,
 /// wildcard `*`, `..` traversal, relative paths not starting with `/` or `~/`, and bare `/` or `~/`.
@@ -1739,7 +1744,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn resolve_analyzer_binary(
+pub(crate) fn resolve_analyzer_binary(
     runner: &dyn CommandRunner,
     explicit: Option<&Path>,
 ) -> Result<Option<String>> {

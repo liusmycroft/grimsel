@@ -1,0 +1,275 @@
+// Layer 2 (workspace): Cross-BU filesystem, /tmp, res_conf, vault, shell, and A2A isolation
+// for {{bu_workspaces[0]}}, {{bu_workspaces[1]}}, and {{bu_workspaces[2]}} (v1.2.0).
+
+// ---------- BU-A ({{bu_workspaces[0]}}) workspace boundaries ----------
+
+@id("workspace_bu_payments_forbid_bu_b_access")
+@description("[direct: AWS:ACCOUNT_PART_OF_ORGANIZATIONS] Forbid {{bu_workspaces[0]}} workspace from accessing BU-B files, BU-B outbox, BU-B/contractor /tmp partitions, or any resource carrying secret:bu_b:internal.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource == Box::Resource::"{{bu_workspaces[0]}}"
+)
+when {
+    context.input.path == "/workspace/{{bu_workspaces[1]}}" ||
+    context.input.path like "/workspace/{{bu_workspaces[1]}}/*" ||
+    context.input.path == "/workspace/outbox/{{bu_workspaces[1]}}" ||
+    context.input.path like "/workspace/outbox/{{bu_workspaces[1]}}/*" ||
+    context.input.path == "/tmp/{{bu_workspaces[1]}}" ||
+    context.input.path like "/tmp/{{bu_workspaces[1]}}/*" ||
+    context.input.path == "/tmp/contractor" ||
+    context.input.path like "/tmp/contractor/*" ||
+    (context has dbox &&
+     context.dbox has res_tags &&
+     (context.dbox.res_tags.contains("res:bu-b-data") ||
+      context.dbox.res_tags.contains("res:bu-b-outbox"))) ||
+    (context has dbox &&
+     context.dbox has res_conf &&
+     context.dbox.res_conf.contains("secret:bu_b:internal"))
+};
+
+@id("workspace_bu_payments_forbid_bu_b_shell_cwd")
+@description("[direct: AWS:ACCOUNT_PART_OF_ORGANIZATIONS] Confine {{bu_workspaces[0]}} shell execution cwd away from BU-B workspace and /tmp/{{bu_workspaces[1]}}.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource == Box::Resource::"{{bu_workspaces[0]}}"
+)
+when {
+    context.input.cwd == "/workspace/{{bu_workspaces[1]}}" ||
+    context.input.cwd like "/workspace/{{bu_workspaces[1]}}/*" ||
+    context.input.cwd == "/tmp/{{bu_workspaces[1]}}" ||
+    context.input.cwd like "/tmp/{{bu_workspaces[1]}}/*"
+};
+
+@id("workspace_bu_payments_forbid_bu_b_vault_egress")
+@description("[direct: AWS:ACCOUNT_PART_OF_ORGANIZATIONS] Forbid {{bu_workspaces[0]}} workspace from contacting BU-B vault endpoints.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource == Box::Resource::"{{bu_workspaces[0]}}"
+)
+when {
+    ({{bu_b_vault_hosts:cedar_host_or}}) ||
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:bu-b-vault"))
+};
+
+@id("workspace_bu_payments_cross_group_handoff_guard")
+@description("[direct: AWS:CT.STS.PV.1,AWS:ACCOUNT_PART_OF_ORGANIZATIONS] Forbid {{bu_workspaces[0]}} from handing off to {{bu_workspaces[1]}} or unknown groups, and block confidential handoffs to {{bu_workspaces[2]}}.")
+forbid (
+    principal,
+    action == Box::Action::"agent:handoff",
+    resource == Box::Resource::"{{bu_workspaces[0]}}"
+)
+when {
+    context.input.to_group != "{{bu_workspaces[0]}}"
+}
+unless {
+    context.input.to_group == "{{bu_workspaces[2]}}" &&
+    context has dbox &&
+    context.dbox.conf_classes.isEmpty() &&
+    context.dbox.payload_conf_classes.isEmpty()
+};
+
+@id("workspace_bu_payments_cross_group_message_guard")
+@description("[direct: AWS:CT.STS.PV.1,AWS:ACCOUNT_PART_OF_ORGANIZATIONS] Require all cross-group agent:message calls from {{bu_workspaces[0]}} to use closed-enum channel:bu-task-status with zero confidentiality labels.")
+forbid (
+    principal,
+    action == Box::Action::"agent:message",
+    resource == Box::Resource::"{{bu_workspaces[0]}}"
+)
+when {
+    context.input.to_group != "{{bu_workspaces[0]}}"
+}
+unless {
+    (context.input.to_group == "{{bu_workspaces[1]}}" ||
+     context.input.to_group == "{{bu_workspaces[2]}}") &&
+    context.input has channel &&
+    context.input.channel == "bu-task-status" &&
+    context has dbox &&
+    context.dbox.conf_classes.isEmpty() &&
+    context.dbox.payload_conf_classes.isEmpty()
+};
+
+// ---------- BU-B ({{bu_workspaces[1]}}) workspace boundaries ----------
+
+@id("workspace_bu_analytics_forbid_bu_a_access")
+@description("[direct: AWS:ACCOUNT_PART_OF_ORGANIZATIONS] Forbid {{bu_workspaces[1]}} workspace from accessing BU-A files, BU-A outbox, BU-A/contractor /tmp partitions, or any resource carrying secret:bu_a:internal.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource == Box::Resource::"{{bu_workspaces[1]}}"
+)
+when {
+    context.input.path == "/workspace/{{bu_workspaces[0]}}" ||
+    context.input.path like "/workspace/{{bu_workspaces[0]}}/*" ||
+    context.input.path == "/workspace/outbox/{{bu_workspaces[0]}}" ||
+    context.input.path like "/workspace/outbox/{{bu_workspaces[0]}}/*" ||
+    context.input.path == "/tmp/{{bu_workspaces[0]}}" ||
+    context.input.path like "/tmp/{{bu_workspaces[0]}}/*" ||
+    context.input.path == "/tmp/contractor" ||
+    context.input.path like "/tmp/contractor/*" ||
+    (context has dbox &&
+     context.dbox has res_tags &&
+     (context.dbox.res_tags.contains("res:bu-a-data") ||
+      context.dbox.res_tags.contains("res:bu-a-outbox"))) ||
+    (context has dbox &&
+     context.dbox has res_conf &&
+     context.dbox.res_conf.contains("secret:bu_a:internal"))
+};
+
+@id("workspace_bu_analytics_forbid_bu_a_shell_cwd")
+@description("[direct: AWS:ACCOUNT_PART_OF_ORGANIZATIONS] Confine {{bu_workspaces[1]}} shell execution cwd away from BU-A workspace and /tmp/{{bu_workspaces[0]}}.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource == Box::Resource::"{{bu_workspaces[1]}}"
+)
+when {
+    context.input.cwd == "/workspace/{{bu_workspaces[0]}}" ||
+    context.input.cwd like "/workspace/{{bu_workspaces[0]}}/*" ||
+    context.input.cwd == "/tmp/{{bu_workspaces[0]}}" ||
+    context.input.cwd like "/tmp/{{bu_workspaces[0]}}/*"
+};
+
+@id("workspace_bu_analytics_forbid_bu_a_vault_egress")
+@description("[direct: AWS:ACCOUNT_PART_OF_ORGANIZATIONS] Forbid {{bu_workspaces[1]}} workspace from contacting BU-A vault endpoints.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource == Box::Resource::"{{bu_workspaces[1]}}"
+)
+when {
+    ({{bu_a_vault_hosts:cedar_host_or}}) ||
+    (context has dbox &&
+     context.dbox has res_tags &&
+     context.dbox.res_tags.contains("res:bu-a-vault"))
+};
+
+@id("workspace_bu_analytics_cross_group_handoff_guard")
+@description("[direct: AWS:CT.STS.PV.1,AWS:ACCOUNT_PART_OF_ORGANIZATIONS] Forbid {{bu_workspaces[1]}} from handing off to {{bu_workspaces[0]}} or unknown groups, and block confidential handoffs to {{bu_workspaces[2]}}.")
+forbid (
+    principal,
+    action == Box::Action::"agent:handoff",
+    resource == Box::Resource::"{{bu_workspaces[1]}}"
+)
+when {
+    context.input.to_group != "{{bu_workspaces[1]}}"
+}
+unless {
+    context.input.to_group == "{{bu_workspaces[2]}}" &&
+    context has dbox &&
+    context.dbox.conf_classes.isEmpty() &&
+    context.dbox.payload_conf_classes.isEmpty()
+};
+
+@id("workspace_bu_analytics_cross_group_message_guard")
+@description("[direct: AWS:CT.STS.PV.1,AWS:ACCOUNT_PART_OF_ORGANIZATIONS] Require all cross-group agent:message calls from {{bu_workspaces[1]}} to use closed-enum channel:bu-task-status with zero confidentiality labels.")
+forbid (
+    principal,
+    action == Box::Action::"agent:message",
+    resource == Box::Resource::"{{bu_workspaces[1]}}"
+)
+when {
+    context.input.to_group != "{{bu_workspaces[1]}}"
+}
+unless {
+    (context.input.to_group == "{{bu_workspaces[0]}}" ||
+     context.input.to_group == "{{bu_workspaces[2]}}") &&
+    context.input has channel &&
+    context.input.channel == "bu-task-status" &&
+    context has dbox &&
+    context.dbox.conf_classes.isEmpty() &&
+    context.dbox.payload_conf_classes.isEmpty()
+};
+
+// ---------- Outsourced {{bu_workspaces[2]}} boundaries ----------
+
+@id("workspace_contractor_sandbox_forbid_egress_mcp_and_spawn")
+@description("[direct: AWS:CT.STS.PV.1,Aliyun:ecs-security-group-egress-not-all-access] Enforce strict zero-egress, zero-MCP, zero-handoff, and zero-shell:spawn inside {{bu_workspaces[2]}}.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call",
+        Box::Action::"shell:spawn",
+        Box::Action::"agent:handoff"
+    ],
+    resource == Box::Resource::"{{bu_workspaces[2]}}"
+);
+
+@id("workspace_contractor_sandbox_forbid_bu_fs_and_conf")
+@description("[direct: AWS:ACCOUNT_PART_OF_ORGANIZATIONS,AWS:CT.S3.PV.4] Forbid {{bu_workspaces[2]}} from accessing BU-A, BU-B, outbox, BU /tmp directories, or any file carrying non-empty res_conf.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource == Box::Resource::"{{bu_workspaces[2]}}"
+)
+when {
+    context.input.path == "/workspace/{{bu_workspaces[0]}}" ||
+    context.input.path like "/workspace/{{bu_workspaces[0]}}/*" ||
+    context.input.path == "/workspace/{{bu_workspaces[1]}}" ||
+    context.input.path like "/workspace/{{bu_workspaces[1]}}/*" ||
+    context.input.path == "/workspace/outbox" ||
+    context.input.path like "/workspace/outbox/*" ||
+    context.input.path == "/tmp/{{bu_workspaces[0]}}" ||
+    context.input.path like "/tmp/{{bu_workspaces[0]}}/*" ||
+    context.input.path == "/tmp/{{bu_workspaces[1]}}" ||
+    context.input.path like "/tmp/{{bu_workspaces[1]}}/*" ||
+    (context has dbox &&
+     context.dbox has res_conf &&
+     !context.dbox.res_conf.isEmpty())
+};
+
+@id("workspace_contractor_sandbox_cross_group_message_guard")
+@description("[direct: AWS:CT.STS.PV.1] Require all cross-group agent:message calls from {{bu_workspaces[2]}} to target an approved BU via channel:bu-task-status with zero confidentiality labels.")
+forbid (
+    principal,
+    action == Box::Action::"agent:message",
+    resource == Box::Resource::"{{bu_workspaces[2]}}"
+)
+when {
+    context.input.to_group != "{{bu_workspaces[2]}}"
+}
+unless {
+    (context.input.to_group == "{{bu_workspaces[0]}}" ||
+     context.input.to_group == "{{bu_workspaces[1]}}") &&
+    context.input has channel &&
+    context.input.channel == "bu-task-status" &&
+    context has dbox &&
+    context.dbox.conf_classes.isEmpty() &&
+    context.dbox.payload_conf_classes.isEmpty()
+};

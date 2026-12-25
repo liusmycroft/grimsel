@@ -240,6 +240,47 @@ GRIMSEL_REDACTOR_OUTBOX_DIR=/path/to/outbox \
 
 完成事件流、状态更新、脱敏放行与人工审批接口均为标准公开 HTTP/SSE API，第三方 DLP 扫描器、审批流或自定义核验服务均可直接接入。
 
+## 内置策略包（`grimsel pack`）
+
+Grimsel 在 [packs/](packs/) 目录下内置 6 套参数化策略包，每套策略包统一包含清单（`pack.toml`）、全局注册表（`registry.toml`）、安全边界配置（`perimeter.json`）、分层 Dogwood 策略（`policies/*.dw`）以及可选的 `dbox-redactor` 审核配置（`redactor*.toml`）。
+
+| 策略包 ID | 货架分类 | 成熟度等级 | 适用场景与核心能力 |
+|---|---|---|---|
+| `starter-dev` | `quickstart` | `L1-starter` | 编码 Agent 基线防护，覆盖凭证防窃取、SSRF 与提权拦截及受控 LLM/依赖源白名单 |
+| `cloud-devsecops-genai` | `scenario` | `L2-standard-plus` | 云原生 DevSecOps 与 GenAI/MCP 纵深防御，覆盖破坏性 IaC/CLI 拦截、提示注入隔离与自动审核交接 |
+| `finance-mlps3-zero-exfil` | `compliance` | `L3-strict` | 面向等保三级、PCI DSS v4.0 与 RMiT 的零外泄高审计配置，提供非传递职责分离与审计日志 WORM 保护 |
+| `saas-privacy-residency` | `compliance` | `L2-standard-plus` | 对齐 SOC 2、ISO/IEC 27001、GDPR 与 PIPL 的跨境数据驻留与 PII 隔离配置，支持双区域审核守护进程 |
+| `multi-agent-enterprise` | `workload` | `L3-strict` | 多业务单元隔离与多跳委托治理配置，支持按 BU 隔离机密标签类与受控跨 Agent 通道 |
+| `strict-airgap-research` | `workload` | `L3-strict` | 零公网物理隔离研发与自进化流水线配置，支持宿主机挂载隔离约束与哨兵外联冻结 |
+
+通过 `grimsel pack` 子命令完成策略包选型、静态验证、原子部署、导出与回滚卸载：
+
+```bash
+# 查看内置策略包列表与元数据、参数、分层策略及预设 Agent Key 清单
+grimsel pack list
+grimsel pack list --shelf compliance
+grimsel pack inspect starter-dev
+
+# 运行 5 问选型向导（或直接指定策略包 ID）生成参数文件 pack-values.toml
+grimsel pack init --out ./pack-values.toml
+
+# 渲染策略包并执行 Registry/Redactor 校验及 grimsel-analyzer 五道形式化门禁
+grimsel pack verify starter-dev --values ./pack-values.toml
+
+# 验证并通过 POST /v1/bundles/apply 原子提交全局注册表与分层策略，
+# 自动签发声明的 Agent Key 至 0600 权限 pack.env（支持 --offline 离线落盘与 --dry-run 预演）
+grimsel pack apply starter-dev --values ./pack-values.toml --out ./out/starter-dev
+
+# 导出可独立定制的本地策略包目录
+grimsel pack export starter-dev --out ./custom-pack --param workspace_root=/srv/app
+
+# 查看当前已部署策略包状态，或吊销所签发密钥并原子恢复部署前 PDP 基线
+grimsel pack status
+grimsel pack detach
+```
+
+在线部署通过服务端原子整包提交接口 `POST /v1/bundles/apply` 将渲染后的全局注册表与分层 `.dw` 策略文档在单个 `redb` 事务内统一生效（支持 `replace` / `merge` 模式与 `expected_generation` 乐观锁校验），避免多步写入产生中间半生效状态。
+
 ## 使用 `grimsel` CLI 管理治理与运维
 
 治理子命令会自动解析 `--url`（依次检查 `--url` / `--server-url` / `--grimsel-url`、`GRIMSEL_SERVER_URL`、`GRIMSEL_PDP_URL`、`DBOX_PDP_URL`、`~/.grimsel/state.json`，默认 `http://127.0.0.1:8080`）与 `--key`（依次检查 `--key`、`GRIMSEL_ADMIN_KEY`、`DBOX_ADMIN_TOKEN` 及 `~/.grimsel/credentials.env`），全部支持 `--json` 输出：
@@ -302,6 +343,7 @@ grimsel operation trace <request-id>
 | 健康、指标与 Schema | `GET /v1/health`、`GET /v1/metrics`、`GET /v1/schema`、`GET /v1/verification/bundle` |
 | 全局注册表 | `GET/PUT /v1/registry`、`GET/POST /v1/registry/agents`（v1 `GET` 直接返回 JSON 数组 `AgentEntry[]`）、`PUT/DELETE /v1/registry/agents/{id}`、`GET/POST /v1/registry/resources`（v1 `GET` 直接返回 JSON 数组 `ResourceEntry[]`）、`PUT/DELETE /v1/registry/resources/{id}`、`GET /v1/registry/roles`、`PUT/DELETE /v1/registry/roles/{id}`、`POST /v1/registry/rollback` |
 | 策略文档与历史 | `GET/PUT /v1/policies`、`POST /v1/policies/validate`、`GET /v1/policies/history`、`GET /v1/policies/history/{generation}`、`POST /v1/policies/rollback`、`GET /v1/policies/documents`、`GET/PUT/DELETE /v1/policies/documents/{doc_id}`、`PATCH /v1/policies/documents/{doc_id}/enabled`、`POST /v1/policies/documents/validate` |
+| 策略整包原子提交 | `POST /v1/bundles/apply`（按 `replace` / `merge` 模式与 `expected_generation` 乐观锁原子提交注册表与分层策略文档） |
 | 角色与资源分组 | `GET /v1/roles`、`PUT/DELETE /v1/roles/{role_id}`、`GET/PUT /v1/agents/{agent_id}/roles`、`GET /v1/resources/groups`、`GET/PUT/DELETE /v1/resources/groups/{group_id}` |
 | 密钥、委托与放行审批 | `GET/POST /v1/keys`、`DELETE /v1/keys/{key_id}`、`POST /v1/keys/{key_id}/revoke`、`GET/POST /v1/tokens`、`DELETE /v1/tokens/{token_id}`、`POST /v1/tokens/{token_id}/revoke`、`POST /v1/delegate/root`、`POST /v1/approvals`、`POST /v1/taint/approval` |
 | 数据面、完成流水与审计 | `POST /v1/decide`、`POST /v1/record`、`POST /v1/agents/heartbeat`、`GET /v1/events`、`GET /v1/operations/completions`、`GET /v1/operations/completions/stream`、`PATCH /v1/operations/completions/{id}/status`、`GET /v1/operations/{request_id}`、`GET /v1/audit/decisions`、`GET /v1/audit/stream` |

@@ -1,0 +1,231 @@
+# Grimsel Policy Pack Manifest: strict-airgap-research
+# Shelf: Workload Specialist (场景专精货架)
+
+[pack]
+id = "strict-airgap-research"
+name = "Strict Air-Gapped R&D & Self-Improvement Pipeline Pack"
+version = "1.2.0"
+schema_version = "2.1.0"
+shelf = "workload"
+maturity_tier = "L3-strict"
+default_apply_mode = "replace"
+description = "Zero-internet, non-transitive separation-of-duties policy pack for air-gapped classified R&D, semiconductor/defense labs, AI model training, and InferRSI recursive self-improvement pipelines. Benchmarks AWS Self-Hosted AI/ML (128 rules), AWS Control Tower CT.EC2.PV.8 (No IGW), Aliyun AI Model Training Architecture Check, and unifies Grimsel secure-coding-pipeline and InferRSI templates. Enforces mandatory Box mount isolation contracts, program_path build-tool allowlists and git escape-flag blocks on shell:spawn, per-role /tmp and /workspace/eval-scratch isolation, secret:harness:frozen tagging, zero-taint promotion and unendorsed-candidate read gates, mandatory sub-evolver delegation (including fs:read), configurable single-request HTTP cap, dual shell/HTTP temporal limits, and sentinel-file 300s egress freeze."
+
+[compliance]
+aws_packs = [
+  "Security and Governance Best Practices for Self-Hosted AI/ML",
+  "AWS Control Tower Declarative Controls (CT.EC2.PV.8)",
+  "AWS Control Tower RCP Data Perimeter Controls",
+  "Operational Best Practices for Encryption and Key Management",
+]
+aliyun_packs = [
+  "AI模型训练架构检测最佳实践",
+  "资源开启保护最佳实践",
+  "资源开启公网检测最佳实践",
+  "AccessKey及权限治理最佳实践",
+]
+control_ids = [
+  "AWS:CT.EC2.PV.8",
+  "AWS:CT.S3.PV.4",
+  "AWS:CT.STS.PV.1",
+  "AWS:SageMaker.1",
+  "AWS:SageMaker.3",
+  "AWS:S3.15",
+  "AWS:EC2.8",
+  "AWS:BedrockAgentCore.1",
+  "AWS:BedrockAgentCore.2",
+  "AWS:BedrockAgentCore.7",
+  "Aliyun:ecs-instance-no-public-ip",
+  "Aliyun:ecs-security-group-egress-not-all-access",
+  "Aliyun:oss-bucket-public-read-prohibited",
+  "Aliyun:actiontrail-trail-intact-enabled",
+  "Aliyun:ram-user-login-check-v2",
+]
+
+[analyzer]
+perimeter_file = "perimeter.json"
+compatible_builtin_presets = ["grimsel-standard", "grimsel-delegation-guard"]
+
+[runtime_controls]
+# Pair with `dbox-server --egress-budget-bytes 524288 --egress-budget-overhead-bytes 512` for concurrency-safe hard reservation.
+egress_budget_max_bytes = 524288
+egress_budget_window_secs = 60
+http_single_request_max_bytes = 262144
+http_single_request_max_bytes_param = "http_single_request_max_bytes"
+risk_threshold = 2
+retention_secs = 3600
+audit_retention_days = 180
+
+# Mandatory host-level Grimsel Box filesystem mount isolation contract (required whenever shell:spawn is active).
+# Aligns with grimsel/plugins/inferrsi/src/grimsel_inferrsi/backend.py plan_runtime_layout().
+[sandbox_mounts.defaults]
+per_session_tmpdir = true
+tmpdir_mode = "0700"
+forbid_shared_tmp = true
+
+[sandbox_mounts.evolver]
+deny = ["{{frozen_harness_dir}}", "/workspace/private", "/workspace/intake", "/workspace/eval-scratch"]
+deny_write = ["/workspace/approved", "/workspace/knowledge", "/workspace/outbox", "{{delivery_dir}}"]
+tmpdir_sandbox_path = "/tmp/evolver"
+tmpdir_mode = "0700"
+
+[sandbox_mounts.sub-evolver]
+deny = ["{{frozen_harness_dir}}", "/workspace/private", "/workspace/intake", "/workspace/eval-scratch"]
+deny_write = ["/workspace/approved", "/workspace/knowledge", "/workspace/outbox", "{{delivery_dir}}"]
+tmpdir_sandbox_path = "/tmp/evolver"
+tmpdir_mode = "0700"
+
+[sandbox_mounts.test-runner]
+deny = ["/workspace/private"]
+deny_write = ["{{frozen_harness_dir}}", "{{target_repo_dir}}", "{{candidates_dir}}", "/workspace/approved", "{{delivery_dir}}"]
+tmpdir_sandbox_path = "/tmp/test-runner"
+tmpdir_mode = "0700"
+
+[redactor]
+config_file = "redactor.toml"
+
+[[params]]
+name = "target_repo_dir"
+type = "posix_dir"
+default = "/workspace/repo"
+description = "Mutable target repository directory accessible to evolver and sub-evolver."
+
+[[params]]
+name = "frozen_harness_dir"
+type = "posix_dir"
+default = "/workspace/harness"
+description = "Immutable evaluation harness directory tagged secret:harness:frozen, locked against all writes, and hidden from evolvers."
+
+[[params]]
+name = "candidates_dir"
+type = "posix_dir"
+default = "/workspace/candidates"
+description = "Untrusted candidate patch and artifact staging directory."
+
+[[params]]
+name = "delivery_dir"
+type = "posix_dir"
+default = "/workspace/delivery"
+description = "Final promoted deliverable directory guarded by strict zero-taint promoter gates."
+
+[[params]]
+name = "local_inference_host"
+type = "host_allowlist"
+default = ["llm.airgap.local"]
+description = "Pinned local air-gapped inference endpoint allowed over TLS 443 in airgap-lab (completely blocked in airgap-sealed)."
+
+[[params]]
+name = "http_single_request_max_bytes"
+type = "integer"
+default = 262144
+description = "Static single-request HTTP payload ceiling (256 KiB) to local inference gateway; rolling 60s delivered-response soft cap is 524288 (512 KiB)."
+
+[[policies]]
+file = "policies/00-global-guardrails.dw"
+doc_id = "airgap-global-guardrails"
+layer = "global"
+priority = 0
+description = "Zero-internet air-gap baseline: zero conf/integ egress, no role-agnostic approval bypass, strict 2-hop delegation, sub-evolver delegation lock (incl. fs:read), IMDS/loopback host+IP blocks, program_path escalation and git escape-flag blocks, configurable single-request HTTP cap, and sentinel-file/rate/budget temporal guards."
+
+[[policies]]
+file = "policies/10-role-intake-evolver.dw"
+doc_id = "airgap-role-intake-evolver"
+layer = "role"
+priority = 10
+description = "Direct-role intake verifier, primary air-gapped evolver (build-tool shell:spawn allowlist, /tmp/evolver, pinned local inference gateway TLS 443 only), and zero-network delegated sub-evolver."
+roles = ["intake-verifier", "evolver", "sub-evolver"]
+
+[[policies]]
+file = "policies/11-role-verification-evaluator.dw"
+doc_id = "airgap-role-verification-evaluator"
+layer = "role"
+priority = 11
+description = "Zero-network isolated test runner (/workspace/eval-scratch & /tmp/test-runner, build-tool shell:spawn allowlist) and direct-role independent harness evaluator (no shell:spawn)."
+roles = ["test-runner", "harness-evaluator"]
+
+[[policies]]
+file = "policies/12-role-reporter-redactor-promoter.dw"
+doc_id = "airgap-role-reporter-redactor-promoter"
+layer = "role"
+priority = 12
+description = "Zero-network research reporter (unendorsed candidate read blocked), direct-role airgap redactor (secret:env / secret:research only), and zero-taint final promoter."
+roles = ["research-reporter", "airgap-redactor", "promoter"]
+
+[[policies]]
+file = "policies/20-workspace-airgap-sealed.dw"
+doc_id = "airgap-workspace-sealed"
+layer = "workspace"
+priority = 20
+description = "100% network-sealed workspace forbidding all HTTP, L4, WebSocket, and MCP calls including local inference endpoints."
+workspaces = ["airgap-sealed"]
+
+[[policies]]
+file = "policies/30-resource-protected.dw"
+doc_id = "airgap-resource-protected"
+layer = "resource"
+priority = 30
+description = "Hard locks for frozen evaluation harness, test-runner eval-scratch isolation, private model weights/secrets, audit logs, and control-plane policy configs."
+resource_tags = ["res:frozen-harness", "res:eval-scratch", "res:research-secrets", "res:audit-log", "res:policy-config"]
+
+[[keys]]
+agent_id = "airgap-intake-verifier"
+roles = ["intake-verifier"]
+workspace = "airgap-lab"
+env_var = "GRIMSEL_AIRGAP_INTAKE_VERIFIER_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "airgap-evolver-1"
+roles = ["evolver"]
+workspace = "airgap-lab"
+env_var = "GRIMSEL_AIRGAP_EVOLVER_LAB_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "airgap-evolver-1"
+roles = ["evolver"]
+workspace = "airgap-sealed"
+env_var = "GRIMSEL_AIRGAP_EVOLVER_SEALED_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "airgap-sub-evolver-1"
+roles = ["sub-evolver"]
+workspace = "airgap-lab"
+env_var = "GRIMSEL_AIRGAP_SUB_EVOLVER_KEY"
+require_delegation = true
+
+[[keys]]
+agent_id = "airgap-test-runner-1"
+roles = ["test-runner"]
+workspace = "airgap-sealed"
+env_var = "GRIMSEL_AIRGAP_TEST_RUNNER_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "airgap-evaluator-1"
+roles = ["harness-evaluator"]
+workspace = "airgap-sealed"
+env_var = "GRIMSEL_AIRGAP_EVALUATOR_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "airgap-reporter-1"
+roles = ["research-reporter"]
+workspace = "airgap-sealed"
+env_var = "GRIMSEL_AIRGAP_REPORTER_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "airgap-redactor"
+roles = ["airgap-redactor"]
+workspace = "airgap-sealed"
+env_var = "GRIMSEL_AIRGAP_REDACTOR_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "airgap-promoter-1"
+roles = ["promoter"]
+workspace = "airgap-sealed"
+env_var = "GRIMSEL_AIRGAP_PROMOTER_KEY"
+require_delegation = false

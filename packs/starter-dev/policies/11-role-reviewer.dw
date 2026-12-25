@@ -1,0 +1,32 @@
+// Layer 1 (role): Read-only code reviewer permissions (no shell:spawn host-binary escape).
+
+@id("role_reviewer_fs_read")
+@description("[direct: AWS:IAM.1,Aliyun:ram-user-login-check-v2] Allow reviewer principals read-only access to workspace files; write, delete, shell:spawn, and egress remain denied by default.")
+permit (
+    principal in Box::Role::"reviewer",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "~" ||
+    context.input.path like "~/*" ||
+    context.input.path == "{{workspace_root}}" ||
+    context.input.path like "{{workspace_root}}/*"
+};
+
+@id("role_reviewer_git_readonly")
+@description("[direct: AWS:IAM.21,Aliyun:ram-user-no-product-admin-access] Allow reviewer principals strictly single-argument shell:exec git inspection (status, diff, log) inside {{workspace_root}}; shell:spawn and extra flags (--no-index/--output/--ext-diff) are blocked.")
+permit (
+    principal in Box::Role::"reviewer",
+    action == Box::Action::"shell:exec",
+    resource
+)
+when {
+    context.input.program == "git" &&
+    context.input.arg_count == 1 &&
+    context.input.cwd == "{{workspace_root}}" &&
+    context.input has arg1 &&
+    (context.input.arg1 == "status" ||
+     context.input.arg1 == "diff" ||
+     context.input.arg1 == "log")
+};

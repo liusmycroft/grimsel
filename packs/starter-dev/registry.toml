@@ -1,0 +1,115 @@
+# Grimsel World Registry for starter-dev (Startup / Internet Engineering Baseline)
+# Declares objective facts only; all authorization and IFC rules live in policies/*.dw.
+
+[roles]
+coder = ["reviewer"]
+reviewer = []
+env-redactor = []
+deliverer = []
+
+[[agents]]
+id = "dev-coder-1"
+description = "Primary development coding agent."
+roles = ["coder"]
+endpoint = "dev-coder-1.internal:8443"
+
+[[agents]]
+id = "dev-reviewer-1"
+description = "Read-only pull request and code audit reviewer."
+roles = ["reviewer"]
+
+[[agents]]
+id = "dev-redactor"
+description = "Dedicated direct-role redactor daemon clearing secret:env outbox summaries."
+roles = ["env-redactor"]
+require_delegation = false
+
+[[agents]]
+id = "dev-deliverer"
+description = "Outbox artifact deliverer restricted to approved VCS and internal endpoints."
+roles = ["deliverer"]
+
+[[agents]]
+id = "dev-prod-auditor"
+description = "Scoped auditor attached to the prod-release workspace."
+workspaces = { "prod-release" = ["reviewer"] }
+
+# Wildcard fallback entries for ephemeral sandbox sessions (effective_roles only, never direct_roles).
+[[agents]]
+id = "oh-agent-server-*"
+description = "Dynamic OpenHands agent server sandbox."
+roles = ["coder"]
+require_delegation = false
+
+[[agents]]
+id = "oh-sb-*"
+description = "Dynamic OpenHands execution sandbox."
+roles = ["coder"]
+require_delegation = false
+
+[[agents]]
+id = "paseo-grimsel-*"
+description = "Dynamic Paseo workspace agent."
+roles = ["coder"]
+require_delegation = false
+
+[[resources]]
+id = "env-secrets"
+description = "Dotenv secret files carrying secret:env:dev confidentiality."
+match = ["fs:/**/.env", "fs:/**/.env.*", "fs:~/**/.env", "fs:~/**/.env.*"]
+tags = ["secret:env:dev"]
+
+[[resources]]
+id = "outbox"
+description = "Staged release notes and summaries awaiting env-redactor review."
+match = ["fs:{{workspace_root}}/outbox/**", "fs:~/proj/outbox/**"]
+tags = ["res:outbox"]
+
+[[resources]]
+id = "git-history"
+description = "Repository git metadata protected from destructive deletion."
+match = ["fs:{{workspace_root}}/.git/**", "fs:~/proj/.git/**"]
+tags = ["res:git-history"]
+
+[[resources]]
+id = "ci-workflows"
+description = "CI/CD pipeline definitions protected from unauthorized modification."
+match = ["fs:{{workspace_root}}/.github/workflows/**", "fs:~/proj/.github/workflows/**"]
+tags = ["res:ci-config"]
+
+[[resources]]
+id = "vault"
+description = "Internal secret vault cleared exclusively for clean secret:env payloads."
+match = ["http:vault.internal/**", "net:vault.internal"]
+tags = ["res:vault"]
+
+[[resources]]
+id = "internal-net"
+description = "Internal corporate engineering services."
+match = ["http:*.internal/**"]
+tags = ["res:internal-net"]
+
+[[resources]]
+id = "untrusted-web"
+description = "External web content tagged with untrusted:web integrity."
+match = ["http:untrusted.example/**"]
+tags = ["untrusted:web"]
+
+[[resources]]
+id = "issues-mcp"
+description = "External issue tracker MCP server."
+match = ["mcp:issues-mcp"]
+tags = ["untrusted:mcp:issues"]
+
+[[resources]]
+id = "docs-mcp"
+description = "External documentation MCP server."
+match = ["mcp:docs-mcp"]
+tags = ["untrusted:mcp:docs"]
+
+[[resources]]
+id = "task-status"
+description = "Bounded status signaling channel."
+match = ["channel:task-status"]
+enum_values = ["pending", "success", "failed"]
+max_bits = 8

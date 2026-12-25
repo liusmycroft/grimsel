@@ -1,0 +1,17 @@
+// Layer 2 (workspace): Production core financial workspace locks.
+
+@id("workspace_fin_core_prod_forbid_shell_spawn")
+@description("[direct: MLPS2.0-L3-8.1.4.4,AWS:BedrockAgentCore.7] Unconditionally block spawning external host binaries inside fin-core-prod (zero exemptions).")
+forbid (
+    principal,
+    action == Box::Action::"shell:spawn",
+    resource == Box::Resource::"fin-core-prod"
+);
+
+@id("workspace_fin_core_prod_forbid_external_mcp")
+@description("[direct: PCI-DSS-v4-1.3,AWS:CT.EC2.PV.8] Forbid all MCP calls inside the airgapped fin-core-prod workspace.")
+forbid (
+    principal,
+    action == Box::Action::"mcp:call",
+    resource == Box::Resource::"fin-core-prod"
+);

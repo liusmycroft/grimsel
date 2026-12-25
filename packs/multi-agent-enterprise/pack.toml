@@ -1,0 +1,258 @@
+# Grimsel Policy Pack Manifest: multi-agent-enterprise
+# Shelf: Workload Specialist (场景专精货架)
+
+[pack]
+id = "multi-agent-enterprise"
+name = "Multi-BU Enterprise & Outsourced Delegation Pack"
+version = "1.2.0"
+schema_version = "2.1.0"
+shelf = "workload"
+maturity_tier = "L3-strict"
+default_apply_mode = "replace"
+description = "Multi-department enterprise Landing Zone policy pack for multi-BU collaboration and outsourced multi-hop agent delegation. Benchmarks AWS Control Tower multi-account guardrails (including CT.STS.PV.1), IAM Access Analyzer, and Aliyun Resource Directory (RD) delegated-admin Account Groups. Enforces BU-isolated two-segment confidentiality classes (secret:bu_a / secret:bu_b), per-BU dbox-redactor daemons and deliverer roles, partitioned /tmp and contractor inbox/output isolation, cross-group A2A channel:bu-task-status enforcement, direct-role bu-intake-verifier endorsement, mandatory delegation for bu-worker and contractor-worker (including workspace fs:read), hop_count <= 2, risk >= 2 global quarantine, .env read/write locks, egress integrity guard, and handoff/shell/HTTP temporal limits."
+
+[compliance]
+aws_packs = [
+  "AWS Control Tower Detective Guardrails",
+  "AWS Control Tower RCP Controls (CT.STS.PV.1)",
+  "Operational Best Practices for AWS Identity and Access Management (IAM)",
+  "Operational Best Practices for DevOps",
+]
+aliyun_packs = [
+  "云治理中心合规实践",
+  "阿里云平台安全最佳实践",
+  "AccessKey及权限治理最佳实践",
+  "资源开启公网检测最佳实践",
+]
+control_ids = [
+  "AWS:CT.STS.PV.1",
+  "AWS:IAM.1",
+  "AWS:IAM.4",
+  "AWS:IAM_EXTERNAL_ACCESS_ANALYZER_ENABLED",
+  "AWS:CODEPIPELINE_REGION_FANOUT_CHECK",
+  "AWS:ACCOUNT_PART_OF_ORGANIZATIONS",
+  "AWS:EC2.8",
+  "AWS:S3.5",
+  "Aliyun:ram-policy-no-statements-with-admin-access-check",
+  "Aliyun:ram-user-login-check-v2",
+  "Aliyun:ram-user-no-policy-check",
+  "Aliyun:actiontrail-trail-intact-enabled",
+  "Aliyun:ecs-security-group-egress-not-all-access",
+  "Aliyun:oss-bucket-public-read-prohibited",
+]
+
+[analyzer]
+perimeter_file = "perimeter.json"
+compatible_builtin_presets = ["grimsel-standard", "grimsel-delegation-guard"]
+
+[runtime_controls]
+# Pair with `dbox-server --egress-budget-bytes <egress_budget_bytes_60s> --egress-budget-overhead-bytes 512` for concurrency-safe hard reservation.
+egress_budget_max_bytes = 1048576
+egress_budget_max_bytes_param = "egress_budget_bytes_60s"
+egress_budget_window_secs = 60
+risk_threshold = 2
+retention_secs = 3600
+audit_retention_days = 180
+
+[redactor]
+config_file = "redactor.toml"
+regional_configs = { "{{bu_workspaces[0]}}" = "redactor.toml", "{{bu_workspaces[1]}}" = "redactor-bu-analytics.toml" }
+
+[[params]]
+name = "bu_workspaces"
+type = "workspace_list"
+default = ["bu-payments", "bu-analytics", "contractor-sandbox"]
+description = "Strictly 3 distinct workspace IDs in fixed slot order [BU-A, BU-B, contractor]: [0] primary BU-A workspace (default: bu-payments), [1] secondary BU-B workspace (default: bu-analytics), [2] isolated outsourced contractor workspace (default: contractor-sandbox). All 3 entries must be unique."
+
+[[params]]
+name = "corp_internal_domain"
+type = "host_allowlist"
+default = ["*.corp.internal"]
+description = "Corporate intranet domain suffix permitted for internal TLS 443 egress."
+
+[[params]]
+name = "corp_vault_hosts"
+type = "host_allowlist"
+default = ["vault.corp.internal"]
+description = "Central corporate secret vault hosts tagged res:vault and cleared exclusively for clean secret:env payloads."
+
+[[params]]
+name = "bu_a_vault_hosts"
+type = "host_allowlist"
+default = ["vault-payments.corp.internal"]
+description = "BU-A dedicated internal vault hosts tagged res:bu-a-vault and cleared exclusively for secret:bu_a within bu_workspaces[0] (blocked from bu_workspaces[1])."
+
+[[params]]
+name = "bu_b_vault_hosts"
+type = "host_allowlist"
+default = ["vault-analytics.corp.internal"]
+description = "BU-B dedicated internal vault hosts tagged res:bu-b-vault and cleared exclusively for secret:bu_b within bu_workspaces[1] (blocked from bu_workspaces[0])."
+
+[[params]]
+name = "corp_bus_hosts"
+type = "host_allowlist"
+default = ["bus.corp.internal"]
+description = "Shared internal message and artifact bus hosts tagged res:shared-store."
+
+[[params]]
+name = "max_delegation_hops"
+type = "integer"
+default = 2
+description = "Strict maximum multi-hop delegation chain depth across BUs and contractors (valid range: 1..=3, aligned with built-in grimsel-standard and grimsel-delegation-guard presets)."
+
+[[params]]
+name = "handoff_fanout_limit_60s"
+type = "integer"
+default = 10
+description = "Maximum agent:handoff fan-out requests per workspace within a rolling 60-second window."
+
+[[params]]
+name = "egress_budget_bytes_60s"
+type = "integer"
+default = 1048576
+description = "Static single-request HTTP body cap and rolling 60-second delivered-response egress soft cap."
+
+[[policies]]
+file = "policies/00-global-guardrails.dw"
+doc_id = "multi-agent-global-guardrails"
+layer = "global"
+priority = 0
+description = "Global Landing Zone baseline: .env and host secret locks, approved-workspace shell/fs lock, BU-separated vault clearance, egress integrity guard, strict multi-hop delegation, mandatory delegation for bu-worker and contractor-worker (incl. fs:read), contractor exclusion from approval_verified, IMDS/loopback host+IP blocks, program_path escalation blocks, and handoff/shell/HTTP temporal limits."
+
+[[policies]]
+file = "policies/10-role-bu-orchestrator-worker.dw"
+doc_id = "multi-agent-role-bu"
+layer = "role"
+priority = 10
+description = "Business-unit orchestrator and delegated internal worker permissions scoped to BU paths, BU outboxes, contractor inbox, and per-BU /tmp."
+roles = ["bu-orchestrator", "bu-worker"]
+
+[[policies]]
+file = "policies/11-role-contractor-auditor.dw"
+doc_id = "multi-agent-role-contractor-auditor"
+layer = "role"
+priority = 11
+description = "Zero-egress outsourced contractor worker (read contractor/inbox, write contractor/output & /tmp/contractor, no shell:spawn) and read-only group compliance auditor (no shell:spawn)."
+roles = ["contractor-worker", "group-auditor"]
+
+[[policies]]
+file = "policies/12-role-corp-redactor-deliverer.dw"
+doc_id = "multi-agent-role-redactor-deliverer"
+layer = "role"
+priority = 12
+description = "Per-BU direct-role redactors (bu-a-redactor, bu-b-redactor), direct-role integrity endorser (bu-intake-verifier), and per-BU zero-taint deliverers (bu-a-deliverer, bu-b-deliverer)."
+roles = ["bu-intake-verifier", "bu-a-redactor", "bu-b-redactor", "bu-a-deliverer", "bu-b-deliverer"]
+
+[[policies]]
+file = "policies/20-workspace-bu-isolation.dw"
+doc_id = "multi-agent-workspace-bu-isolation"
+layer = "workspace"
+priority = 20
+description = "Bidirectional cross-BU data/vault/outbox/tmp/res_conf isolation, cross-group A2A handoff and channel:bu-task-status message locks, and strict zero-egress contractor workspace lockdown."
+workspaces = ["{{bu_workspaces[0]}}", "{{bu_workspaces[1]}}", "{{bu_workspaces[2]}}"]
+
+[[policies]]
+file = "policies/30-resource-protected.dw"
+doc_id = "multi-agent-resource-protected"
+layer = "resource"
+priority = 30
+description = "Hard tag-based locks for corporate baselines, audit trails, confidential-write prevention on contractor inbox/output, and restricted MCP gateways."
+resource_tags = ["res:corp-baseline", "res:audit-log", "res:contractor-inbox", "res:contractor-output", "res:restricted-mcp"]
+
+[[keys]]
+agent_id = "bu-payments-orch"
+roles = ["bu-orchestrator"]
+workspace = "{{bu_workspaces[0]}}"
+env_var = "GRIMSEL_BU_PAYMENTS_ORCH_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "bu-payments-worker-1"
+roles = ["bu-worker"]
+workspace = "{{bu_workspaces[0]}}"
+env_var = "GRIMSEL_BU_PAYMENTS_WORKER_KEY"
+require_delegation = true
+
+[[keys]]
+agent_id = "bu-analytics-orch"
+roles = ["bu-orchestrator"]
+workspace = "{{bu_workspaces[1]}}"
+env_var = "GRIMSEL_BU_ANALYTICS_ORCH_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "bu-analytics-worker-1"
+roles = ["bu-worker"]
+workspace = "{{bu_workspaces[1]}}"
+env_var = "GRIMSEL_BU_ANALYTICS_WORKER_KEY"
+require_delegation = true
+
+[[keys]]
+agent_id = "contractor-agent-1"
+roles = ["contractor-worker"]
+workspace = "{{bu_workspaces[2]}}"
+env_var = "GRIMSEL_CONTRACTOR_WORKER_KEY"
+require_delegation = true
+
+[[keys]]
+agent_id = "group-auditor-1"
+roles = ["group-auditor"]
+workspace = "{{bu_workspaces[0]}}"
+env_var = "GRIMSEL_GROUP_AUDITOR_PAYMENTS_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "group-auditor-1"
+roles = ["group-auditor"]
+workspace = "{{bu_workspaces[1]}}"
+env_var = "GRIMSEL_GROUP_AUDITOR_ANALYTICS_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "group-auditor-1"
+roles = ["group-auditor"]
+workspace = "{{bu_workspaces[2]}}"
+env_var = "GRIMSEL_GROUP_AUDITOR_CONTRACTOR_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "bu-intake-verifier-1"
+roles = ["bu-intake-verifier"]
+workspace = "{{bu_workspaces[0]}}"
+env_var = "GRIMSEL_BU_PAYMENTS_VERIFIER_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "bu-intake-verifier-1"
+roles = ["bu-intake-verifier"]
+workspace = "{{bu_workspaces[1]}}"
+env_var = "GRIMSEL_BU_ANALYTICS_VERIFIER_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "bu-a-redactor"
+roles = ["bu-a-redactor"]
+workspace = "{{bu_workspaces[0]}}"
+env_var = "GRIMSEL_BU_A_REDACTOR_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "bu-b-redactor"
+roles = ["bu-b-redactor"]
+workspace = "{{bu_workspaces[1]}}"
+env_var = "GRIMSEL_BU_B_REDACTOR_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "bu-a-deliverer-1"
+roles = ["bu-a-deliverer"]
+workspace = "{{bu_workspaces[0]}}"
+env_var = "GRIMSEL_BU_A_DELIVERER_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "bu-b-deliverer-1"
+roles = ["bu-b-deliverer"]
+workspace = "{{bu_workspaces[1]}}"
+env_var = "GRIMSEL_BU_B_DELIVERER_KEY"
+require_delegation = false

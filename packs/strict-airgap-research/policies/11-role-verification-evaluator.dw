@@ -1,0 +1,132 @@
+// Layer 1 (role): Zero-network isolated test runner and direct-role independent harness evaluator (v1.2.0).
+
+@id("role_test_runner_fs_read")
+@description("[direct: AWS:BedrockAgentCore.7] Allow zero-network test-runner principals to read repo, candidates, frozen evaluation harness, dedicated eval-scratch, and /tmp/test-runner.")
+permit (
+    principal in Box::Role::"test-runner",
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context.input.path == "{{target_repo_dir}}" ||
+    context.input.path like "{{target_repo_dir}}/*" ||
+    context.input.path == "{{candidates_dir}}" ||
+    context.input.path like "{{candidates_dir}}/*" ||
+    context.input.path == "{{frozen_harness_dir}}" ||
+    context.input.path like "{{frozen_harness_dir}}/*" ||
+    context.input.path == "/workspace/eval-scratch" ||
+    context.input.path like "/workspace/eval-scratch/*" ||
+    context.input.path == "/tmp/test-runner" ||
+    context.input.path like "/tmp/test-runner/*"
+};
+
+@id("role_test_runner_scratch_write")
+@description("[direct: AWS:ECS.5] Restrict test-runner writes exclusively to isolated /workspace/eval-scratch/* and /tmp/test-runner/* scratch directories.")
+permit (
+    principal in Box::Role::"test-runner",
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    context.input.path like "/workspace/eval-scratch/*" ||
+    context.input.path like "/tmp/test-runner/*"
+};
+
+@id("role_test_runner_shell_exec")
+@description("[direct: AWS:BedrockAgentCore.7] Allow zero-network test-runner principals to run virtual shell:exec test commands under {{target_repo_dir}}, /workspace/eval-scratch, or /tmp/test-runner.")
+permit (
+    principal in Box::Role::"test-runner",
+    action == Box::Action::"shell:exec",
+    resource
+)
+when {
+    context.input.cwd == "{{target_repo_dir}}" ||
+    context.input.cwd like "{{target_repo_dir}}/*" ||
+    context.input.cwd == "/workspace/eval-scratch" ||
+    context.input.cwd like "/workspace/eval-scratch/*" ||
+    context.input.cwd == "/tmp/test-runner" ||
+    context.input.cwd like "/tmp/test-runner/*"
+};
+
+@id("role_test_runner_shell_spawn")
+@description("[direct: AWS:BedrockAgentCore.7] Restrict zero-network test-runner shell:spawn strictly to allowlisted build/test binaries under {{target_repo_dir}}, /workspace/eval-scratch, or /tmp/test-runner.")
+permit (
+    principal in Box::Role::"test-runner",
+    action == Box::Action::"shell:spawn",
+    resource
+)
+when {
+    (context.input.cwd == "{{target_repo_dir}}" ||
+     context.input.cwd like "{{target_repo_dir}}/*" ||
+     context.input.cwd == "/workspace/eval-scratch" ||
+     context.input.cwd like "/workspace/eval-scratch/*" ||
+     context.input.cwd == "/tmp/test-runner" ||
+     context.input.cwd like "/tmp/test-runner/*") &&
+    ((context.input.program_path like "*/cargo" ||
+      context.input.program_path like "*/rustc" ||
+      context.input.program_path like "*/python3" ||
+      context.input.program_path like "*/pytest" ||
+      context.input.program_path like "*/make" ||
+      context.input.program_path like "*/cmake" ||
+      context.input.program_path like "*/ninja") ||
+     (context.input.program_path like "*/gcc" ||
+      context.input.program_path like "*/g++" ||
+      context.input.program_path like "*/clang" ||
+      context.input.program_path like "*/git" ||
+      context.input.program_path like "*/rg" ||
+      context.input.program_path like "*/fd"))
+};
+
+@id("role_harness_evaluator_fs_read")
+@description("[direct: Aliyun:ram-user-login-check-v2] Allow direct harness-evaluator principals read-only access to candidates, frozen harness, eval-scratch logs, and repo (no shell:spawn).")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("harness-evaluator") &&
+    (context.input.path == "{{candidates_dir}}" ||
+     context.input.path like "{{candidates_dir}}/*" ||
+     context.input.path == "{{frozen_harness_dir}}" ||
+     context.input.path like "{{frozen_harness_dir}}/*" ||
+     context.input.path == "/workspace/eval-scratch" ||
+     context.input.path like "/workspace/eval-scratch/*" ||
+     context.input.path == "{{target_repo_dir}}" ||
+     context.input.path like "{{target_repo_dir}}/*")
+};
+
+@id("role_harness_evaluator_review_status")
+@description("[direct: Aliyun:actiontrail-trail-intact-enabled] Allow direct harness-evaluator principals to record verification review verdicts.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("harness-evaluator")
+};
+
+@id("role_harness_evaluator_endorse")
+@description("[direct: AWS:BedrockAgentCore.7] Allow direct harness-evaluator principals to endorse only untrusted:candidate defects after frozen harness verification while preserving confidentiality.")
+permit (
+    principal,
+    action == Box::Action::"taint:endorse",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("harness-evaluator") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_integ_classes.isEmpty() &&
+    !context.dbox.transition.removed_integ_classes.isEmpty() &&
+    ["untrusted:candidate"].containsAll(context.dbox.transition.from_integ_classes) &&
+    ["untrusted:candidate"].containsAll(context.dbox.transition.removed_integ_classes) &&
+    context.dbox.transition.removed_conf.isEmpty()
+};

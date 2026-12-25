@@ -1,0 +1,165 @@
+# Grimsel Policy Pack Manifest: starter-dev
+# Shelf: Quickstart / Baseline (快速体验货架)
+
+[pack]
+id = "starter-dev"
+name = "Starter Dev & Coding Agent Baseline"
+version = "1.2.0"
+schema_version = "2.1.0"
+shelf = "quickstart"
+maturity_tier = "L1-starter"
+default_apply_mode = "replace"
+description = "Low-friction security baseline for startup and internet engineering teams running coding agents. Blocks host/cloud credential theft, IMDS/loopback SSRF (host + resolved IP), privilege escalation (program + canonical program_path + wrappers), untrusted-input destructive execution, and secret exfiltration while permitting approved package registries, VCS, and LLM APIs."
+
+[compliance]
+aws_packs = [
+  "CIS Critical Security Controls v8 - Implementation Group 1 (IG1)",
+  "Threat-Informed Security Best Practices (Fundamental)",
+  "Operational Best Practices for AWS Identity and Access Management",
+]
+aliyun_packs = [
+  "快速体验合规包",
+  "AccessKey及权限治理最佳实践",
+  "资源开启公网检测最佳实践",
+  "资源开启保护最佳实践",
+]
+control_ids = [
+  "AWS:IAM.1",
+  "AWS:IAM.4",
+  "AWS:CodeBuild.2",
+  "AWS:EC2.8",
+  "AWS:EC2.2",
+  "AWS:S3.1",
+  "AWS:S3.2",
+  "AWS:BACKUP_RECOVERY_POINT_MANUAL_DELETION_DISABLED",
+  "AWS:CODEBUILD_PROJECT_ENVIRONMENT_PRIVILEGED_CHECK",
+  "Aliyun:root-ak-check",
+  "Aliyun:ram-user-login-check-v2",
+  "Aliyun:security-center-leak-ak-check",
+  "Aliyun:ecs-security-group-egress-not-all-access",
+  "Aliyun:ecs-instance-deletion-protection-enabled",
+  "Aliyun:oss-bucket-versioning-enabled",
+]
+
+[analyzer]
+perimeter_file = "perimeter.json"
+compatible_builtin_presets = ["grimsel-standard", "grimsel-delegation-guard"]
+
+[[params]]
+name = "workspace_root"
+type = "posix_dir"
+default = "/workspace"
+description = "Primary workspace directory exposed to coding and review agents."
+
+[[params]]
+name = "allowed_llm_hosts"
+type = "host_allowlist"
+default = [
+  "api.anthropic.com",
+  "api.openai.com",
+  "generativelanguage.googleapis.com",
+  "dashscope.aliyuncs.com",
+  "api.deepseek.com",
+]
+description = "Approved LLM API endpoints reachable by the coder role."
+
+[[params]]
+name = "allowed_registry_hosts"
+type = "host_allowlist"
+default = [
+  "crates.io",
+  "index.crates.io",
+  "static.crates.io",
+  "registry.npmjs.org",
+  "pypi.org",
+  "files.pythonhosted.org",
+  "github.com",
+  "api.github.com",
+]
+description = "Approved package registries and VCS hosts."
+
+[[params]]
+name = "max_delegation_hops"
+type = "integer"
+default = 3
+description = "Maximum allowed multi-hop delegation chain depth (valid range: 1..=3, aligned with built-in grimsel-standard and grimsel-delegation-guard presets)."
+
+[[policies]]
+file = "policies/00-global-guardrails.dw"
+doc_id = "starter-global-guardrails"
+layer = "global"
+priority = 0
+description = "Global host credential isolation, IMDS/loopback host+IP SSRF blocks, program_path privilege escalation blocks, delegation limits, and positive-inclusion IFC."
+
+[[policies]]
+file = "policies/10-role-coder.dw"
+doc_id = "starter-role-coder"
+layer = "role"
+priority = 10
+description = "Developer coding agent permissions with explicit registry and LLM endpoint allowlists."
+roles = ["coder"]
+
+[[policies]]
+file = "policies/11-role-reviewer.dw"
+doc_id = "starter-role-reviewer"
+layer = "role"
+priority = 11
+description = "Read-only code review role restricted to fs:read and single-arg shell:exec git inspection (no shell:spawn)."
+roles = ["reviewer"]
+
+[[policies]]
+file = "policies/12-role-redactor-deliverer.dw"
+doc_id = "starter-role-redactor-deliverer"
+layer = "role"
+priority = 12
+description = "Direct-role secret:env declassification and allowlisted outbox delivery."
+roles = ["env-redactor", "deliverer"]
+
+[[policies]]
+file = "policies/20-workspace-prod-release.dw"
+doc_id = "starter-workspace-prod-release"
+layer = "workspace"
+priority = 20
+description = "Tightened internal-only egress inside the prod-release workspace."
+workspaces = ["prod-release"]
+
+[[policies]]
+file = "policies/30-resource-protected.dw"
+doc_id = "starter-resource-protected"
+layer = "resource"
+priority = 30
+description = "Tag-driven deletion and mutation protection for git history and CI workflow files and directories."
+resource_tags = ["res:git-history", "res:ci-config"]
+
+[[keys]]
+agent_id = "dev-coder-1"
+roles = ["coder"]
+env_var = "GRIMSEL_DEV_CODER_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "dev-reviewer-1"
+roles = ["reviewer"]
+env_var = "GRIMSEL_DEV_REVIEWER_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "dev-prod-auditor"
+roles = ["reviewer"]
+workspace = "prod-release"
+env_var = "GRIMSEL_DEV_PROD_AUDITOR_KEY"
+require_delegation = false
+
+# Optional dbox-redactor daemon key: starter-dev ships without a mandatory redactor.toml;
+# operators adopting automated secret:env outbox declassification supply their own redactor.toml.
+[[keys]]
+agent_id = "dev-redactor"
+roles = ["env-redactor"]
+env_var = "GRIMSEL_REDACTOR_KEY"
+require_delegation = false
+
+[[keys]]
+agent_id = "dev-deliverer"
+roles = ["deliverer"]
+env_var = "GRIMSEL_DELIVERER_KEY"
+require_delegation = false

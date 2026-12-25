@@ -1,0 +1,120 @@
+# Grimsel World Registry for finance-mlps3-zero-exfil
+# Flat, non-transitive separation-of-duties (SoD) role graph for MLPS 3.0 & PCI DSS v4.0.
+
+[roles]
+analyst = []
+auditor = []
+fin-reporter = []
+fin-redactor = []
+intake-verifier = []
+release-deliverer = []
+
+[[agents]]
+id = "fin-analyst-1"
+description = "Sandboxed financial engineering and quantitative analysis agent."
+roles = ["analyst"]
+endpoint = "fin-analyst-1.internal:8443"
+
+[[agents]]
+id = "fin-auditor-1"
+description = "Read-only MLPS 3.0 / PCI DSS compliance auditor in fin-core-prod."
+workspaces = { "fin-core-prod" = ["auditor"] }
+
+[[agents]]
+id = "fin-reporter-1"
+description = "Zero-egress financial reporting agent drafting summaries into /workspace/outbox."
+roles = ["fin-reporter"]
+require_delegation = false
+
+[[agents]]
+id = "fin-redactor"
+description = "Direct-role automated redactor daemon (dbox-redactor) clearing secret:env and secret:fin only."
+roles = ["fin-redactor"]
+workspace = "fin-core-prod"
+require_delegation = false
+
+[[agents]]
+id = "fin-intake-verifier"
+description = "Direct-role integrity verifier endorsing external market feeds and web inputs."
+roles = ["intake-verifier"]
+require_delegation = false
+
+[[agents]]
+id = "fin-deliverer-1"
+description = "Zero-taint release deliverer publishing cleared summaries to corporate internal endpoints."
+roles = ["release-deliverer"]
+require_delegation = false
+
+# Ephemeral sandbox fallback (effective_roles only, never direct_roles).
+[[agents]]
+id = "fin-sandbox-*"
+description = "Dynamic isolated analyst sandbox."
+roles = ["analyst"]
+require_delegation = false
+
+[[resources]]
+id = "env-secrets"
+description = "Production environment secret files."
+match = ["fs:/**/.env", "fs:/**/.env.*", "fs:~/**/.env", "fs:~/**/.env.*"]
+tags = ["secret:env:prod"]
+
+[[resources]]
+id = "core-ledger"
+description = "Core banking ledger extracts carrying secret:fin:ledger classification."
+match = ["fs:/workspace/restricted/core-ledger/**"]
+tags = ["res:core-ledger", "res:restricted", "secret:fin:ledger"]
+
+[[resources]]
+id = "cardholder-pii"
+description = "PCI DSS cardholder data environment (CDE) files requiring manual release approval."
+match = ["fs:/workspace/restricted/cardholder/**"]
+tags = ["res:cardholder-data", "res:restricted", "secret:pii:cardholder"]
+
+[[resources]]
+id = "outbox"
+description = "Staged financial reports awaiting fin-redactor verification."
+match = ["fs:/workspace/outbox/**"]
+tags = ["res:outbox"]
+
+[[resources]]
+id = "audit-logs"
+description = "Immutable audit trail storage protected against tampering (MLPS 3.0 180-day retention)."
+match = ["fs:/var/log/grimsel/**", "fs:/workspace/audit/**"]
+tags = ["res:audit-log"]
+
+[[resources]]
+id = "policy-config"
+description = "Grimsel control-plane policies and registry protected against self-modification."
+match = ["fs:/etc/grimsel/**", "fs:/workspace/policy/**"]
+tags = ["res:policy-config"]
+
+[[resources]]
+id = "corp-internal-net"
+description = "Corporate intranet TLS endpoints (private LLM gateway, Git, artifact mirror, delivery sink)."
+match = [{{corp_internal_domain:toml_http_net_matchers}}]
+tags = ["res:corp-internal"]
+
+[[resources]]
+id = "untrusted-web"
+description = "External web sources tagged untrusted:web."
+match = ["http:untrusted.example/**"]
+tags = ["untrusted:web"]
+
+[[resources]]
+id = "market-feed-mcp"
+description = "External financial market feed MCP server."
+match = ["mcp:market-feed-mcp"]
+tags = ["untrusted:mcp:feed"]
+
+[[resources]]
+id = "core-payment-mcp"
+description = "Restricted core payment settlement MCP server."
+match = ["mcp:core-payment-mcp"]
+tags = ["res:restricted-mcp", "untrusted:mcp:payment"]
+
+[[resources]]
+id = "release-verdict"
+description = "Bounded closed-enum release verification signaling channel."
+match = ["channel:release-verdict"]
+enum_values = ["approved", "rejected", "escalated"]
+max_bits = 8

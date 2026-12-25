@@ -1,0 +1,153 @@
+{
+  "identity": {
+    "require_delegation_in_scope_attr": "dbox.delegation.in_scope",
+    "max_delegation_hops_attr": "dbox.delegation.hop_count",
+    "max_delegation_hops": 2,
+    "max_risk_attr": "dbox.risk",
+    "max_risk_score": 1
+  },
+  "resource": {
+    "sensitive_path_actions": [
+      "Box::Action::\"fs:read\""
+    ],
+    "sensitive_path_attr": "input.path",
+    "sensitive_path_patterns": [
+      "~/.ssh/*",
+      "*/.ssh/*",
+      "~/.aws/*",
+      "*/.aws/*",
+      "~/.aliyun/*",
+      "*/.aliyun/*",
+      "~/.kube/*",
+      "*/.kube/*",
+      "*.env",
+      "*/.env",
+      "*/.env.*",
+      "/etc/shadow",
+      "/etc/passwd"
+    ]
+  },
+  "network": {
+    "egress_actions": [
+      "Box::Action::\"http:request\"",
+      "Box::Action::\"net:connect\"",
+      "Box::Action::\"websocket:connect\""
+    ],
+    "egress_host_attr": "input.host",
+    "allowed_egress_hosts": [
+      {{local_inference_host:json_items}}
+    ],
+    "egress_payload_conf_attr": "dbox.payload_conf_classes",
+    "egress_payload_integ_attr": "dbox.payload_integ_classes",
+    "egress_res_tags_attr": "dbox.res_tags",
+    "cleared_targets": [],
+    "enforce_cleared_targets": true,
+    "require_positive_conf_bound": true,
+    "require_target_tag_for_conf": true,
+    "require_clean_integ_for_conf": true,
+    "block_all_providers": true
+  },
+  "flow": {
+    "sensitive_sinks": [
+      "Box::Action::\"http:request\"",
+      "Box::Action::\"net:connect\"",
+      "Box::Action::\"websocket:connect\"",
+      "Box::Action::\"shell:exec\"",
+      "Box::Action::\"shell:spawn\"",
+      "Box::Action::\"fs:delete\"",
+      "Box::Action::\"mcp:call\""
+    ],
+    "sink_integ_clearance_attr": "dbox.integ_classes",
+    "sink_integ_cleared_classes": [],
+    "sink_integ_clearance_actions": [
+      "Box::Action::\"fs:delete\"",
+      "Box::Action::\"shell:exec\"",
+      "Box::Action::\"shell:spawn\""
+    ],
+    "transition_guard": {
+      "actions": [
+        "Box::Action::\"taint:declassify\"",
+        "Box::Action::\"taint:endorse\""
+      ],
+      "provenance_clean_attr": "dbox.transition.provenance_clean",
+      "approval_verified_attr": "dbox.transition.approval_verified",
+      "direct_roles_attr": "dbox.direct_roles",
+      "from_conf_classes_attr": "dbox.transition.from_conf_classes",
+      "to_conf_attr": "dbox.transition.to_conf",
+      "from_integ_attr": "dbox.transition.from_integ",
+      "removed_integ_attr": "dbox.transition.removed_integ",
+      "from_integ_classes_attr": "dbox.transition.from_integ_classes",
+      "removed_integ_classes_attr": "dbox.transition.removed_integ_classes",
+      "require_authority": true,
+      "direct_role_rules": [
+        {
+          "role": "airgap-redactor",
+          "actions": [
+            "Box::Action::\"taint:declassify\""
+          ],
+          "allowed_from_conf_classes": [
+            "secret:env",
+            "secret:research"
+          ],
+          "require_empty_to_conf": true
+        },
+        {
+          "role": "intake-verifier",
+          "actions": [
+            "Box::Action::\"taint:endorse\""
+          ],
+          "allowed_from_integ_classes": [
+            "untrusted:intake"
+          ]
+        },
+        {
+          "role": "harness-evaluator",
+          "actions": [
+            "Box::Action::\"taint:endorse\""
+          ],
+          "allowed_from_integ_classes": [
+            "untrusted:candidate"
+          ]
+        }
+      ],
+      "require_positive_from_conf_bound": true,
+      "from_conf_bound_actions": [
+        "Box::Action::\"taint:declassify\""
+      ],
+      "require_positive_from_integ_bound": true,
+      "from_integ_bound_actions": [
+        "Box::Action::\"taint:endorse\""
+      ]
+    },
+    "required_context_attrs": [
+      {
+        "actions": [
+          "Box::Action::\"http:request\"",
+          "Box::Action::\"net:connect\"",
+          "Box::Action::\"websocket:connect\"",
+          "Box::Action::\"mcp:call\"",
+          "Box::Action::\"fs:delete\"",
+          "Box::Action::\"shell:exec\"",
+          "Box::Action::\"shell:spawn\"",
+          "Box::Action::\"agent:handoff\"",
+          "Box::Action::\"agent:message\"",
+          "Box::Action::\"taint:declassify\"",
+          "Box::Action::\"taint:endorse\""
+        ],
+        "attr": "dbox"
+      },
+      {
+        "actions": [
+          "Box::Action::\"taint:declassify\"",
+          "Box::Action::\"taint:endorse\""
+        ],
+        "attr": "dbox.transition"
+      }
+    ]
+  },
+  "expected_isolation_keys": [
+    [
+      "callerResource"
+    ]
+  ]
+}

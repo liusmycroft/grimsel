@@ -1,0 +1,143 @@
+# Grimsel World Registry for saas-privacy-residency
+# Enforces strict EU/CN jurisdiction isolation via distinct projected confidentiality classes
+# (secret:pii_eu vs secret:pii_cn) and workspace-scoped agent role bindings (zero unscoped global roles).
+
+[roles]
+saas-coder = ["auditor"]
+auditor = []
+privacy-analyst = []
+eu-pii-redactor = []
+cn-pii-redactor = []
+eu-deliverer = []
+cn-deliverer = []
+
+[[agents]]
+id = "saas-coder-1"
+description = "Workspace-scoped SaaS product engineering agent (excluded from raw PII directories)."
+workspaces = { "{{eu_workspace_id}}" = ["saas-coder"], "{{cn_workspace_id}}" = ["saas-coder"] }
+endpoint = "saas-coder-1.internal:8443"
+
+[[agents]]
+id = "saas-auditor-1"
+description = "Read-only SOC 2 / ISO 27001 compliance auditor across EU and CN workspaces."
+workspaces = { "{{eu_workspace_id}}" = ["auditor"], "{{cn_workspace_id}}" = ["auditor"] }
+
+[[agents]]
+id = "privacy-analyst-1"
+description = "Workspace-scoped zero-egress privacy analyst processing same-region PII into same-region outbox."
+workspaces = { "{{eu_workspace_id}}" = ["privacy-analyst"], "{{cn_workspace_id}}" = ["privacy-analyst"] }
+require_delegation = false
+
+[[agents]]
+id = "eu-pii-redactor"
+description = "Direct-role EU automated PII redactor daemon (dbox-redactor) declassifying secret:pii_eu and secret:env only."
+roles = ["eu-pii-redactor"]
+workspace = "{{eu_workspace_id}}"
+require_delegation = false
+
+[[agents]]
+id = "cn-pii-redactor"
+description = "Direct-role CN automated PII redactor daemon (dbox-redactor) declassifying secret:pii_cn and secret:env only."
+roles = ["cn-pii-redactor"]
+workspace = "{{cn_workspace_id}}"
+require_delegation = false
+
+[[agents]]
+id = "eu-deliverer-1"
+description = "Zero-taint EU release deliverer restricted to EU-resident corporate endpoints."
+roles = ["eu-deliverer"]
+workspace = "{{eu_workspace_id}}"
+require_delegation = false
+
+[[agents]]
+id = "cn-deliverer-1"
+description = "Zero-taint CN release deliverer restricted to CN-resident corporate endpoints."
+roles = ["cn-deliverer"]
+workspace = "{{cn_workspace_id}}"
+require_delegation = false
+
+# Ephemeral coding sandbox fallback (workspace-scoped, effective_roles only, never direct_roles).
+[[agents]]
+id = "saas-dev-*"
+description = "Dynamic SaaS development sandbox bound strictly to approved residency workspaces."
+workspaces = { "{{eu_workspace_id}}" = ["saas-coder"], "{{cn_workspace_id}}" = ["saas-coder"] }
+require_delegation = false
+
+[[resources]]
+id = "env-secrets"
+description = "Service environment secret files carrying secret:env:saas."
+match = ["fs:/**/.env", "fs:/**/.env.*", "fs:~/**/.env", "fs:~/**/.env.*"]
+tags = ["secret:env:saas"]
+
+[[resources]]
+id = "eu-pii-data"
+description = "EU customer PII datasets governed by GDPR localization (projects to secret:pii_eu)."
+match = ["fs:/workspace/pii/eu/**"]
+tags = ["res:eu-pii", "secret:pii_eu:customer"]
+
+[[resources]]
+id = "cn-pii-data"
+description = "China mainland customer PII datasets governed by PIPL localization (projects to secret:pii_cn)."
+match = ["fs:/workspace/pii/cn/**"]
+tags = ["res:cn-pii", "secret:pii_cn:customer"]
+
+[[resources]]
+id = "public-staging"
+description = "Publicly shared marketing, docs, and release artifact staging directory."
+match = ["fs:/workspace/public/**"]
+tags = ["res:public-staging"]
+
+[[resources]]
+id = "eu-outbox"
+description = "EU-resident staged privacy reports awaiting eu-pii-redactor scanning."
+match = ["fs:/workspace/outbox/eu/**"]
+tags = ["res:outbox", "res:eu-outbox"]
+
+[[resources]]
+id = "cn-outbox"
+description = "CN-resident staged privacy reports awaiting cn-pii-redactor scanning."
+match = ["fs:/workspace/outbox/cn/**"]
+tags = ["res:outbox", "res:cn-outbox"]
+
+[[resources]]
+id = "vault"
+description = "Regional corporate secret vaults cleared exclusively for clean secret:env payloads."
+match = [{{eu_vault_hosts:toml_http_net_matchers}}, {{cn_vault_hosts:toml_http_net_matchers}}]
+tags = ["res:vault"]
+
+[[resources]]
+id = "eu-pii-vault"
+description = "EU-resident encrypted PII storage vault cleared exclusively for clean secret:pii_eu payloads inside {{eu_workspace_id}}."
+match = [{{eu_pii_vault_hosts:toml_http_net_matchers}}]
+tags = ["res:eu-pii-vault"]
+
+[[resources]]
+id = "cn-pii-vault"
+description = "CN-resident encrypted PII storage vault cleared exclusively for clean secret:pii_cn payloads inside {{cn_workspace_id}}."
+match = [{{cn_pii_vault_hosts:toml_http_net_matchers}}]
+tags = ["res:cn-pii-vault"]
+
+[[resources]]
+id = "eu-crm-mcp"
+description = "EU-hosted CRM MCP server."
+match = ["mcp:eu-crm-mcp"]
+tags = ["res:eu-resident-mcp", "untrusted:mcp:eu-crm"]
+
+[[resources]]
+id = "cn-crm-mcp"
+description = "China-mainland hosted CRM MCP server."
+match = ["mcp:cn-crm-mcp"]
+tags = ["res:cn-resident-mcp", "untrusted:mcp:cn-crm"]
+
+[[resources]]
+id = "untrusted-web"
+description = "External web sources tagged untrusted:web."
+match = ["http:untrusted.example/**"]
+tags = ["untrusted:web"]
+
+[[resources]]
+id = "privacy-audit-channel"
+description = "Bounded privacy audit verdict signaling channel."
+match = ["channel:privacy-audit"]
+enum_values = ["compliant", "redacted", "blocked"]
+max_bits = 8

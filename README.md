@@ -238,6 +238,47 @@ GRIMSEL_REDACTOR_OUTBOX_DIR=/path/to/outbox \
 
 All completion, status-update, declassification, and approval endpoints are public HTTP/SSE APIs, so external DLP scanners, ticketing systems, or custom review services can integrate directly using the same workflow.
 
+## Built-in Policy Packs (`grimsel pack`)
+
+Grimsel embeds six parameterized policy packs under [packs/](packs/), each bundling a manifest (`pack.toml`), Global Registry (`registry.toml`), safety perimeter (`perimeter.json`), layered Dogwood policies (`policies/*.dw`), and optional `dbox-redactor` configs (`redactor*.toml`).
+
+| Pack ID | Shelf | Tier | Primary Scope |
+|---|---|---|---|
+| `starter-dev` | `quickstart` | `L1-starter` | Coding-agent baseline with credential blocks, SSRF/privilege guards, and approved LLM/package registries |
+| `cloud-devsecops-genai` | `scenario` | `L2-standard-plus` | Cloud DevSecOps & GenAI/MCP defense-in-depth with IaC/CLI guards, prompt-injection barriers, and redactor handoff |
+| `finance-mlps3-zero-exfil` | `compliance` | `L3-strict` | Zero-exfiltration controls for MLPS 2.0 Level 3, PCI DSS v4.0, and RMiT with non-transitive separation of duties and WORM locks |
+| `saas-privacy-residency` | `compliance` | `L2-standard-plus` | Cross-border EU/CN data residency and PII isolation aligned with SOC 2, ISO/IEC 27001, GDPR, and PIPL with dual-region redactors |
+| `multi-agent-enterprise` | `workload` | `L3-strict` | Multi-BU isolation and multi-hop delegation limits with per-BU confidentiality classes and mediated A2A channels |
+| `strict-airgap-research` | `workload` | `L3-strict` | Zero-internet air-gapped R&D and self-improvement pipeline controls with host mount isolation and sentinel egress freeze |
+
+Select, verify, deploy, inspect, and roll back packs via `grimsel pack`:
+
+```bash
+# Discover built-in packs and inspect metadata, parameters, policies, and declared Agent Keys
+grimsel pack list
+grimsel pack list --shelf compliance
+grimsel pack inspect starter-dev
+
+# Run the 5-question selection wizard (or pass a pack ID directly) to generate pack-values.toml
+grimsel pack init --out ./pack-values.toml
+
+# Render and validate Registry/Redactor configs plus all 5 grimsel-analyzer formal gates
+grimsel pack verify starter-dev --values ./pack-values.toml
+
+# Verify and atomically commit Registry + layered policies via POST /v1/bundles/apply,
+# mint declared Agent Keys into 0600 pack.env, or materialize locally with --offline / --dry-run
+grimsel pack apply starter-dev --values ./pack-values.toml --out ./out/starter-dev
+
+# Export a standalone local pack directory for customization
+grimsel pack export starter-dev --out ./custom-pack --param workspace_root=/srv/app
+
+# Inspect the active deployed pack or revoke minted keys and atomically restore the pre-pack baseline
+grimsel pack status
+grimsel pack detach
+```
+
+Online deployments submit the rendered Global Registry and layered `.dw` policy documents together through the atomic control-plane endpoint `POST /v1/bundles/apply` (supporting `replace` and `merge` modes with `expected_generation` CAS checks), ensuring the PDP transitions in a single `redb` transaction without partial state.
+
 ## Managing Governance via the `grimsel` CLI
 
 Governance subcommands automatically resolve `--url` (from `--url` / `--server-url` / `--grimsel-url`, `GRIMSEL_SERVER_URL`, `GRIMSEL_PDP_URL`, `DBOX_PDP_URL`, `~/.grimsel/state.json`, or `http://127.0.0.1:8080`) and `--key` (from `--key`, `GRIMSEL_ADMIN_KEY`, `DBOX_ADMIN_TOKEN`, or `~/.grimsel/credentials.env`), and support `--json` output:
@@ -300,6 +341,7 @@ All governance endpoints require Bearer authentication (`Admin Key` for manageme
 | Health, Metrics & Schema | `GET /v1/health`, `GET /v1/metrics`, `GET /v1/schema`, `GET /v1/verification/bundle` |
 | Global Registry | `GET/PUT /v1/registry`, `GET/POST /v1/registry/agents` (v1 `GET` returns a JSON array `AgentEntry[]`), `PUT/DELETE /v1/registry/agents/{id}`, `GET/POST /v1/registry/resources` (v1 `GET` returns a JSON array `ResourceEntry[]`), `PUT/DELETE /v1/registry/resources/{id}`, `GET /v1/registry/roles`, `PUT/DELETE /v1/registry/roles/{id}`, `POST /v1/registry/rollback` |
 | Policy Documents & History | `GET/PUT /v1/policies`, `POST /v1/policies/validate`, `GET /v1/policies/history`, `GET /v1/policies/history/{generation}`, `POST /v1/policies/rollback`, `GET /v1/policies/documents`, `GET/PUT/DELETE /v1/policies/documents/{doc_id}`, `PATCH /v1/policies/documents/{doc_id}/enabled`, `POST /v1/policies/documents/validate` |
+| Atomic Policy Bundles | `POST /v1/bundles/apply` (`replace` / `merge` atomic commit of registry and layered policy documents with `expected_generation` CAS) |
 | Roles & Resource Groups | `GET /v1/roles`, `PUT/DELETE /v1/roles/{role_id}`, `GET/PUT /v1/agents/{agent_id}/roles`, `GET /v1/resources/groups`, `GET/PUT/DELETE /v1/resources/groups/{group_id}` |
 | Keys, Delegation & Approvals | `GET/POST /v1/keys`, `DELETE /v1/keys/{key_id}`, `POST /v1/keys/{key_id}/revoke`, `GET/POST /v1/tokens`, `DELETE /v1/tokens/{token_id}`, `POST /v1/tokens/{token_id}/revoke`, `POST /v1/delegate/root`, `POST /v1/approvals`, `POST /v1/taint/approval` |
 | Data Plane, Operations & Audit | `POST /v1/decide`, `POST /v1/record`, `POST /v1/agents/heartbeat`, `GET /v1/events`, `GET /v1/operations/completions`, `GET /v1/operations/completions/stream`, `PATCH /v1/operations/completions/{id}/status`, `GET /v1/operations/{request_id}`, `GET /v1/audit/decisions`, `GET /v1/audit/stream` |

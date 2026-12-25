@@ -56,8 +56,9 @@ pub use taint::{
 pub use wire::{
     AdvanceEpochRequest, AdvanceEpochResponse, AgentRestriction, AgentRestrictionSource,
     AgentRoleBinding, AgentRolesResponse, AgentSummary, AgentsQuery, AgentsResponse, ApiError,
-    AuditDecisionsQuery, AuditDecisionsResponse, AuditDelegationInfo, AuditStreamQuery,
-    AuditTaintInfo, CloseTaskRequest, CloseTaskResponse, CompletionsQuery, CompletionsResponse,
+    ApplyBundlePolicyDocument, ApplyBundleRequest, ApplyBundleResponse, AuditDecisionsQuery,
+    AuditDecisionsResponse, AuditDelegationInfo, AuditStreamQuery, AuditTaintInfo, BundleApplyMode,
+    CloseTaskRequest, CloseTaskResponse, CompletionsQuery, CompletionsResponse,
     CompletionsStreamQuery, CreateKeyRequest, CreateKeyResponse, CreateTokenRequest,
     CreateTokenResponse, DecideRequest, DecideResponse, DecisionAuditRecord, DecisionKind,
     DeclassifyRequest, DeclassifyResponse, DeleteGroupScopedSetsResponse, DeleteMcpSchemaResponse,

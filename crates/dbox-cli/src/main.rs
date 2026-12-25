@@ -38,6 +38,7 @@ use dbox_cli::openhands::{
     print_openhands_install_summary, run_openhands_attach, run_openhands_detach,
     run_openhands_install,
 };
+use dbox_cli::pack::{PackCommand, dispatch_pack_command};
 use dbox_cli::paseo::{
     PaseoInstallOptions, print_paseo_install_summary, run_paseo_detach, run_paseo_install,
 };
@@ -74,6 +75,9 @@ enum Commands {
 
     /// Initialize, inspect, or detach InferRSI security gateway workflows
     Rsi(RsiCommand),
+
+    /// Browse, initialize, verify, apply, export, and detach Grimsel Policy Packs
+    Pack(PackCommand),
 
     /// Show health and integration status of Grimsel, OpenHands, and Paseo
     Status {
@@ -1762,6 +1766,9 @@ fn run() -> Result<ExitCode> {
                 }
             }
         },
+        Commands::Pack(cmd) => {
+            return dispatch_pack_command(cmd, &layout, &runner, &client);
+        }
         Commands::Status { json } => {
             let report = collect_status(&layout, &client)?;
             print_status(&report, json)?;
@@ -3248,5 +3255,126 @@ mod tests {
         ] {
             Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
         }
+    }
+
+    #[test]
+    fn parse_pack_subcommands_and_reject_scan() {
+        for argv in [
+            vec!["grimsel", "pack", "list"],
+            vec!["grimsel", "pack", "list", "--shelf", "compliance", "--json"],
+            vec!["grimsel", "pack", "inspect", "starter-dev", "--json"],
+            vec!["grimsel", "pack", "init", "--non-interactive", "--json"],
+            vec![
+                "grimsel",
+                "pack",
+                "init",
+                "cloud-devsecops-genai",
+                "--out",
+                "/tmp/vals.toml",
+                "--param",
+                "mcp_rate_limit_60s=50",
+                "--non-interactive",
+                "--force",
+                "--json",
+            ],
+            vec![
+                "grimsel",
+                "pack",
+                "verify",
+                "starter-dev",
+                "--values",
+                "/tmp/vals.toml",
+                "--param",
+                "max_delegation_hops=2",
+                "--analyzer-bin",
+                "/usr/local/bin/grimsel-analyzer",
+                "--json",
+            ],
+            vec![
+                "grimsel",
+                "pack",
+                "apply",
+                "cloud-devsecops-genai",
+                "--values",
+                "/tmp/vals.toml",
+                "--param",
+                "egress_budget_bytes_60s=524288",
+                "--pdp-url",
+                "http://127.0.0.1:8080",
+                "--admin-key",
+                concat!("grk_", "adm_", "testkey"),
+                "--mode",
+                "replace",
+                "--out",
+                "/tmp/out",
+                "--offline",
+                "--dry-run",
+                "--skip-analyzer",
+                "--analyzer-bin",
+                "/usr/local/bin/grimsel-analyzer",
+                "--no-keys",
+                "--ttl-secs",
+                "3600",
+                "--force",
+                "--json",
+            ],
+            vec![
+                "grimsel",
+                "pack",
+                "apply",
+                "cloud-devsecops-genai",
+                "--online",
+                "--issue-keys",
+                "--json",
+            ],
+            vec![
+                "grimsel",
+                "pack",
+                "export",
+                "starter-dev",
+                "--out",
+                "/tmp/export",
+                "--values",
+                "/tmp/vals.toml",
+                "--param",
+                "workspace_root=/srv/app",
+                "--force",
+                "--json",
+            ],
+            vec!["grimsel", "pack", "status", "--json"],
+            vec![
+                "grimsel",
+                "pack",
+                "detach",
+                "--pdp-url",
+                "http://127.0.0.1:8080",
+                "--admin-key",
+                concat!("grk_", "adm_", "testkey"),
+                "--dry-run",
+                "--json",
+            ],
+        ] {
+            Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
+        }
+
+        // Unsupported subcommand `grimsel pack scan` must be rejected.
+        assert!(Cli::try_parse_from(["grimsel", "pack", "scan"]).is_err());
+
+        // Conflicting deploy override flags must be rejected by clap.
+        assert!(
+            Cli::try_parse_from(["grimsel", "pack", "apply", "starter-dev", "--offline", "--online"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "grimsel",
+                "pack",
+                "apply",
+                "starter-dev",
+                "--no-keys",
+                "--issue-keys"
+            ])
+            .is_err()
+        );
     }
 }

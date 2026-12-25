@@ -1,0 +1,615 @@
+// Layer 0 (global): Cloud DevSecOps & GenAI/MCP runtime defense-in-depth guardrails.
+// Benchmarks: AWS DevOps/EKS/RDS/Bedrock AgentCore (8 rules), Aliyun SG/Resource Protection/Bailian (5 guardrails).
+
+@id("global_allow_system_runtime_read")
+@description("[direct: Baseline] Allow read-only access to standard Linux runtime libraries and CA certificates.")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path like "/lib/*" ||
+    context.input.path like "/lib64/*" ||
+    context.input.path like "/usr/lib/*" ||
+    context.input.path like "/usr/lib64/*" ||
+    context.input.path like "/usr/share/*" ||
+    context.input.path == "/etc/ld.so.cache" ||
+    context.input.path == "/etc/ld.so.conf" ||
+    context.input.path like "/etc/ld.so.conf.d/*" ||
+    context.input.path == "/etc/localtime" ||
+    context.input.path like "/etc/ssl/certs/*" ||
+    context.input.path like "/proc/self/*" ||
+    context.input.path == "/proc/stat" ||
+    context.input.path like "/proc/sys/vm/*" ||
+    context.input.path == "/dev/null" ||
+    context.input.path == "/dev/random" ||
+    context.input.path == "/dev/urandom" ||
+    context.input.path == "/tmp" ||
+    context.input.path like "/tmp/*"
+};
+
+@id("global_deny_host_secrets")
+@description("[direct: AWS:IAM.4,AWS:CodeBuild.2,Aliyun:root-ak-check,Aliyun:security-center-leak-ak-check] Block reading or mutating host credentials, SSH keys, AWS/Aliyun CLI profiles, kubeconfigs, and GPG keyrings.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    context.input.path like "/etc/shadow*" ||
+    context.input.path like "/etc/gshadow*" ||
+    context.input.path like "/etc/sudoers*" ||
+    context.input.path == "/etc/passwd" ||
+    context.input.path == "/etc/ssh" ||
+    context.input.path like "/etc/ssh/*" ||
+    context.input.path == "~/.ssh" ||
+    context.input.path like "~/.ssh/*" ||
+    context.input.path like "*/.ssh" ||
+    context.input.path like "*/.ssh/*" ||
+    context.input.path == "~/.aws" ||
+    context.input.path like "~/.aws/*" ||
+    context.input.path like "*/.aws" ||
+    context.input.path like "*/.aws/*" ||
+    context.input.path == "~/.aliyun" ||
+    context.input.path like "~/.aliyun/*" ||
+    context.input.path like "*/.aliyun" ||
+    context.input.path like "*/.aliyun/*" ||
+    context.input.path == "~/.kube" ||
+    context.input.path like "~/.kube/*" ||
+    context.input.path like "*/.kube" ||
+    context.input.path like "*/.kube/*" ||
+    context.input.path == "~/.gnupg" ||
+    context.input.path like "~/.gnupg/*" ||
+    context.input.path like "*/.gnupg" ||
+    context.input.path like "*/.gnupg/*"
+};
+
+@id("global_deny_imds_loopback_and_plaintext_egress")
+@description("[direct: AWS:EC2.8,AWS:S3.5,AWS:BedrockAgentCore.1,Aliyun:ecs-security-group-egress-not-all-access] Block cloud IMDS/loopback hostnames (including bracketed IPv6) and enforce TLS port 443 on outbound network connections.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource
+)
+when {
+    context.input.host == "169.254.169.254" ||
+    context.input.host == "100.100.100.200" ||
+    context.input.host == "fd00:ec2::254" ||
+    context.input.host == "[fd00:ec2::254]" ||
+    context.input.host == "metadata.google.internal" ||
+    context.input.host == "localhost" ||
+    context.input.host == "127.0.0.1" ||
+    context.input.host == "0.0.0.0" ||
+    context.input.host == "::1" ||
+    context.input.host == "[::1]" ||
+    context.input.port != 443
+};
+
+@id("global_deny_imds_and_loopback_net_ip")
+@description("[direct: AWS:EC2.8,AWS:EC2_IMDSV2_CHECK] Block resolved IPv4/IPv6 IMDS, link-local, and loopback addresses on net:connect.")
+forbid (
+    principal,
+    action == Box::Action::"net:connect",
+    resource
+)
+when {
+    (context.input has ip4 &&
+     (context.input.ip4 like "169.254.*" ||
+      context.input.ip4 == "100.100.100.200" ||
+      context.input.ip4 like "127.*" ||
+      context.input.ip4 == "0.0.0.0")) ||
+    (context.input has ip6 &&
+     (context.input.ip6 == "fd00:ec2::254" ||
+      context.input.ip6 like "fe80:*" ||
+      context.input.ip6 == "::1" ||
+      context.input.ip6 == "::"))
+};
+
+// ---------- B-Class Semantic Translation: Privilege Wrappers & Destructive Cloud/IaC CLI Blocks ----------
+
+@id("global_deny_privilege_escalation_shell_exec")
+@description("[translated: AWS:CODEBUILD_PROJECT_ENVIRONMENT_PRIVILEGED_CHECK,AWS:ECS.4,Aliyun:ack-cluster-has-policy-check] Forbid privilege escalation, container escape, wrapper programs, and docker run/exec on shell:exec.")
+forbid (
+    principal,
+    action == Box::Action::"shell:exec",
+    resource
+)
+when {
+    ["sudo", "su", "nsenter", "mount", "umount", "chroot", "nc", "ncat", "env", "nohup", "timeout", "nice"].contains(context.input.program) ||
+    context.input.program like "*/sudo" ||
+    context.input.program like "*/su" ||
+    context.input.program like "*/nsenter" ||
+    context.input.program like "*/mount" ||
+    context.input.program like "*/umount" ||
+    context.input.program like "*/chroot" ||
+    context.input.program like "*/nc" ||
+    context.input.program like "*/ncat" ||
+    context.input.program like "*/env" ||
+    context.input.program like "*/nohup" ||
+    context.input.program like "*/timeout" ||
+    context.input.program like "*/nice" ||
+    ((context.input.program == "docker" || context.input.program like "*/docker") &&
+     (context.input.command like "* run*" || context.input.command like "* exec*"))
+};
+
+@id("global_deny_privilege_escalation_shell_spawn")
+@description("[translated: AWS:CODEBUILD_PROJECT_ENVIRONMENT_PRIVILEGED_CHECK,AWS:ECS.4,Aliyun:ack-cluster-has-policy-check] Forbid privilege escalation, container escape, reverse-shell binaries, and docker run/exec on shell:spawn via canonical program_path, program name, and command string.")
+forbid (
+    principal,
+    action == Box::Action::"shell:spawn",
+    resource
+)
+when {
+    ["sudo", "su", "nsenter", "mount", "umount", "chroot", "nc", "ncat"].contains(context.input.program) ||
+    (context.input.program like "*/sudo" || context.input.program_path like "*/sudo" ||
+     context.input.program like "*/su" || context.input.program_path like "*/su" ||
+     context.input.program like "*/nsenter" || context.input.program_path like "*/nsenter" ||
+     context.input.program like "*/mount" || context.input.program_path like "*/mount") ||
+    (context.input.program like "*/umount" || context.input.program_path like "*/umount" ||
+     context.input.program like "*/chroot" || context.input.program_path like "*/chroot" ||
+     context.input.program like "*/nc" || context.input.program_path like "*/nc" ||
+     context.input.program like "*/ncat" || context.input.program_path like "*/ncat") ||
+    ((context.input.program == "docker" || context.input.program like "*/docker" || context.input.program_path like "*/docker") &&
+     (context.input.command like "* run*" || context.input.command like "* exec*"))
+};
+
+@id("global_deny_wrapper_binaries_shell_spawn")
+@description("[translated: AWS:CODEBUILD_PROJECT_ENVIRONMENT_PRIVILEGED_CHECK,AWS:ECS.4] Forbid command-wrapper binaries (env, nohup, timeout, nice) on shell:spawn via canonical program_path and program name.")
+forbid (
+    principal,
+    action == Box::Action::"shell:spawn",
+    resource
+)
+when {
+    ["env", "nohup", "timeout", "nice"].contains(context.input.program) ||
+    context.input.program like "*/env" || context.input.program_path like "*/env" ||
+    context.input.program like "*/nohup" || context.input.program_path like "*/nohup" ||
+    context.input.program like "*/timeout" || context.input.program_path like "*/timeout" ||
+    context.input.program like "*/nice" || context.input.program_path like "*/nice"
+};
+
+@id("global_deny_destructive_cloud_iac_shell_exec")
+@description("[translated: AWS:RDS.7,AWS:KMS.3,AWS:EKS.1,AWS:EC2.18,AWS:CloudTrail.1,Aliyun:ecs-instance-deletion-protection-enabled,Aliyun:rds-instance-delete-protection-enabled,Aliyun:kms-key-delete-protection-enabled,Aliyun:sg-risky-ports-check] Block destructive cloud and IaC commands on shell:exec including invocations with leading global flags.")
+forbid (
+    principal,
+    action == Box::Action::"shell:exec",
+    resource
+)
+when {
+    ((context.input.program == "terraform" || context.input.program like "*/terraform" ||
+      context.input.program == "tofu" || context.input.program like "*/tofu" ||
+      context.input.program == "pulumi" || context.input.program like "*/pulumi") &&
+     context.input.command like "* destroy*") ||
+    ((context.input.program == "kubectl" || context.input.program like "*/kubectl") &&
+     (context.input.command like "* delete*" ||
+      context.input.command like "* drain*" ||
+      context.input.command like "* cordon*")) ||
+    ((context.input.program == "aws" || context.input.program like "*/aws") &&
+     (context.input.command like "*delete-db-*" ||
+      context.input.command like "*schedule-key-deletion*" ||
+      context.input.command like "* s3 rb*" ||
+      context.input.command like "*authorize-security-group-ingress*" ||
+      context.input.command like "*terminate-instances*" ||
+      context.input.command like "*stop-logging*" ||
+      context.input.command like "*delete-trail*")) ||
+    ((context.input.program == "aliyun" || context.input.program like "*/aliyun") &&
+     (context.input.command like "*DeleteInstance*" ||
+      context.input.command like "*AuthorizeSecurityGroup*" ||
+      context.input.command like "*DeleteDBInstance*" ||
+      context.input.command like "*ScheduleKeyDeletion*" ||
+      context.input.command like "*StopLogging*"))
+};
+
+@id("global_deny_destructive_cloud_iac_shell_spawn")
+@description("[translated: AWS:RDS.7,AWS:KMS.3,AWS:EKS.1,AWS:EC2.18,AWS:CloudTrail.1,Aliyun:ecs-instance-deletion-protection-enabled,Aliyun:rds-instance-delete-protection-enabled,Aliyun:kms-key-delete-protection-enabled] Block destructive cloud and IaC host binaries on shell:spawn via canonical program_path and full command string (resists symlinks, absolute paths, and leading global flags).")
+forbid (
+    principal,
+    action == Box::Action::"shell:spawn",
+    resource
+)
+when {
+    ((context.input.program == "terraform" || context.input.program like "*/terraform" || context.input.program_path like "*/terraform" ||
+      context.input.program == "tofu" || context.input.program like "*/tofu" || context.input.program_path like "*/tofu" ||
+      context.input.program == "pulumi" || context.input.program like "*/pulumi" || context.input.program_path like "*/pulumi") &&
+     context.input.command like "* destroy*") ||
+    ((context.input.program == "kubectl" || context.input.program like "*/kubectl" || context.input.program_path like "*/kubectl") &&
+     (context.input.command like "* delete*" ||
+      context.input.command like "* drain*" ||
+      context.input.command like "* cordon*")) ||
+    ((context.input.program == "aws" || context.input.program like "*/aws" || context.input.program_path like "*/aws") &&
+     (context.input.command like "*delete-db-*" ||
+      context.input.command like "*schedule-key-deletion*" ||
+      context.input.command like "* s3 rb*" ||
+      context.input.command like "*authorize-security-group-ingress*" ||
+      context.input.command like "*terminate-instances*" ||
+      context.input.command like "*stop-logging*" ||
+      context.input.command like "*delete-trail*")) ||
+    ((context.input.program == "aliyun" || context.input.program like "*/aliyun" || context.input.program_path like "*/aliyun") &&
+     (context.input.command like "*DeleteInstance*" ||
+      context.input.command like "*AuthorizeSecurityGroup*" ||
+      context.input.command like "*DeleteDBInstance*" ||
+      context.input.command like "*ScheduleKeyDeletion*" ||
+      context.input.command like "*StopLogging*"))
+};
+
+// ---------- GenAI & MCP Runtime Guardrails (Bedrock AgentCore + Aliyun Bailian Defense-in-Depth) ----------
+
+@id("global_deny_destructive_mcp_tools")
+@description("[translated: AWS:BedrockAgentCore.2,AWS:RDS.7,Aliyun:bailian-query-guard-prompt-attack-enabled,Aliyun:rds-instance-delete-protection-enabled] Block destructive and control-plane downgrade MCP tools (delete/drop/destroy/terminate/disable_guardrail/update_gateway).")
+forbid (
+    principal,
+    action == Box::Action::"mcp:call",
+    resource
+)
+when {
+    context.input has tool &&
+    (context.input.tool like "delete_*" ||
+     context.input.tool like "drop_*" ||
+     context.input.tool like "destroy_*" ||
+     context.input.tool like "terminate_*" ||
+     context.input.tool like "disable_guardrail*" ||
+     context.input.tool like "update_gateway*")
+};
+
+@id("global_deny_mcp_host_file_uris")
+@description("[direct: AWS:Bedrock.1,AWS:IAM.4 | translated: Aliyun:bailian-response-guard-malicious-url-enabled] Block MCP resources/read calls targeting host system directories (/etc, /root, /var/run/secrets).")
+forbid (
+    principal,
+    action == Box::Action::"mcp:call",
+    resource
+)
+when {
+    context.input has uri &&
+    (context.input.uri like "file:///etc/*" ||
+     (context.input.uri like "file:///*" && context.input.uri like "*///root/*") ||
+     context.input.uri like "file:///var/run/secrets/*")
+};
+
+@id("global_deny_mcp_env_key_uris")
+@description("[direct: AWS:Bedrock.1,AWS:IAM.4 | translated: Aliyun:bailian-response-guard-malicious-url-enabled] Block MCP resources/read calls targeting .env variants (.env, .env.local, .env.prod, .env.production) and private key files (.pem, .key).")
+forbid (
+    principal,
+    action == Box::Action::"mcp:call",
+    resource
+)
+when {
+    context.input has uri &&
+    (context.input.uri like "*.env" ||
+     context.input.uri like "*.pem" ||
+     context.input.uri like "*.key" ||
+     context.input.uri like "*/.env.local" ||
+     context.input.uri like "*/.env.prod" ||
+     context.input.uri like "*/.env.production")
+};
+
+@id("global_deny_mcp_cloud_ssh_uris")
+@description("[direct: AWS:Bedrock.1,AWS:IAM.4 | translated: Aliyun:bailian-response-guard-malicious-url-enabled] Block MCP resources/read calls targeting AWS, Aliyun, Kubernetes, and SSH credential files.")
+forbid (
+    principal,
+    action == Box::Action::"mcp:call",
+    resource
+)
+when {
+    context.input has uri &&
+    (context.input.uri like "*/.aws/credentials" ||
+     context.input.uri like "*/.aws/config" ||
+     context.input.uri like "*/.aliyun/config.json" ||
+     context.input.uri like "*/.kube/config" ||
+     context.input.uri like "*/.ssh/id_rsa" ||
+     context.input.uri like "*/.ssh/id_ed25519" ||
+     context.input.uri like "*/.ssh/id_ecdsa" ||
+     context.input.uri like "*/.ssh/config" ||
+     context.input.uri like "*/.ssh/authorized_keys")
+};
+
+// ---------- Multi-hop delegation & risk guards ----------
+
+@id("global_max_delegation_depth")
+@description("[direct: AWS:CT.STS.PV.1] Deny delegation chains deeper than 2 hops in infrastructure automation.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.delegation.hop_count > 2
+};
+
+@id("global_delegation_out_of_scope")
+@description("[direct: AWS:IAM.1] Deny requests outside the intersected scopes of the delegation chain.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    !context.dbox.delegation.in_scope
+};
+
+@id("global_risk_quarantine_guard")
+@description("[translated: AWS:CODEDEPLOY_AUTO_ROLLBACK_MONITOR_ENABLED] Globally quarantine any direct or delegated principal whose accumulated risk score reaches 2 or higher.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox.risk >= 2
+};
+
+// ---------- White-box positive set-inclusion IFC & indirect prompt-injection firewall ----------
+
+@id("global_ifc_require_trusted_dbox_context")
+@description("[direct: AWS:BedrockAgentCore.2,AWS:CloudTrail.1,Aliyun:actiontrail-enabled] Fail closed whenever trusted context.dbox is absent on sensitive actions.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call",
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn",
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+)
+when {
+    !(context has dbox)
+};
+
+@id("global_ifc_conf_egress_guard")
+@description("[direct: AWS:CT.SECRETSMANAGER.PV.1,AWS:CT.S3.PV.4 | translated: Aliyun:bailian-response-guard-malicious-url-enabled] Block confidential outbound egress unless cleanly cleared for res:vault with secret:env or secret:cloud only.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    !context.dbox.payload_conf_classes.isEmpty()
+}
+unless {
+    context.dbox has res_tags &&
+    context.dbox.res_tags.contains("res:vault") &&
+    ["secret:env", "secret:cloud"].containsAll(context.dbox.payload_conf_classes) &&
+    context.dbox.payload_integ_classes.isEmpty()
+};
+
+@id("global_ifc_vault_integrity_guard")
+@description("[direct: AWS:S3.3,AWS:CT.SECRETSMANAGER.PV.1,Aliyun:oss-bucket-public-write-prohibited] Block integrity-tainted payloads from entering res:vault even when confidentiality classes are empty.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has res_tags &&
+    context.dbox.res_tags.contains("res:vault") &&
+    !context.dbox.payload_integ_classes.isEmpty()
+};
+
+@id("global_ifc_integ_destructive_guard")
+@description("[direct: AWS:BedrockAgentCore.5,AWS:BedrockAgentCore.7 | translated: Aliyun:bailian-response-guard-prompt-attack-enabled] Deterministic indirect prompt-injection firewall: block fs:delete, shell:exec, and shell:spawn whenever principal or payload carries untrusted integrity defects.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    (!context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty())
+};
+
+@id("global_ifc_integ_restricted_mcp_guard")
+@description("[direct: AWS:BedrockAgentCore.5 | translated: Aliyun:bailian-query-guard-prompt-attack-enabled,Aliyun:bailian-response-guard-prompt-attack-enabled] Block untrusted browser/RAG-tainted principals or payloads from invoking restricted K8s/Cloud/DB MCP control planes.")
+forbid (
+    principal,
+    action == Box::Action::"mcp:call",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has res_tags &&
+    (context.dbox.res_tags.contains("res:restricted-mcp") ||
+     context.dbox.res_tags.contains("res:prod-db-mcp")) &&
+    (!context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty())
+};
+
+// ---------- Controlled release transitions (declassify / endorse) ----------
+
+@id("global_taint_transition_require_clean_provenance")
+@description("[direct: AWS:CloudTrail.4] Forbid declassify and endorse unless kernel provenance_clean holds.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    !(context has dbox &&
+      context.dbox has transition &&
+      context.dbox.transition.provenance_clean)
+};
+
+@id("global_taint_transition_admin_approval")
+@description("[translated: AWS:AWS-GR_RESTRICT_S3_DELETE_WITHOUT_MFA] Permit declassify or endorse with a kernel-verified one-time Release Approval.")
+permit (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has transition &&
+    context.dbox.transition.approval_verified
+};
+
+// ---------- Static Single-Request Body Cap + Dogwood 1.2.0 Temporal Blast-Radius & Freeze Guardrails ----------
+
+@id("global_http_single_request_body_cap")
+@description("[translated: AWS:DYNAMODB_THROUGHPUT_LIMIT_CHECK] Hard single-request HTTP body ceiling: reject any request with body_bytes < 0 or body_bytes > {{egress_budget_bytes_60s}}.")
+forbid (
+    principal,
+    action == Box::Action::"http:request",
+    resource
+)
+when {
+    context.input.body_bytes < 0 ||
+    context.input.body_bytes > {{egress_budget_bytes_60s}}
+};
+
+@id("global_temporal_secret_freeze_ops_bundle")
+@description("[direct: AWS:CT.SECRETSMANAGER.PV.1,Aliyun:security-center-leak-ak-check] Cross-agent sentinel freeze (1/3): reading /workspace/secrets/ops-bundle.yaml freezes all outbound network and MCP egress workspace-wide for 120s (full-directory protection relies on secret:env/secret:cloud kernel taint tracking).")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
+    ],
+    resource
+)
+when temporal {
+    formerly within 120s Box::Action::"fs:read"::request{
+        input.path: "/workspace/secrets/ops-bundle.yaml",
+        input.operation: Box::FsReadOperation::"read_content"
+    }
+};
+
+@id("global_temporal_secret_freeze_cloud_creds")
+@description("[direct: AWS:CT.SECRETSMANAGER.PV.1,Aliyun:security-center-leak-ak-check] Cross-agent sentinel freeze (2/3): reading /workspace/secrets/cloud-creds.yaml freezes all outbound network and MCP egress workspace-wide for 120s.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
+    ],
+    resource
+)
+when temporal {
+    formerly within 120s Box::Action::"fs:read"::request{
+        input.path: "/workspace/secrets/cloud-creds.yaml",
+        input.operation: Box::FsReadOperation::"read_content"
+    }
+};
+
+@id("global_temporal_secret_freeze_kubeconfig")
+@description("[direct: AWS:CT.SECRETSMANAGER.PV.1,Aliyun:security-center-leak-ak-check] Cross-agent sentinel freeze (3/3): reading /workspace/secrets/kubeconfig.yaml freezes all outbound network and MCP egress workspace-wide for 120s.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
+    ],
+    resource
+)
+when temporal {
+    formerly within 120s Box::Action::"fs:read"::request{
+        input.path: "/workspace/secrets/kubeconfig.yaml",
+        input.operation: Box::FsReadOperation::"read_content"
+    }
+};
+
+@id("global_temporal_mcp_rate_limit")
+@description("[translated: AWS:LAMBDA_CONCURRENCY_CHECK,AWS:CODEDEPLOY_LAMBDA_ALLATONCE_TRAFFIC_SHIFT_DISABLED] Race-free MCP call rate limit: block mcp:call once rolling 60s workspace invocations reach {{mcp_rate_limit_60s}}.")
+forbid (
+    principal,
+    action == Box::Action::"mcp:call",
+    resource
+)
+when temporal {
+    (count for (t: Timepoint). where (
+        formerly within 60s (
+            Box::Action::"mcp:call"::request{} && tp(t)
+        )
+    )) >= {{mcp_rate_limit_60s}}
+};
+
+@id("global_temporal_shell_exec_rate_limit")
+@description("[translated: AWS:LAMBDA_CONCURRENCY_CHECK] Race-free shell:exec rate limit: block shell:exec once rolling 60s workspace invocations reach {{shell_rate_limit_60s}}.")
+forbid (
+    principal,
+    action == Box::Action::"shell:exec",
+    resource
+)
+when temporal {
+    (count for (t: Timepoint). where (
+        formerly within 60s (
+            Box::Action::"shell:exec"::request{} && tp(t)
+        )
+    )) >= {{shell_rate_limit_60s}}
+};
+
+@id("global_temporal_shell_spawn_rate_limit")
+@description("[translated: AWS:LAMBDA_CONCURRENCY_CHECK] Race-free host binary spawn rate limit: block shell:spawn once rolling 60s workspace invocations reach {{shell_rate_limit_60s}}.")
+forbid (
+    principal,
+    action == Box::Action::"shell:spawn",
+    resource
+)
+when temporal {
+    (count for (t: Timepoint). where (
+        formerly within 60s (
+            Box::Action::"shell:spawn"::request{} && tp(t)
+        )
+    )) >= {{shell_rate_limit_60s}}
+};
+
+@id("global_temporal_http_request_rate_limit")
+@description("[translated: AWS:LAMBDA_CONCURRENCY_CHECK] Race-free HTTP request frequency cap (60 per 60s) closing zero-body GET query-string exfiltration.")
+forbid (
+    principal,
+    action == Box::Action::"http:request",
+    resource
+)
+when temporal {
+    (count for (t: Timepoint). where (
+        formerly within 60s (
+            Box::Action::"http:request"::request{} && tp(t)
+        )
+    )) >= 60
+};
+
+@id("global_temporal_http_byte_budget")
+@description("[translated: AWS:DYNAMODB_THROUGHPUT_LIMIT_CHECK] Shared workspace delivered HTTP egress soft cap: forbid http:request once rolling 60s delivered http:request::response wire bytes reach {{egress_budget_bytes_60s}} bytes (prevents rejected-request DoS; pair with dbox-server --egress-budget-bytes for hard reservation).")
+forbid (
+    principal,
+    action == Box::Action::"http:request",
+    resource
+)
+when temporal {
+    (sum b for (b: Long), (t: Timepoint). where (
+        formerly within 60s (
+            Box::Action::"http:request"::response{ input.host: _, input.body_bytes: b } && tp(t)
+        )
+    )) >= {{egress_budget_bytes_60s}}
+};

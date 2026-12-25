@@ -1,0 +1,41 @@
+// Layer 3 (resource): PII access segregation and public-staging anti-leakage guards.
+
+@id("resource_pii_write_delete_lock")
+@description("[direct: SOC2-P4.1,NIST-800-53-PT-2,AWS:S3.15] Forbid modifying, moving, or deleting authoritative EU and CN PII stores.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    (context has dbox &&
+     context.dbox has res_tags &&
+     (context.dbox.res_tags.contains("res:eu-pii") ||
+      context.dbox.res_tags.contains("res:cn-pii"))) ||
+    context.input.path == "/workspace/pii" ||
+    context.input.path like "/workspace/pii/*"
+};
+
+@id("resource_public_staging_forbid_conf_taint")
+@description("[direct: ISO27001-A.8.12,NIST-800-53-SC-16,Aliyun:oss-bucket-public-read-prohibited] Forbid writing confidential or PII-tainted payloads into public staging directories tagged res:public-staging.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:write",
+        Box::Action::"fs:move"
+    ],
+    resource
+)
+when {
+    ((context has dbox &&
+      context.dbox has res_tags &&
+      context.dbox.res_tags.contains("res:public-staging")) ||
+     context.input.path like "/workspace/public/*") &&
+    context has dbox &&
+    (!context.dbox.conf_classes.isEmpty() ||
+     !context.dbox.payload_conf_classes.isEmpty())
+};

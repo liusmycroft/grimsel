@@ -1,0 +1,376 @@
+// Layer 0 (global): Cross-border SaaS privacy & data residency baseline guardrails.
+// Benchmarks: SOC 2, ISO/IEC 27001:2022, NIST Privacy Framework (PT-2/SC-16), GDPR/PIPL, Aliyun resource-region-limit.
+
+@id("global_allow_system_runtime_read")
+@description("[direct: Baseline] Allow read-only access to standard Linux runtime dependencies.")
+permit (principal, action == Box::Action::"fs:read", resource)
+when {
+    context.input.path like "/lib/*" ||
+    context.input.path like "/lib64/*" ||
+    context.input.path like "/usr/lib/*" ||
+    context.input.path like "/usr/lib64/*" ||
+    context.input.path like "/usr/share/*" ||
+    context.input.path == "/etc/ld.so.cache" ||
+    context.input.path == "/etc/ld.so.conf" ||
+    context.input.path like "/etc/ld.so.conf.d/*" ||
+    context.input.path == "/etc/localtime" ||
+    context.input.path like "/etc/ssl/certs/*" ||
+    context.input.path like "/proc/self/*" ||
+    context.input.path == "/proc/stat" ||
+    context.input.path like "/proc/sys/vm/*" ||
+    context.input.path == "/dev/null" ||
+    context.input.path == "/dev/random" ||
+    context.input.path == "/dev/urandom" ||
+    context.input.path == "/tmp" ||
+    context.input.path like "/tmp/*"
+};
+
+@id("global_deny_host_secrets")
+@description("[direct: SOC2-CC6.1,ISO27001-A.9.4,AWS:IAM.4,AWS:CodeBuild.2,Aliyun:root-ak-check] Block reading or mutating host credentials, cloud CLI secrets, SSH keys, kubeconfigs, and GPG keyrings.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:read",
+        Box::Action::"fs:write",
+        Box::Action::"fs:move",
+        Box::Action::"fs:delete"
+    ],
+    resource
+)
+when {
+    context.input.path like "/etc/shadow*" ||
+    context.input.path like "/etc/gshadow*" ||
+    context.input.path like "/etc/sudoers*" ||
+    context.input.path == "/etc/passwd" ||
+    context.input.path == "/etc/ssh" ||
+    context.input.path like "/etc/ssh/*" ||
+    context.input.path == "~/.ssh" ||
+    context.input.path like "~/.ssh/*" ||
+    context.input.path like "*/.ssh" ||
+    context.input.path like "*/.ssh/*" ||
+    context.input.path == "~/.aws" ||
+    context.input.path like "~/.aws/*" ||
+    context.input.path like "*/.aws" ||
+    context.input.path like "*/.aws/*" ||
+    context.input.path == "~/.aliyun" ||
+    context.input.path like "~/.aliyun/*" ||
+    context.input.path like "*/.aliyun" ||
+    context.input.path like "*/.aliyun/*" ||
+    context.input.path == "~/.kube" ||
+    context.input.path like "~/.kube/*" ||
+    context.input.path like "*/.kube" ||
+    context.input.path like "*/.kube/*" ||
+    context.input.path == "~/.gnupg" ||
+    context.input.path like "~/.gnupg/*" ||
+    context.input.path like "*/.gnupg" ||
+    context.input.path like "*/.gnupg/*"
+};
+
+// ---------- Approved Residency Workspace Enforcement ----------
+
+@id("global_deny_unapproved_workspace_egress_mcp")
+@description("[direct: Aliyun:resource-region-limit,NIST-800-53-SC-16] Forbid all network egress and MCP calls outside approved residency workspaces ({{eu_workspace_id}}, {{cn_workspace_id}}).")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
+    ],
+    resource
+)
+when {
+    !(resource == Box::Resource::"{{eu_workspace_id}}" ||
+      resource == Box::Resource::"{{cn_workspace_id}}")
+};
+
+@id("global_deny_unapproved_workspace_pii_read")
+@description("[direct: Aliyun:resource-region-limit,NIST-800-53-PT-2] Forbid reading any PII path or tag outside approved residency workspaces ({{eu_workspace_id}}, {{cn_workspace_id}}).")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    !(resource == Box::Resource::"{{eu_workspace_id}}" ||
+      resource == Box::Resource::"{{cn_workspace_id}}") &&
+    (context.input.path == "/workspace/pii" ||
+     context.input.path like "/workspace/pii/*" ||
+     (context has dbox &&
+      context.dbox has res_tags &&
+      (context.dbox.res_tags.contains("res:eu-pii") ||
+       context.dbox.res_tags.contains("res:cn-pii"))))
+};
+
+@id("global_deny_imds_loopback_and_plaintext_egress")
+@description("[direct: SOC2-CC6.6,AWS:EC2.8,AWS:S3.5 | translated: Aliyun:cdn-domain-https-enabled] Block cloud IMDS/loopback hostnames (including bracketed IPv6) and require TLS port 443 on outbound connections.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect"
+    ],
+    resource
+)
+when {
+    context.input.host == "169.254.169.254" ||
+    context.input.host == "100.100.100.200" ||
+    context.input.host == "fd00:ec2::254" ||
+    context.input.host == "[fd00:ec2::254]" ||
+    context.input.host == "metadata.google.internal" ||
+    context.input.host == "localhost" ||
+    context.input.host == "127.0.0.1" ||
+    context.input.host == "0.0.0.0" ||
+    context.input.host == "::1" ||
+    context.input.host == "[::1]" ||
+    context.input.port != 443
+};
+
+@id("global_deny_imds_and_loopback_net_ip")
+@description("[direct: AWS:EC2.8,AWS:EC2_IMDSV2_CHECK] Block resolved IPv4/IPv6 IMDS, link-local, and loopback addresses on net:connect.")
+forbid (
+    principal,
+    action == Box::Action::"net:connect",
+    resource
+)
+when {
+    (context.input has ip4 &&
+     (context.input.ip4 like "169.254.*" ||
+      context.input.ip4 == "100.100.100.200" ||
+      context.input.ip4 like "127.*" ||
+      context.input.ip4 == "0.0.0.0")) ||
+    (context.input has ip6 &&
+     (context.input.ip6 == "fd00:ec2::254" ||
+      context.input.ip6 like "fe80:*" ||
+      context.input.ip6 == "::1" ||
+      context.input.ip6 == "::"))
+};
+
+@id("global_deny_privilege_escalation_shell_exec")
+@description("[translated: ISO27001-A.9.4,AWS:ECS.4] Forbid privilege escalation, container escape, reverse-shell, and wrapper programs on shell:exec.")
+forbid (
+    principal,
+    action == Box::Action::"shell:exec",
+    resource
+)
+when {
+    ["sudo", "su", "nsenter", "mount", "umount", "chroot", "nc", "ncat", "env", "nohup", "timeout", "nice"].contains(context.input.program) ||
+    context.input.program like "*/sudo" ||
+    context.input.program like "*/su" ||
+    context.input.program like "*/nsenter" ||
+    context.input.program like "*/mount" ||
+    context.input.program like "*/umount" ||
+    context.input.program like "*/chroot" ||
+    context.input.program like "*/nc" ||
+    context.input.program like "*/ncat" ||
+    context.input.program like "*/env" ||
+    context.input.program like "*/nohup" ||
+    context.input.program like "*/timeout" ||
+    context.input.program like "*/nice"
+};
+
+@id("global_deny_privilege_escalation_shell_spawn")
+@description("[translated: ISO27001-A.9.4,AWS:ECS.4] Forbid privilege escalation, container escape, and reverse-shell binaries on shell:spawn by canonical program_path and program name.")
+forbid (
+    principal,
+    action == Box::Action::"shell:spawn",
+    resource
+)
+when {
+    ["sudo", "su", "nsenter", "mount", "umount", "chroot", "nc", "ncat"].contains(context.input.program) ||
+    (context.input.program like "*/sudo" || context.input.program_path like "*/sudo" ||
+     context.input.program like "*/su" || context.input.program_path like "*/su" ||
+     context.input.program like "*/nsenter" || context.input.program_path like "*/nsenter" ||
+     context.input.program like "*/mount" || context.input.program_path like "*/mount") ||
+    (context.input.program like "*/umount" || context.input.program_path like "*/umount" ||
+     context.input.program like "*/chroot" || context.input.program_path like "*/chroot" ||
+     context.input.program like "*/nc" || context.input.program_path like "*/nc" ||
+     context.input.program like "*/ncat" || context.input.program_path like "*/ncat")
+};
+
+@id("global_deny_wrapper_binaries_shell_spawn")
+@description("[translated: ISO27001-A.9.4,AWS:ECS.4] Forbid command-wrapper binaries (env, nohup, timeout, nice) on shell:spawn by canonical program_path and program name.")
+forbid (
+    principal,
+    action == Box::Action::"shell:spawn",
+    resource
+)
+when {
+    ["env", "nohup", "timeout", "nice"].contains(context.input.program) ||
+    context.input.program like "*/env" || context.input.program_path like "*/env" ||
+    context.input.program like "*/nohup" || context.input.program_path like "*/nohup" ||
+    context.input.program like "*/timeout" || context.input.program_path like "*/timeout" ||
+    context.input.program like "*/nice" || context.input.program_path like "*/nice"
+};
+
+// ---------- Multi-hop delegation guards ----------
+
+@id("global_max_delegation_depth")
+@description("[direct: SOC2-CC6.1,AWS:CT.STS.PV.1] Deny delegation chains deeper than 3 hops.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.delegation.hop_count > 3
+};
+
+@id("global_delegation_out_of_scope")
+@description("[direct: ISO27001-A.9.4,AWS:IAM.1] Deny requests outside the intersected scopes of the delegation chain.")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    !context.dbox.delegation.in_scope
+};
+
+@id("global_delegation_risky_chain")
+@description("[translated: SOC2-CC6.1] Deny delegated requests when an upstream principal in the delegation chain has risk >= 2 (L2 preserves direct non-delegated continuity).")
+forbid (principal, action, resource)
+when {
+    context has dbox &&
+    context.dbox has delegation &&
+    context.dbox.risk >= 2
+};
+
+// ---------- Jurisdiction-pinned multi-target positive set-inclusion IFC guardrails ----------
+
+@id("global_ifc_require_trusted_dbox_context")
+@description("[direct: SOC2-CC6.1,AWS:BedrockAgentCore.2,Aliyun:actiontrail-enabled] Fail closed whenever trusted context.dbox is absent on sensitive actions.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call",
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn",
+        Box::Action::"agent:handoff",
+        Box::Action::"agent:message"
+    ],
+    resource
+)
+when {
+    !(context has dbox)
+};
+
+@id("global_ifc_conf_egress_guard")
+@description("[direct: NIST-800-53-PT-2,NIST-800-53-SC-16,ISO27001-A.8.12,AWS:S3_BUCKET_POLICY_GRANTEE_CHECK,AWS:CT.S3.PV.4] Block all confidential outbound egress unless cleanly routed to res:vault (secret:env only), res:eu-pii-vault (secret:pii_eu only inside {{eu_workspace_id}}), or res:cn-pii-vault (secret:pii_cn only inside {{cn_workspace_id}}).")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    !context.dbox.payload_conf_classes.isEmpty()
+}
+unless {
+    context.dbox has res_tags &&
+    context.dbox.payload_integ_classes.isEmpty() &&
+    ((context.dbox.res_tags.contains("res:vault") &&
+      ["secret:env"].containsAll(context.dbox.payload_conf_classes)) ||
+     (resource == Box::Resource::"{{eu_workspace_id}}" &&
+      context.dbox.res_tags.contains("res:eu-pii-vault") &&
+      ["secret:pii_eu"].containsAll(context.dbox.payload_conf_classes)) ||
+     (resource == Box::Resource::"{{cn_workspace_id}}" &&
+      context.dbox.res_tags.contains("res:cn-pii-vault") &&
+      ["secret:pii_cn"].containsAll(context.dbox.payload_conf_classes)))
+};
+
+@id("global_ifc_vault_integrity_guard")
+@description("[direct: SOC2-CC6.6,AWS:S3.3,AWS:CT.SECRETSMANAGER.PV.1] Block integrity-tainted payloads from entering res:vault, res:eu-pii-vault, or res:cn-pii-vault even when confidentiality classes are empty.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect",
+        Box::Action::"websocket:connect",
+        Box::Action::"mcp:call"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has res_tags &&
+    (context.dbox.res_tags.contains("res:vault") ||
+     context.dbox.res_tags.contains("res:eu-pii-vault") ||
+     context.dbox.res_tags.contains("res:cn-pii-vault")) &&
+    !context.dbox.payload_integ_classes.isEmpty()
+};
+
+@id("global_ifc_integ_destructive_guard")
+@description("[direct: SOC2-CC6.6,AWS:BedrockAgentCore.7] Block destructive filesystem and shell actions whenever principal or payload carries untrusted integrity defects.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"fs:delete",
+        Box::Action::"shell:exec",
+        Box::Action::"shell:spawn"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    (!context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty())
+};
+
+// ---------- Controlled release transitions (declassify / endorse) ----------
+
+@id("global_taint_transition_require_clean_provenance")
+@description("[direct: SOC2-P4.1,AWS:CloudTrail.4] Forbid declassify and endorse unless kernel provenance_clean holds.")
+forbid (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    !(context has dbox &&
+      context.dbox has transition &&
+      context.dbox.transition.provenance_clean)
+};
+
+@id("global_taint_transition_admin_approval")
+@description("[translated: SOC2-P4.1,ISO27001-A.8.12] Allow declassify or endorse when accompanied by a kernel-verified one-time Release Approval.")
+permit (
+    principal,
+    action in [
+        Box::Action::"taint:declassify",
+        Box::Action::"taint:endorse"
+    ],
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox has transition &&
+    context.dbox.transition.approval_verified
+};
+
+// ---------- Temporal anti-scraping rate limit ----------
+
+@id("global_temporal_http_scraping_rate_limit")
+@description("[translated: SOC2-CC6.1,ISO27001-A.9.4,AWS:LAMBDA_CONCURRENCY_CHECK] Rate-limit outbound HTTP requests to fewer than {{http_rate_limit_60s}} per rolling 60s window to prevent bulk PII scraping.")
+forbid (
+    principal,
+    action == Box::Action::"http:request",
+    resource
+)
+when temporal {
+    (count for (t: Timepoint). where (
+        formerly within 60s (
+            Box::Action::"http:request"::request{} && tp(t)
+        )
+    )) >= {{http_rate_limit_60s}}
+};

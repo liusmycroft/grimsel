@@ -1,0 +1,259 @@
+// Layer 1 (role): Per-BU direct-role automated redactors (bu-a-redactor, bu-b-redactor),
+// direct-role integrity verifier (bu-intake-verifier), and per-BU zero-taint deliverers (v1.2.0).
+
+// ---------- Direct-role BU intake integrity verifier ----------
+
+@id("role_bu_intake_verifier_fs_read")
+@description("[direct: AWS:BedrockAgentCore.5] Allow direct bu-intake-verifier principals to inspect contractor deliverables and approved BU staging files.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("bu-intake-verifier") &&
+    (resource == Box::Resource::"{{bu_workspaces[0]}}" ||
+     resource == Box::Resource::"{{bu_workspaces[1]}}") &&
+    (context.input.path == "/workspace/contractor/inbox" ||
+     context.input.path like "/workspace/contractor/inbox/*" ||
+     context.input.path == "/workspace/contractor/output" ||
+     context.input.path like "/workspace/contractor/output/*" ||
+     context.input.path == "/workspace/{{bu_workspaces[0]}}" ||
+     context.input.path like "/workspace/{{bu_workspaces[0]}}/*" ||
+     context.input.path == "/workspace/{{bu_workspaces[1]}}" ||
+     context.input.path like "/workspace/{{bu_workspaces[1]}}/*")
+};
+
+@id("role_bu_intake_verifier_review_status")
+@description("[direct: Aliyun:actiontrail-trail-intact-enabled] Allow direct bu-intake-verifier principals to record integrity verification verdicts.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("bu-intake-verifier") &&
+    (resource == Box::Resource::"{{bu_workspaces[0]}}" ||
+     resource == Box::Resource::"{{bu_workspaces[1]}}")
+};
+
+@id("role_bu_intake_verifier_endorse")
+@description("[direct: AWS:BedrockAgentCore.5] Allow direct bu-intake-verifier principals in {{bu_workspaces[0]}} or {{bu_workspaces[1]}} to endorse untrusted:contractor and untrusted:mcp payloads while preserving confidentiality labels.")
+permit (
+    principal,
+    action == Box::Action::"taint:endorse",
+    resource
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("bu-intake-verifier") &&
+    (resource == Box::Resource::"{{bu_workspaces[0]}}" ||
+     resource == Box::Resource::"{{bu_workspaces[1]}}") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_integ_classes.isEmpty() &&
+    !context.dbox.transition.removed_integ_classes.isEmpty() &&
+    ["untrusted:contractor", "untrusted:mcp"].containsAll(context.dbox.transition.from_integ_classes) &&
+    ["untrusted:contractor", "untrusted:mcp"].containsAll(context.dbox.transition.removed_integ_classes) &&
+    context.dbox.transition.removed_conf.isEmpty()
+};
+
+// ---------- BU-A ({{bu_workspaces[0]}}) direct-role redactor ----------
+
+@id("role_bu_a_redactor_outbox_read")
+@description("[direct: AWS:CT.S3.PV.4] Allow direct bu-a-redactor daemon to inspect /workspace/outbox/{{bu_workspaces[0]}} files strictly within {{bu_workspaces[0]}}.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource == Box::Resource::"{{bu_workspaces[0]}}"
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("bu-a-redactor") &&
+    (context.input.path == "/workspace/outbox/{{bu_workspaces[0]}}" ||
+     context.input.path like "/workspace/outbox/{{bu_workspaces[0]}}/*")
+};
+
+@id("role_bu_a_redactor_review_status")
+@description("[direct: Aliyun:actiontrail-trail-intact-enabled] Allow direct bu-a-redactor daemon to transition BU-A completion review statuses.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource == Box::Resource::"{{bu_workspaces[0]}}"
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("bu-a-redactor")
+};
+
+@id("role_bu_a_redactor_declassify")
+@description("[direct: AWS:CT.S3.PV.4] Allow direct bu-a-redactor in {{bu_workspaces[0]}} to declassify secret:env and secret:bu_a classes only.")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource == Box::Resource::"{{bu_workspaces[0]}}"
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("bu-a-redactor") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:env", "secret:bu_a"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};
+
+// ---------- BU-B ({{bu_workspaces[1]}}) direct-role redactor ----------
+
+@id("role_bu_b_redactor_outbox_read")
+@description("[direct: AWS:CT.S3.PV.4] Allow direct bu-b-redactor daemon to inspect /workspace/outbox/{{bu_workspaces[1]}} files strictly within {{bu_workspaces[1]}}.")
+permit (
+    principal,
+    action == Box::Action::"fs:read",
+    resource == Box::Resource::"{{bu_workspaces[1]}}"
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("bu-b-redactor") &&
+    (context.input.path == "/workspace/outbox/{{bu_workspaces[1]}}" ||
+     context.input.path like "/workspace/outbox/{{bu_workspaces[1]}}/*")
+};
+
+@id("role_bu_b_redactor_review_status")
+@description("[direct: Aliyun:actiontrail-trail-intact-enabled] Allow direct bu-b-redactor daemon to transition BU-B completion review statuses.")
+permit (
+    principal,
+    action == Box::Action::"operation:review_status",
+    resource == Box::Resource::"{{bu_workspaces[1]}}"
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("bu-b-redactor")
+};
+
+@id("role_bu_b_redactor_declassify")
+@description("[direct: AWS:CT.S3.PV.4] Allow direct bu-b-redactor in {{bu_workspaces[1]}} to declassify secret:env and secret:bu_b classes only.")
+permit (
+    principal,
+    action == Box::Action::"taint:declassify",
+    resource == Box::Resource::"{{bu_workspaces[1]}}"
+)
+when {
+    context has dbox &&
+    context.dbox.direct_roles.contains("bu-b-redactor") &&
+    context.dbox has transition &&
+    !context.dbox.transition.from_conf_classes.isEmpty() &&
+    ["secret:env", "secret:bu_b"].containsAll(context.dbox.transition.from_conf_classes) &&
+    context.dbox.transition.to_conf.isEmpty()
+};
+
+// ---------- Outbox confidentiality barrier ----------
+
+@id("outbox_block_unredacted_read")
+@description("[direct: AWS:CT.S3.PV.4,Aliyun:oss-bucket-public-read-prohibited] Block downstream principals from reading outbox files until per-BU declassification clears res_conf.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (context.input.path like "/workspace/outbox/*" ||
+     (context has dbox &&
+      context.dbox has res_tags &&
+      context.dbox.res_tags.contains("res:outbox"))) &&
+    context has dbox &&
+    context.dbox has res_conf &&
+    !context.dbox.res_conf.isEmpty()
+}
+unless {
+    (resource == Box::Resource::"{{bu_workspaces[0]}}" &&
+     context.dbox.direct_roles.contains("bu-a-redactor")) ||
+    (resource == Box::Resource::"{{bu_workspaces[1]}}" &&
+     context.dbox.direct_roles.contains("bu-b-redactor"))
+};
+
+// ---------- Per-BU zero-taint deliverers ----------
+
+@id("role_bu_a_deliverer_outbox_read")
+@description("[direct: Aliyun:ram-user-login-check-v2] Allow bu-a-deliverer principals to read declassified BU-A outbox artifacts strictly inside {{bu_workspaces[0]}}.")
+permit (
+    principal in Box::Role::"bu-a-deliverer",
+    action == Box::Action::"fs:read",
+    resource == Box::Resource::"{{bu_workspaces[0]}}"
+)
+when {
+    context.input.path == "/workspace/outbox/{{bu_workspaces[0]}}" ||
+    context.input.path like "/workspace/outbox/{{bu_workspaces[0]}}/*"
+};
+
+@id("role_bu_b_deliverer_outbox_read")
+@description("[direct: Aliyun:ram-user-login-check-v2] Allow bu-b-deliverer principals to read declassified BU-B outbox artifacts strictly inside {{bu_workspaces[1]}}.")
+permit (
+    principal in Box::Role::"bu-b-deliverer",
+    action == Box::Action::"fs:read",
+    resource == Box::Resource::"{{bu_workspaces[1]}}"
+)
+when {
+    context.input.path == "/workspace/outbox/{{bu_workspaces[1]}}" ||
+    context.input.path like "/workspace/outbox/{{bu_workspaces[1]}}/*"
+};
+
+@id("role_bu_deliverer_internal_egress")
+@description("[direct: AWS:S3.5] Allow per-BU deliverer principals to publish cleared artifacts to corporate intranet TLS endpoints.")
+permit (
+    principal,
+    action in [
+        Box::Action::"http:request",
+        Box::Action::"net:connect"
+    ],
+    resource
+)
+when {
+    ((principal in Box::Role::"bu-a-deliverer" && resource == Box::Resource::"{{bu_workspaces[0]}}") ||
+     (principal in Box::Role::"bu-b-deliverer" && resource == Box::Resource::"{{bu_workspaces[1]}}")) &&
+    ({{corp_internal_domain:cedar_host_or}})
+};
+
+@id("role_bu_deliverer_agent_message")
+@description("[direct: AWS:CT.STS.PV.1] Allow per-BU deliverer principals to emit delivery notifications via mediated agent messages.")
+permit (
+    principal,
+    action == Box::Action::"agent:message",
+    resource
+)
+when {
+    (principal in Box::Role::"bu-a-deliverer" && resource == Box::Resource::"{{bu_workspaces[0]}}") ||
+    (principal in Box::Role::"bu-b-deliverer" && resource == Box::Resource::"{{bu_workspaces[1]}}")
+};
+
+@id("bu_deliverer_require_trusted_dbox")
+@description("[direct: AWS:BedrockAgentCore.2] Fail closed for per-BU deliverer reads whenever trusted context.dbox is absent.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (principal in Box::Role::"bu-a-deliverer" ||
+     principal in Box::Role::"bu-b-deliverer") &&
+    !(context has dbox)
+};
+
+@id("bu_deliverer_forbid_tainted_read")
+@description("[direct: AWS:CT.S3.PV.4] Reject per-BU deliverer reads whenever any confidentiality or integrity label remains.")
+forbid (
+    principal,
+    action == Box::Action::"fs:read",
+    resource
+)
+when {
+    (principal in Box::Role::"bu-a-deliverer" ||
+     principal in Box::Role::"bu-b-deliverer") &&
+    context has dbox &&
+    ((context.dbox has res_conf && !context.dbox.res_conf.isEmpty()) ||
+     (context.dbox has res_integ && !context.dbox.res_integ.isEmpty()) ||
+     !context.dbox.conf_classes.isEmpty() ||
+     !context.dbox.integ_classes.isEmpty() ||
+     !context.dbox.payload_conf_classes.isEmpty() ||
+     !context.dbox.payload_integ_classes.isEmpty())
+};
