@@ -659,6 +659,8 @@ struct RuntimeControlsOverrides {
     audit_retention_days: Option<u64>,
     heartbeat_ttl_secs: Option<u64>,
     policy_history_limit: Option<usize>,
+    private_suspend_timeout_ms: Option<u64>,
+    max_sealed_context_bytes: Option<usize>,
 }
 
 fn load_runtime_controls_overrides(path: &Path) -> Result<RuntimeControlsOverrides, String> {
@@ -733,6 +735,12 @@ fn apply_runtime_controls_overrides(
     }
     if let Some(v) = overrides.policy_history_limit {
         controls.policy_history_limit = v;
+    }
+    if let Some(v) = overrides.private_suspend_timeout_ms {
+        controls.private_suspend_timeout_ms = Some(v);
+    }
+    if let Some(v) = overrides.max_sealed_context_bytes {
+        controls.max_sealed_context_bytes = Some(v);
     }
     controls.validate()
 }

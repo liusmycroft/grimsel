@@ -7,39 +7,44 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dbox_proto::{
     ACTION_AGENT_HANDOFF, ACTION_AGENT_MESSAGE, ACTION_FS_DELETE, ACTION_FS_MOVE, ACTION_FS_READ,
-    ACTION_FS_WRITE, ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_OPERATION_REVIEW_STATUS,
-    ACTION_TAINT_DECLASSIFY, ACTION_TAINT_ENDORSE, AdvanceEpochRequest, AdvanceEpochResponse,
-    AgentRegistryEntry, AgentRestriction, AgentRestrictionSource, AgentRolesResponse, AgentSummary,
-    AgentsQuery, AgentsResponse, ApiError, ApplyBundleRequest, ApplyBundleResponse,
-    AuditDecisionsQuery, AuditDecisionsResponse, AuditDelegationInfo, AuditTaintInfo,
-    BundleApplyMode, CloseTaskResponse, CompletionsQuery, CompletionsResponse,
+    ACTION_FS_WRITE, ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_NET_CONNECT,
+    ACTION_OPERATION_REVIEW_STATUS, ACTION_TAINT_DECLASSIFY, ACTION_TAINT_ENDORSE,
+    AdvanceEpochRequest, AdvanceEpochResponse, AgentPlane, AgentRegistryEntry, AgentRestriction,
+    AgentRestrictionSource, AgentRolesResponse, AgentSummary, AgentsQuery, AgentsResponse,
+    ApiError, ApplyBundleRequest, ApplyBundleResponse, AuditDecisionsQuery, AuditDecisionsResponse,
+    AuditDelegationInfo, AuditTaintInfo, BundleApplyMode, ClosePrivateSessionRequest,
+    ClosePrivateSessionResponse, CloseTaskResponse, CompletionsQuery, CompletionsResponse,
     CreateKeyRequest, CreateKeyResponse, CreateTokenRequest, CreateTokenResponse, DEFAULT_GROUP_ID,
-    DEFAULT_TASK_ID, DecideRequest, DecideResponse, DecisionAuditRecord, DecisionKind,
-    DeclassifyRequest, DeclassifyResponse, DeleteGroupScopedSetsResponse, DeleteMcpSchemaResponse,
+    DEFAULT_MAX_SEALED_CONTEXT_BYTES, DEFAULT_PRIVATE_SUSPEND_TIMEOUT_MS, DEFAULT_TASK_ID,
+    DecideRequest, DecideResponse, DecisionAuditRecord, DecisionKind, DeclassifyRequest,
+    DeclassifyResponse, DeleteGroupScopedSetsResponse, DeleteMcpSchemaResponse,
     DeletePolicyDocumentResponse, DeleteRegistryItemResponse, DeleteResourceGroupResponse,
-    DeleteRoleResponse, DocumentSpan, EndorseRequest, EndorseResponse, EventRecordItem,
-    EventsQuery, EventsResponse, FileCompletionRecord, FileReviewStatus, GetPoliciesResponse,
-    GetRegistryResponse, GroupScopedSetsResponse, GroupSummary, GroupsResponse, HealthResponse,
-    HeartbeatRequest, HeartbeatResponse, IssueApprovalRequest, IssueApprovalResponse,
-    IssueDelegationRequest, IssueDelegationResponse, KIND_ERROR, KIND_REQUEST, KIND_RESPONSE,
-    LegacyIfcMigration, ListKeysResponse, ListMcpSchemasResponse, ListPolicyDocumentsResponse,
+    DeleteRoleResponse, DocumentSpan, EffectiveAgentPlane, EndorseRequest, EndorseResponse,
+    EnterPrivateRequest, EnterPrivateResponse, EventRecordItem, EventsQuery, EventsResponse,
+    FileCompletionRecord, FileReviewStatus, GetPoliciesResponse, GetRegistryResponse,
+    GroupScopedSetsResponse, GroupSummary, GroupsResponse, HealthResponse, HeartbeatRequest,
+    HeartbeatResponse, IssueApprovalRequest, IssueApprovalResponse, IssueDelegationRequest,
+    IssueDelegationResponse, KIND_ERROR, KIND_REQUEST, KIND_RESPONSE, LegacyIfcMigration,
+    ListKeysResponse, ListMcpSchemasResponse, ListPolicyDocumentsResponse,
     ListResourceGroupsResponse, ListRolesResponse, ListTokensResponse, McpSchemaEntry,
     MetricsResponse, NodeIdentity, OperationLifecycleState, OperationTraceResponse,
     PatchCompletionStatusRequest, PolicyDocumentDetail, PolicyHistoryResponse,
     PolicyHistoryVersionResponse, PolicyReplayDiff, PolicyReplayDiffSample, PolicyRuleInfo,
-    PutGroupScopedSetsRequest, PutMcpSchemaRequest, PutMcpSchemaResponse, PutPoliciesRequest,
-    PutPoliciesResponse, PutPolicyDocumentResponse, PutRegistryRequest, PutRegistryResponse,
-    QuarantineAgentResponse, RecordRequest, RecordResponse, RegistryConfig, RegistryDeleteQuery,
-    RequestEnvelope, ResetAgentRiskResponse, ResourceGroup, ResourceRegistryEntry,
+    PrivatePlaneStatusResponse, PutGroupScopedSetsRequest, PutMcpSchemaRequest,
+    PutMcpSchemaResponse, PutPoliciesRequest, PutPoliciesResponse, PutPolicyDocumentResponse,
+    PutRegistryRequest, PutRegistryResponse, QuarantineAgentResponse, RecordRequest,
+    RecordResponse, RegistryConfig, RegistryDeleteQuery, RequestEnvelope, ResetAgentRiskResponse,
+    ResourceGroup, ResourceRegistryEntry, RevertPrivateRequest, RevertPrivateResponse,
     RevokeKeyResponse, RevokeTokenResponse, RoleSummary, RollbackPolicyRequest,
-    RollbackPolicyResponse, RuntimeControlsConfig, SchemaResponse, SetAgentRolesRequest,
-    SourceRule, TaintLabel, TaintStateResponse, TogglePolicyDocumentRequest,
-    UpsertPolicyDocumentRequest, UpsertRegistryAgentRequest, UpsertRegistryResourceRequest,
-    UpsertRegistryRoleRequest, UpsertResourceGroupRequest, UpsertRoleRequest,
-    ValidatePolicyDocumentRequest, ValidatePolicyRequest, ValidatePolicyResponse,
-    VerificationBundleResponse, WorldClassifier, build_event, error_code, event_from_json,
-    event_to_json, extract_entity_id, extract_namespaced_mcp_action, extract_request_id,
-    parse_legacy_ifc_toml, project_label_classes,
+    RollbackPolicyResponse, RuntimeControlsConfig, SchemaResponse, SealPrivateContextRequest,
+    SealPrivateContextResponse, SetAgentRolesRequest, SourceRule, SweepPrivateVolumeRequest,
+    TaintLabel, TaintStateResponse, TogglePolicyDocumentRequest, UpsertPolicyDocumentRequest,
+    UpsertRegistryAgentRequest, UpsertRegistryResourceRequest, UpsertRegistryRoleRequest,
+    UpsertResourceGroupRequest, UpsertRoleRequest, ValidatePolicyDocumentRequest,
+    ValidatePolicyRequest, ValidatePolicyResponse, VerificationBundleResponse, WorldClassifier,
+    WorkspacePlaneMode, build_event, error_code, event_from_json, event_to_json,
+    extract_entity_id, extract_namespaced_mcp_action, extract_request_id, parse_legacy_ifc_toml,
+    project_label_classes,
 };
 use dogwood_language::cedar::Effect;
 use dogwood_language::temporal_ast::{AggExprKind, Condition, ConditionKind, Term, WithinSpec};
@@ -60,15 +65,19 @@ use crate::deleg::{
 use crate::engine::{
     AUDIT_HEALTH_PRUNE_INTERVAL_NS, AuditStore, BatchLog, BundleCommitError, CommitModeSlot,
     DeferredEvent, EventPage, GroupHistory, GroupReject, GroupTemporalEngine,
-    META_ADMITTED_DELETES, META_COMPLETIONS, META_MCP_SCHEMAS, META_QUARANTINED_AGENTS,
-    META_SCOPED_SETS, PersistedReservation, RetainedEntry, RetentionConfig, commit_deferred_event,
-    commit_deferred_events, lock, recover_from_log_at, reservation_key,
+    META_ADMITTED_DELETES, META_COMPLETIONS, META_MCP_SCHEMAS, META_PRIVATE_PLANE_STATE,
+    META_QUARANTINED_AGENTS, META_SCOPED_SETS, PersistedReservation, RetainedEntry,
+    RetentionConfig, commit_deferred_event, commit_deferred_events, lock, recover_from_log_at,
+    reservation_key,
 };
 use crate::layered::{
     InitialPolicyDocument, LayeredBootstrapConfig, PersistedPolicyDocument, PolicyDocumentStore,
     ResolvedRoles, StagedBundleDocumentInput, assemble_policy_documents,
     assemble_policy_documents_with_spans, check_policy_bindings_drift, sort_policy_documents,
     validate_doc_id, validate_role_id,
+};
+use crate::private_plane::{
+    LateExternalCheck, PrivatePlaneManager, registry_change_touches_non_public_workspaces,
 };
 use crate::registry::{
     AgentRegistry, DynamicTokenAuth, DynamicTokenStore, PolicyHistoryEntry, PolicyHistoryStore,
@@ -1235,7 +1244,11 @@ pub struct PdpService {
     // Leaf lock: only locked briefly to clone/replace the optional hook; never held across hook().
     pre_poison_sync_hook: Mutex<Option<SyncHook>>,
     // Strict acyclic lock order:
-    // global_gate -> update_lock -> policy_swap -> security_eval_lock -> delegation -> taint -> shards -> GroupShard -> GroupHistory -> BatchLog writer.
+    // global_gate -> update_lock -> policy_swap -> security_eval_lock ->
+    //   (delegation -> taint -> shards -> GroupShard -> GroupHistory |
+    //    private_plane.persist_mutex -> private_plane.workspaces -> private_plane.residency_violations -> registry) -> BatchLog writer.
+    // `private_plane.op_mutex` is a per-workspace `tokio::sync::Mutex<()>` held ONLY by async
+    // lifecycle endpoints; synchronous paths never acquire `op_mutex`.
     // `admitted_requests`, `audit`, `registry`, `quarantine`, `dynamic_tokens`, `policy_history`,
     // `policy_documents`, `world`, and `completions` are leaf locks (never hold any of them
     // while acquiring another `PdpService` lock; only `BatchLog` writes may occur under leaf write locks).
@@ -1249,6 +1262,7 @@ pub struct PdpService {
     shards: RwLock<HashMap<String, Shard>>,
     admitted_requests: Mutex<AdmittedDeleteStore>,
     registry: AgentRegistry,
+    private_plane: PrivatePlaneManager,
     quarantine: QuarantineStore,
     dynamic_tokens: DynamicTokenStore,
     policy_history: PolicyHistoryStore,
@@ -1713,6 +1727,15 @@ impl PdpService {
             dm.sync_quarantined_agents(&quarantine.quarantined_agents())
                 .map_err(|err| PdpError::Storage(err.to_string()))?;
         }
+        let (private_plane, recovered_external_instances, private_plane_needs_persist) =
+            PrivatePlaneManager::from_persisted(recovered.private_plane_state, boot_ts_ns)
+                .map_err(PdpError::Storage)?;
+        if private_plane_needs_persist {
+            let pp_bytes = private_plane
+                .serialize_current()
+                .map_err(PdpError::Storage)?;
+            staged_bootstrap_meta.push((META_PRIVATE_PLANE_STATE.to_string(), pp_bytes));
+        }
         let audit = AuditStore::open_with_max_batch(
             config.db_path.as_deref(),
             control_plane.audit_retention_ns(),
@@ -1722,15 +1745,61 @@ impl PdpService {
         .map_err(PdpError::Storage)?;
         let (audit_tx, _) = broadcast::channel(control_plane.audit_stream_capacity.max(1));
         let registry = AgentRegistry::default();
-        let seed_window = config
-            .retention
-            .retention_ns
-            .max(control_plane.heartbeat_ttl_ns())
-            .max(0);
-        for (agent_id, group_id, ts_ns, generation) in
-            audit.recent_agent_observations(now.saturating_sub(seed_window))
+        let hb_ttl_ns = control_plane.heartbeat_ttl_ns();
+        for (ws_id, agent_id, instance_id, last_seen_ns) in recovered_external_instances {
+            if now.saturating_sub(last_seen_ns) <= hb_ttl_ns {
+                registry.seed_recovered_external_instance(
+                    &agent_id,
+                    &ws_id,
+                    &instance_id,
+                    last_seen_ns,
+                    initial_generation,
+                );
+            }
+        }
+        let seed_window = config.retention.retention_ns.max(hb_ttl_ns).max(0);
+        let recent_obs = audit.recent_agent_observations(now.saturating_sub(seed_window));
+        for (agent_id, group_id, ts_ns, generation) in &recent_obs {
+            registry.touch_passive(agent_id, group_id, *ts_ns, *generation);
+        }
         {
-            registry.touch_passive(&agent_id, &group_id, ts_ns, generation);
+            let boot_classifier = world.classifier();
+            if boot_classifier.has_private_plane_rules() {
+                let mut missing_by_ws: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                let grace_cutoff = now.saturating_sub(hb_ttl_ns);
+                for (agent_id, group_id, ts_ns, _) in &recent_obs {
+                    if *ts_ns < grace_cutoff {
+                        continue;
+                    }
+                    if !boot_classifier.is_private_plane_governed_workspace(group_id) {
+                        continue;
+                    }
+                    if boot_classifier.resolve_agent_plane(agent_id, group_id)
+                        != EffectiveAgentPlane::Public
+                    {
+                        continue;
+                    }
+                    let has_seeded_hb = registry
+                        .online_instances_in_workspace(group_id, now, hb_ttl_ns)
+                        .iter()
+                        .any(|inst| inst.agent_id == *agent_id);
+                    if !has_seeded_hb {
+                        missing_by_ws
+                            .entry(group_id.clone())
+                            .or_default()
+                            .insert(agent_id.clone());
+                    }
+                }
+                let grace_until_ns = boot_ts_ns.saturating_add(hb_ttl_ns);
+                for (ws_id, missing_agents) in missing_by_ws {
+                    private_plane.seed_pending_restart_agents(
+                        &ws_id,
+                        missing_agents,
+                        grace_until_ns,
+                        boot_ts_ns,
+                    );
+                }
+            }
         }
         if admitted_deletes.reconcile_recorded_deletes(&recovered.entries) {
             let bytes = admitted_deletes
@@ -1954,6 +2023,7 @@ impl PdpService {
             shards: RwLock::new(shards),
             admitted_requests: Mutex::new(admitted_deletes),
             registry,
+            private_plane,
             quarantine,
             dynamic_tokens,
             policy_history,
@@ -2641,6 +2711,15 @@ impl PdpService {
     ) -> Result<GroupScopedSetsResponse, ApiError> {
         let _update = lock(&self.update_lock);
         self.ensure_not_poisoned()?;
+        let trimmed_group = group_id.trim();
+        if self.private_plane.is_non_public_or_latched(trimmed_group) {
+            return Err(ApiError::new(
+                error_code::PRIVATE_SESSION_ACTIVE,
+                format!(
+                    "cannot update scoped sets for workspace `{trimmed_group}` while private plane or residency latch is active"
+                ),
+            ));
+        }
         let (rules, staged) = self.scoped_sets.stage_put(group_id, req.rules)?;
         self.batch_log
             .set_meta_batch(vec![(
@@ -2675,6 +2754,15 @@ impl PdpService {
     ) -> Result<DeleteGroupScopedSetsResponse, ApiError> {
         let _update = lock(&self.update_lock);
         self.ensure_not_poisoned()?;
+        let trimmed_group = group_id.trim();
+        if self.private_plane.is_non_public_or_latched(trimmed_group) {
+            return Err(ApiError::new(
+                error_code::PRIVATE_SESSION_ACTIVE,
+                format!(
+                    "cannot delete scoped sets for workspace `{trimmed_group}` while private plane or residency latch is active"
+                ),
+            ));
+        }
         let (deleted, staged) = self.scoped_sets.stage_delete(group_id)?;
         if let Some(staged) = staged {
             self.batch_log
@@ -3363,6 +3451,42 @@ impl PdpService {
             });
         let prev_docs = self.policy_documents.snapshot();
         let prev_reg = self.world.config();
+        let non_public_ws = self.private_plane.non_public_or_latched_workspaces();
+        if !non_public_ws.is_empty() {
+            if policy_changed {
+                return Err(ApiError::new(
+                    error_code::PRIVATE_SESSION_ACTIVE,
+                    format!(
+                        "cannot hot-update policies while workspace(s) {:?} are not in PublicActive",
+                        non_public_ws
+                    ),
+                ));
+            }
+            if schema_update.is_some() {
+                return Err(ApiError::new(
+                    error_code::PRIVATE_SESSION_ACTIVE,
+                    format!(
+                        "cannot hot-update MCP schemas while workspace(s) {:?} are not in PublicActive",
+                        non_public_ws
+                    ),
+                ));
+            }
+            if let Some(ref staged_reg) = staged_registry
+                && registry_change_touches_non_public_workspaces(
+                    &prev_reg,
+                    staged_reg.config(),
+                    &non_public_ws,
+                )
+            {
+                return Err(ApiError::new(
+                    error_code::PRIVATE_SESSION_ACTIVE,
+                    format!(
+                        "cannot modify roles, global registry entries, or entries touching non-public workspace(s) {:?}",
+                        non_public_ws
+                    ),
+                ));
+            }
+        }
         let (current_generation, prev_history_entry, prev_source, prev_compiled_clone) =
             match &blocking_active {
                 Some(active) => {
@@ -5029,6 +5153,39 @@ impl PdpService {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn build_builtin_deny(
+        &self,
+        policy: &ActivePolicy,
+        key: ReservationKey,
+        rule_id: &str,
+        msg: String,
+        resolved_roles: &ResolvedRoles,
+        res_tags: &BTreeSet<String>,
+    ) -> (DecideResponse, AuditDecisionContext) {
+        let ts_ns = self.next_ts_ns();
+        let audit_ctx = build_audit_context(false, None, None, false, resolved_roles, res_tags);
+        (
+            DecideResponse {
+                decision: DecisionKind::Deny,
+                ts_ns,
+                request_id: key.1,
+                generation: policy.generation,
+                policy_hash: policy.policy_hash.clone(),
+                model_hash: policy.model_hash.clone(),
+                determining_policies: vec![PolicyRuleInfo {
+                    id: rule_id.to_string(),
+                    revision: "builtin".to_string(),
+                }],
+                errors: vec![msg],
+                taint_version: None,
+                delegation_task_id: None,
+                ro_runtime_cacheable: false,
+            },
+            audit_ctx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn decide_under_policy(
         &self,
         group: String,
@@ -5067,7 +5224,272 @@ impl PdpService {
             envelope,
             Some(&active_schemas.mcp_namespace_to_server),
         );
-        let mut res_tags = classification.res_tags;
+        let res_tags = classification.res_tags;
+        let mut effective_ro_candidate = ro_candidate;
+        let mut public_flight_guard = None;
+
+        // Fast zero-overhead skip when no workspace declares exclusive private-plane rules.
+        if classifier.has_private_plane_rules() {
+            let excl = classifier.classify_exclusive_event(
+                &action,
+                &event,
+                envelope,
+                Some(&active_schemas.mcp_namespace_to_server),
+            );
+            if !classifier.is_private_plane_governed_workspace(&group) {
+                if excl.any_exclusive_or_endpoint() {
+                    return Ok(self.build_builtin_deny(
+                        &policy,
+                        key,
+                        "builtin:exclusive-private-plane",
+                        "EXCLUSIVE_PRIVATE_ACCESS_DENIED: cross-workspace access to exclusive private resource".to_string(),
+                        &resolved_roles,
+                        &res_tags,
+                    ));
+                }
+            } else {
+                // Governed workspaces never issue `ro_runtime_cacheable = true`.
+                effective_ro_candidate = false;
+
+                if let Some(rv) = self.private_plane.residency_violation(&agent_id) {
+                    return Ok(self.build_builtin_deny(
+                        &policy,
+                        key,
+                        "builtin:residency-gate",
+                        format!("RESIDENCY_GATE_BLOCKED: agent has residency violation: {}", rv.reason),
+                        &resolved_roles,
+                        &res_tags,
+                    ));
+                }
+
+                let plane = classifier.resolve_agent_plane(&agent_id, &group);
+                match plane {
+                    EffectiveAgentPlane::UnknownDenied => {
+                        return Ok(self.build_builtin_deny(
+                            &policy,
+                            key,
+                            "builtin:exclusive-private-plane",
+                            format!(
+                                "EXCLUSIVE_PRIVATE_ACCESS_DENIED: unknown principal `{agent_id}` denied in governed workspace `{group}`"
+                            ),
+                            &resolved_roles,
+                            &res_tags,
+                        ));
+                    }
+                    EffectiveAgentPlane::Public => {
+                        let (guard, ws_mode, ws_latched, _entry_epoch) =
+                            self.private_plane.begin_public_decide(&group);
+                        if ws_mode != WorkspacePlaneMode::PublicActive || ws_latched {
+                            return Ok(self.build_builtin_deny(
+                                &policy,
+                                key,
+                                "builtin:residency-gate",
+                                format!(
+                                    "RESIDENCY_GATE_BLOCKED: workspace `{group}` is in `{ws_mode:?}` (latched={ws_latched})"
+                                ),
+                                &resolved_roles,
+                                &res_tags,
+                            ));
+                        }
+                        let hb_now_ns = now_ns().max(self.high_water());
+                        if !self.registry.has_active_grimsel_box_heartbeat(
+                            &agent_id,
+                            &group,
+                            hb_now_ns,
+                            self.heartbeat_ttl_ns,
+                        ) {
+                            return Ok(self.build_builtin_deny(
+                                &policy,
+                                key,
+                                "builtin:residency-gate",
+                                "RESIDENCY_GATE_BLOCKED: external agent in governed workspace requires active grimsel-box heartbeat supervision".to_string(),
+                                &resolved_roles,
+                                &res_tags,
+                            ));
+                        }
+                        if excl.any_exclusive_or_endpoint() || excl.targets_private_agent.is_some()
+                        {
+                            return Ok(self.build_builtin_deny(
+                                &policy,
+                                key,
+                                "builtin:exclusive-private-plane",
+                                "EXCLUSIVE_PRIVATE_ACCESS_DENIED: public principal cannot access exclusive private resources, private endpoints, or private agents".to_string(),
+                                &resolved_roles,
+                                &res_tags,
+                            ));
+                        }
+                        public_flight_guard = Some(guard);
+                    }
+                    EffectiveAgentPlane::Private => {
+                        let (ws_mode, ws_latched) =
+                            self.private_plane.workspace_mode_and_latch(&group);
+                        if matches!(
+                            ws_mode,
+                            WorkspacePlaneMode::Reverting | WorkspacePlaneMode::ResidencyLatched
+                        ) || ws_latched
+                        {
+                            return Ok(self.build_builtin_deny(
+                                &policy,
+                                key,
+                                "builtin:residency-gate",
+                                format!(
+                                    "RESIDENCY_GATE_BLOCKED: workspace `{group}` is reverting or residency-latched"
+                                ),
+                                &resolved_roles,
+                                &res_tags,
+                            ));
+                        }
+                        if excl.any_exclusive_or_endpoint() && !excl.allowed_in_workspace(&group) {
+                            return Ok(self.build_builtin_deny(
+                                &policy,
+                                key,
+                                "builtin:exclusive-private-plane",
+                                "EXCLUSIVE_PRIVATE_ACCESS_DENIED: exclusive resource belongs to another workspace".to_string(),
+                                &resolved_roles,
+                                &res_tags,
+                            ));
+                        }
+                        if ws_mode != WorkspacePlaneMode::PrivateActive
+                            && excl.matched_exclusive_private
+                        {
+                            return Ok(self.build_builtin_deny(
+                                &policy,
+                                key,
+                                "builtin:exclusive-private-plane",
+                                "EXCLUSIVE_PRIVATE_ACCESS_DENIED: workspace has not reached PrivateActive".to_string(),
+                                &resolved_roles,
+                                &res_tags,
+                            ));
+                        }
+                        if excl.is_egress_action {
+                            let allowed_egress = if action == ACTION_NET_CONNECT {
+                                excl.all_net_targets_private_endpoint
+                                    && excl.allowed_in_workspace(&group)
+                            } else {
+                                excl.matched_private_endpoint
+                                    && excl.allowed_in_workspace(&group)
+                            };
+                            if !allowed_egress {
+                                return Ok(self.build_builtin_deny(
+                                    &policy,
+                                    key,
+                                    "builtin:exclusive-private-plane",
+                                    "EXCLUSIVE_PRIVATE_ACCESS_DENIED: private agent egress requires an authorized private_endpoint resource".to_string(),
+                                    &resolved_roles,
+                                    &res_tags,
+                                ));
+                            }
+                        }
+                        if matches!(
+                            action.as_str(),
+                            ACTION_AGENT_MESSAGE | ACTION_AGENT_HANDOFF
+                        ) {
+                            let target_ws = excl.target_workspace.as_deref().unwrap_or(&group);
+                            let target_agent =
+                                event_input_str(&event, "to_agent").unwrap_or("");
+                            let same_private_plane = target_ws == group
+                                && classifier.resolve_agent_plane(target_agent, target_ws)
+                                    == EffectiveAgentPlane::Private;
+                            if !same_private_plane {
+                                let valid_typed_channel = envelope
+                                    .and_then(|e| e.typed_channel.as_deref())
+                                    .map(str::trim)
+                                    .filter(|ch| !ch.is_empty())
+                                    .is_some_and(|ch| {
+                                        classifier.find_typed_channel(ch).is_some()
+                                    });
+                                if !valid_typed_channel {
+                                    return Ok(self.build_builtin_deny(
+                                        &policy,
+                                        key,
+                                        "builtin:exclusive-private-plane",
+                                        "EXCLUSIVE_PRIVATE_ACCESS_DENIED: cross-plane A2A requires a registered envelope.typed_channel".to_string(),
+                                        &resolved_roles,
+                                        &res_tags,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    EffectiveAgentPlane::Ungoverned => {}
+                }
+            }
+        }
+
+        let mut outcome = self.decide_under_policy_inner(
+            policy,
+            classifier,
+            active_schemas,
+            resolved_roles,
+            direct_roles_set,
+            effective_roles_set,
+            res_tags,
+            classification.content_label,
+            classification.metadata_label,
+            group,
+            key,
+            agent_id,
+            action,
+            event,
+            envelope,
+            budget,
+            bytes,
+            allow_message_declass_override,
+            force_non_ambient,
+            effective_ro_candidate,
+            token_roles,
+        )?;
+        if let Some(ref guard) = public_flight_guard
+            && outcome.0.decision == DecisionKind::Allow
+            && !guard.verify_unchanged()
+        {
+            outcome.0.decision = DecisionKind::Deny;
+            outcome.0.ro_runtime_cacheable = false;
+            if !outcome
+                .0
+                .determining_policies
+                .iter()
+                .any(|p| p.id == "builtin:residency-gate")
+            {
+                outcome.0.determining_policies.push(PolicyRuleInfo {
+                    id: "builtin:residency-gate".to_string(),
+                    revision: "builtin".to_string(),
+                });
+            }
+            outcome.0.errors.push(
+                "RESIDENCY_GATE_BLOCKED: workspace plane epoch advanced during decision"
+                    .to_string(),
+            );
+        }
+        drop(public_flight_guard);
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decide_under_policy_inner(
+        &self,
+        policy: RwLockReadGuard<'_, ActivePolicy>,
+        classifier: Arc<WorldClassifier>,
+        active_schemas: Arc<BoxSchemas>,
+        resolved_roles: ResolvedRoles,
+        direct_roles_set: BTreeSet<String>,
+        effective_roles_set: BTreeSet<String>,
+        mut res_tags: BTreeSet<String>,
+        content_label: TaintLabel,
+        metadata_label: TaintLabel,
+        group: String,
+        key: ReservationKey,
+        agent_id: String,
+        action: String,
+        event: Event,
+        envelope: Option<&RequestEnvelope>,
+        budget: Option<EgressBudgetConfig>,
+        bytes: Option<u64>,
+        allow_message_declass_override: bool,
+        force_non_ambient: bool,
+        ro_candidate: bool,
+        token_roles: Option<&[String]>,
+    ) -> Result<(DecideResponse, AuditDecisionContext), ApiError> {
         if self.options.bench_options.disable_precision_escapes()
             && (matches!(
                 action.as_str(),
@@ -5089,8 +5511,8 @@ impl PdpService {
             ScopedSetProjection::default()
         };
         let has_dynamic_resource_tags = !res_tags.is_empty()
-            || !classification.content_label.is_empty()
-            || !classification.metadata_label.is_empty()
+            || !content_label.is_empty()
+            || !metadata_label.is_empty()
             || has_group_scoped_sets;
         let agent_requires_delegation = classifier.agent_requires_delegation(&agent_id);
         let require_delegation_effective = force_non_ambient
@@ -6928,6 +7350,35 @@ impl PdpService {
         self.ensure_not_poisoned()?;
 
         let classifier = self.world.classifier();
+        if classifier.has_private_plane_rules()
+            && classifier.is_private_plane_governed_workspace(&group)
+        {
+            let plane = classifier.resolve_agent_plane(&agent_id, &group);
+            if plane == EffectiveAgentPlane::UnknownDenied {
+                return Err(ApiError::new(
+                    error_code::EXCLUSIVE_PRIVATE_ACCESS_DENIED,
+                    format!(
+                        "unknown principal `{agent_id}` denied /v1/record in governed workspace `{group}`"
+                    ),
+                ));
+            }
+            let (ws_mode, ws_latched) = self.private_plane.workspace_mode_and_latch(&group);
+            if (ws_mode != WorkspacePlaneMode::PublicActive || ws_latched)
+                && (plane != EffectiveAgentPlane::Private
+                    || matches!(
+                        ws_mode,
+                        WorkspacePlaneMode::Reverting | WorkspacePlaneMode::ResidencyLatched
+                    )
+                    || ws_latched)
+            {
+                return Err(ApiError::new(
+                    error_code::RESIDENCY_GATE_BLOCKED,
+                    format!(
+                        "workspace `{group}` is in `{ws_mode:?}` (latched={ws_latched}); /v1/record blocked"
+                    ),
+                ));
+            }
+        }
         let require_delegation_effective = force_non_ambient
             || classifier.agent_requires_delegation(&agent_id)
             || self
@@ -7450,12 +7901,23 @@ impl PdpService {
             .quarantine
             .stage_remove(agent_id)
             .map_err(|err| ApiError::new(error_code::STORAGE_UNAVAILABLE, err))?;
-        let mut meta_entries = Vec::with_capacity(3);
+        let pp_persist_guard = self.private_plane.lock_persist();
+        let staged_rv = self
+            .private_plane
+            .stage_clear_residency_violation(&pp_persist_guard, agent_id)
+            .map_err(|err| ApiError::new(error_code::STORAGE_UNAVAILABLE, err))?;
+        let mut meta_entries = Vec::with_capacity(4);
         if let Some(ref mut d_commit) = staged_deleg {
             meta_entries.extend(d_commit.take_meta_entries());
         }
         if let Some((_, ref q_bytes)) = staged_q {
             meta_entries.push((META_QUARANTINED_AGENTS.to_string(), q_bytes.clone()));
+        }
+        if let Some(ref rv_commit) = staged_rv {
+            meta_entries.push((
+                META_PRIVATE_PLANE_STATE.to_string(),
+                rv_commit.meta_bytes.clone(),
+            ));
         }
         if !meta_entries.is_empty() {
             self.batch_log
@@ -7468,6 +7930,11 @@ impl PdpService {
         if let Some((next_q, _)) = staged_q {
             self.quarantine.commit(next_q);
         }
+        if let Some(rv_commit) = staged_rv {
+            self.private_plane
+                .commit_clear_residency_violation(&pp_persist_guard, rv_commit);
+        }
+        drop(pp_persist_guard);
         let now = now_ns().max(self.high_water());
         let (deleg_risk, deleg_q) = self
             .delegation
@@ -7756,6 +8223,8 @@ impl PdpService {
             || submitter.is_some_and(|s| self.quarantine.is_quarantined(s))
             || is_deleg_quarantined(approver)
             || submitter.is_some_and(is_deleg_quarantined)
+            || self.private_plane.residency_violation(approver).is_some()
+            || submitter.is_some_and(|s| self.private_plane.residency_violation(s).is_some())
         {
             return Err(ApiError::new(
                 error_code::DECLASSIFY_FORBIDDEN,
@@ -7764,6 +8233,46 @@ impl PdpService {
         }
 
         let classifier = self.world.classifier();
+        if classifier.has_private_plane_rules()
+            && classifier.is_private_plane_governed_workspace(&effective_ws)
+            && !is_admin_caller
+        {
+            let approver_plane = classifier.resolve_agent_plane(approver, &effective_ws);
+            let submitter_plane =
+                submitter.map(|s| classifier.resolve_agent_plane(s, &effective_ws));
+            if approver_plane == EffectiveAgentPlane::UnknownDenied
+                || submitter_plane == Some(EffectiveAgentPlane::UnknownDenied)
+            {
+                return Err(ApiError::new(
+                    error_code::EXCLUSIVE_PRIVATE_ACCESS_DENIED,
+                    "transition denied: unknown principal in governed workspace",
+                ));
+            }
+            let (ws_mode, ws_latched) = self.private_plane.workspace_mode_and_latch(&effective_ws);
+            if matches!(
+                ws_mode,
+                WorkspacePlaneMode::Reverting | WorkspacePlaneMode::ResidencyLatched
+            ) || ws_latched
+            {
+                return Err(ApiError::new(
+                    error_code::RESIDENCY_GATE_BLOCKED,
+                    format!(
+                        "workspace `{effective_ws}` is reverting or residency-latched; `{action}` blocked"
+                    ),
+                ));
+            }
+            if ws_mode != WorkspacePlaneMode::PublicActive
+                && (approver_plane != EffectiveAgentPlane::Private
+                    || submitter_plane.is_some_and(|p| p != EffectiveAgentPlane::Private))
+            {
+                return Err(ApiError::new(
+                    error_code::RESIDENCY_GATE_BLOCKED,
+                    format!(
+                        "workspace `{effective_ws}` is in `{ws_mode:?}`; `{action}` blocked for non-private caller"
+                    ),
+                ));
+            }
+        }
         let eval_principal_pre = submitter.unwrap_or(approver);
         let registry_requires_deleg = classifier.agent_requires_delegation(eval_principal_pre);
         let non_ambient_deleg = self
@@ -7794,14 +8303,63 @@ impl PdpService {
         // Step 1: Prepare kernel-verified transition context.
         let prepared = prepare_fn(approver, submitter, &effective_ws, prepare_ts_ns)?;
 
-        // Step 2: Internal PDP Decide against active `.dw` policies on the target workspace shard's
-        // live temporal engine (logging KIND_REQUEST atomically so temporal rules and replay_diff
-        // observe transition history).
         let eval_principal = prepared
             .submitter
             .as_deref()
             .unwrap_or(&prepared.approver)
             .to_string();
+        if classifier.has_private_plane_rules() {
+            let active_schemas = self.current_schemas();
+            for p in &prepared.path_hints {
+                let probe_ev = build_event(
+                    &NodeIdentity::new(approver, &prepared.workspace_id),
+                    ACTION_FS_READ,
+                    KIND_REQUEST,
+                    "probe-excl",
+                    &[("path", Value::String(p.clone()))],
+                    None,
+                );
+                let excl = classifier.classify_exclusive_event(
+                    ACTION_FS_READ,
+                    &probe_ev,
+                    None,
+                    Some(&active_schemas.mcp_namespace_to_server),
+                );
+                if excl.matched_exclusive_private {
+                    if !excl.allowed_in_workspace(&prepared.workspace_id) {
+                        return Err(ApiError::new(
+                            error_code::EXCLUSIVE_PRIVATE_ACCESS_DENIED,
+                            "transition references exclusive_private resource outside allowed workspace",
+                        ));
+                    }
+                    let (ws_mode, ws_latched) = self
+                        .private_plane
+                        .workspace_mode_and_latch(&prepared.workspace_id);
+                    if ws_mode != WorkspacePlaneMode::PrivateActive || ws_latched {
+                        return Err(ApiError::new(
+                            error_code::EXCLUSIVE_PRIVATE_ACCESS_DENIED,
+                            "transition on exclusive_private path requires PrivateActive workspace mode",
+                        ));
+                    }
+                    if !is_admin_caller
+                        && (classifier.resolve_agent_plane(approver, &prepared.workspace_id)
+                            != EffectiveAgentPlane::Private
+                            || classifier
+                                .resolve_agent_plane(&eval_principal, &prepared.workspace_id)
+                                != EffectiveAgentPlane::Private)
+                    {
+                        return Err(ApiError::new(
+                            error_code::EXCLUSIVE_PRIVATE_ACCESS_DENIED,
+                            "transition on exclusive_private path requires Private plane principals",
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Step 2: Internal PDP Decide against active `.dw` policies on the target workspace shard's
+        // live temporal engine (logging KIND_REQUEST atomically so temporal rules and replay_diff
+        // observe transition history).
         let resolved_roles = resolved_roles_from_classifier(
             &classifier,
             &eval_principal,
@@ -8409,8 +8967,20 @@ impl PdpService {
         q: &CompletionsQuery,
         enforced_workspace: Option<&str>,
     ) -> Result<CompletionsResponse, ApiError> {
+        self.query_completions_for_agent(q, enforced_workspace, None)
+    }
+
+    /// Queries persisted file completion records with optional workspace and producer-agent
+    /// enforcement pushed down into `FileCompletionStore` before pagination and cursor computation.
+    pub fn query_completions_for_agent(
+        &self,
+        q: &CompletionsQuery,
+        enforced_workspace: Option<&str>,
+        enforced_agent: Option<&str>,
+    ) -> Result<CompletionsResponse, ApiError> {
         self.ensure_not_poisoned()?;
-        self.completions.query(q, enforced_workspace)
+        self.completions
+            .query(q, enforced_workspace, enforced_agent)
     }
 
     /// Queries persisted file completion backfill for SSE streaming, returning
@@ -8418,14 +8988,19 @@ impl PdpService {
     pub(crate) fn query_completions_stream_backfill(
         &self,
         workspace_id: Option<&str>,
+        enforced_agent: Option<&str>,
         since_seq: Option<u64>,
         since_id: Option<u64>,
         max_records: usize,
     ) -> Result<(Vec<FileCompletionRecord>, bool), ApiError> {
         self.ensure_not_poisoned()?;
-        Ok(self
-            .completions
-            .query_stream_backfill(workspace_id, since_seq, since_id, max_records))
+        Ok(self.completions.query_stream_backfill(
+            workspace_id,
+            enforced_agent,
+            since_seq,
+            since_id,
+            max_records,
+        ))
     }
 
     /// Subscribes to live file completion notifications for `GET /v1/operations/completions/stream`.
@@ -8434,10 +9009,14 @@ impl PdpService {
     }
 
     /// Returns the highest persisted file `completion_id` (`0` when empty), optionally scoped
-    /// to `workspace_id`.
-    pub fn latest_completion_id_for_workspace(&self, workspace_id: Option<&str>) -> u64 {
+    /// to `workspace_id` and `enforced_agent`.
+    pub fn latest_completion_id_for_workspace(
+        &self,
+        workspace_id: Option<&str>,
+        enforced_agent: Option<&str>,
+    ) -> u64 {
         self.completions
-            .latest_completion_id_for_workspace(workspace_id)
+            .latest_completion_id_for_workspace(workspace_id, enforced_agent)
     }
 
     /// Updates a completion record's review status (`Clean` | `Scanning` | `Rejected` | `Error`)
@@ -8466,13 +9045,14 @@ impl PdpService {
         let eval_ts_ns = now_ns().max(self.high_water());
         if let Some(ws) = enforced_workspace {
             let admin_q = self.quarantine.is_quarantined(reviewer_id);
+            let rv_q = self.private_plane.residency_violation(reviewer_id).is_some();
             let (deleg_risk, deleg_q) = self.delegation.as_ref().map_or((0, false), |dm| {
                 dm.agent_risk_and_quarantine(reviewer_id, eval_ts_ns)
             });
             let taint_q = self
                 .taint
                 .is_agent_task_ttl_quarantined(reviewer_id, eval_ts_ns);
-            if admin_q || deleg_q || taint_q {
+            if admin_q || deleg_q || taint_q || rv_q {
                 return Err(ApiError::new(
                     error_code::FORBIDDEN,
                     "caller is quarantined and cannot update completion review status",
@@ -8491,6 +9071,51 @@ impl PdpService {
                 ));
             }
             let classifier = self.world.classifier();
+            if classifier.has_private_plane_rules()
+                && classifier.is_private_plane_governed_workspace(ws)
+            {
+                let (ws_mode, ws_latched) = self.private_plane.workspace_mode_and_latch(ws);
+                if matches!(
+                    ws_mode,
+                    WorkspacePlaneMode::Reverting | WorkspacePlaneMode::ResidencyLatched
+                ) || ws_latched
+                {
+                    return Err(ApiError::new(
+                        error_code::RESIDENCY_GATE_BLOCKED,
+                        format!(
+                            "workspace `{ws}` is in `{ws_mode:?}` (latched={ws_latched}); completion patch blocked"
+                        ),
+                    ));
+                }
+                let reviewer_plane = classifier.resolve_agent_plane(reviewer_id, ws);
+                if reviewer_plane == EffectiveAgentPlane::UnknownDenied {
+                    return Err(ApiError::new(
+                        error_code::EXCLUSIVE_PRIVATE_ACCESS_DENIED,
+                        format!(
+                            "unknown principal `{reviewer_id}` denied completion patch in governed workspace `{ws}`"
+                        ),
+                    ));
+                }
+                let producer_plane = classifier.resolve_agent_plane(&existing.producer_id, ws);
+                if reviewer_plane != EffectiveAgentPlane::Private {
+                    if ws_mode != WorkspacePlaneMode::PublicActive {
+                        return Err(ApiError::new(
+                            error_code::RESIDENCY_GATE_BLOCKED,
+                            format!(
+                                "workspace `{ws}` is not in PublicActive; completion patch blocked"
+                            ),
+                        ));
+                    }
+                    if existing.producer_id != reviewer_id
+                        || producer_plane == EffectiveAgentPlane::Private
+                    {
+                        return Err(ApiError::new(
+                            error_code::FORBIDDEN,
+                            "public caller cannot update completion records belonging to another agent or the private plane",
+                        ));
+                    }
+                }
+            }
             let resolved =
                 resolved_roles_from_classifier(&classifier, reviewer_id, ws, caller_key_roles);
             let direct_roles_set: BTreeSet<String> =
@@ -8894,10 +9519,326 @@ impl PdpService {
         req: HeartbeatRequest,
         bound: Option<&NodeIdentity>,
     ) -> Result<HeartbeatResponse, ApiError> {
+        let (resp, late_check) = self.record_heartbeat_with_late_check(req, bound)?;
+        if let Some(check) = late_check {
+            self.check_late_external_suspend(check);
+        }
+        Ok(resp)
+    }
+
+    /// Records a node heartbeat and returns any deferred late-external-instance deadline check
+    /// so async HTTP handlers can schedule a timed wakeup without blocking the worker pool.
+    pub(crate) fn record_heartbeat_with_late_check(
+        &self,
+        req: HeartbeatRequest,
+        bound: Option<&NodeIdentity>,
+    ) -> Result<(HeartbeatResponse, Option<LateExternalCheck>), ApiError> {
         let current_generation = read(&self.policy_swap).generation;
         let ts = now_ns().max(self.high_water());
-        self.registry
-            .record_heartbeat(req, bound, ts, current_generation)
+        let ws_norm = if req.group_id.trim().is_empty() {
+            DEFAULT_GROUP_ID.to_string()
+        } else {
+            req.group_id.trim().to_string()
+        };
+        let agent_norm = req.agent_id.trim().to_string();
+        let classifier = self.world.classifier();
+        let is_governed = classifier.has_private_plane_rules()
+            && classifier.is_private_plane_governed_workspace(&ws_norm);
+        let plane = if is_governed {
+            classifier.resolve_agent_plane(&agent_norm, &ws_norm)
+        } else {
+            EffectiveAgentPlane::Ungoverned
+        };
+        if is_governed && plane == EffectiveAgentPlane::UnknownDenied {
+            return Err(ApiError::new(
+                error_code::EXCLUSIVE_PRIVATE_ACCESS_DENIED,
+                format!(
+                    "unknown principal `{agent_norm}` denied heartbeat in governed workspace `{ws_norm}`"
+                ),
+            ));
+        }
+        let require_grimsel_box = is_governed && plane != EffectiveAgentPlane::Private;
+
+        // `AgentRegistry::record_heartbeat` releases its write lock before returning.
+        let mut outcome = self.registry.record_heartbeat(
+            req,
+            bound,
+            ts,
+            current_generation,
+            require_grimsel_box,
+        )?;
+        let obs = self.private_plane.on_heartbeat_observed(
+            &outcome.agent_id,
+            &outcome.workspace_id,
+            &outcome.instance_id,
+            plane,
+            outcome.execution_state,
+            outcome.acked_fence_seq,
+            outcome.server_ts_ns,
+            is_governed,
+            &self.batch_log,
+        );
+        outcome.response.control = obs.control;
+        Ok((outcome.response, obs.late_check))
+    }
+
+    /// Enforces a previously scheduled late-arriving external instance suspend deadline.
+    pub(crate) fn check_late_external_suspend(&self, check: LateExternalCheck) {
+        let ts = now_ns().max(self.high_water());
+        self.private_plane.enforce_late_external_deadline(
+            &check.workspace_id,
+            &check.agent_id,
+            &check.instance_id,
+            check.deadline_ns,
+            ts,
+            &self.batch_log,
+        );
+    }
+
+    /// Returns whether `workspace_id` is governed by exclusive private-plane rules.
+    pub(crate) fn is_governed_workspace(&self, workspace_id: &str) -> bool {
+        let classifier = self.world.classifier();
+        classifier.has_private_plane_rules()
+            && classifier.is_private_plane_governed_workspace(workspace_id)
+    }
+
+    /// Resolves the effective dual-plane category for `(agent_id, workspace_id)`.
+    pub(crate) fn resolve_agent_plane(
+        &self,
+        agent_id: &str,
+        workspace_id: &str,
+    ) -> EffectiveAgentPlane {
+        self.world
+            .classifier()
+            .resolve_agent_plane(agent_id, workspace_id)
+    }
+
+    /// Returns `true` when `workspace_id` is not in `PublicActive` or has an engaged latch.
+    pub(crate) fn workspace_is_non_public_or_latched(&self, workspace_id: &str) -> bool {
+        self.private_plane.is_non_public_or_latched(workspace_id)
+    }
+
+    /// Returns `true` when a decision audit record touched any `exclusive_private` or
+    /// `private_endpoint` resource or originated from a `Private`-plane agent.
+    pub(crate) fn audit_record_touches_exclusive(&self, rec: &DecisionAuditRecord) -> bool {
+        let classifier = self.world.classifier();
+        if !classifier.has_private_plane_rules() {
+            return false;
+        }
+        if classifier.resolve_agent_plane(&rec.agent_id, &rec.group_id)
+            == EffectiveAgentPlane::Private
+        {
+            return true;
+        }
+        if rec
+            .determining_policies
+            .iter()
+            .any(|p| p == "builtin:exclusive-private-plane")
+        {
+            return true;
+        }
+        let Ok(ev) = build_event_from_audit(rec) else {
+            return false;
+        };
+        let schemas = self.current_schemas();
+        classifier
+            .classify_exclusive_event(
+                &rec.action,
+                &ev,
+                None,
+                Some(&schemas.mcp_namespace_to_server),
+            )
+            .any_exclusive_or_endpoint()
+    }
+
+    /// Returns `true` when an event log record originated from a `Private`-plane agent or
+    /// touched any `exclusive_private` or `private_endpoint` resource.
+    pub(crate) fn event_item_touches_exclusive(&self, item: &EventRecordItem) -> bool {
+        let classifier = self.world.classifier();
+        if !classifier.has_private_plane_rules() {
+            return false;
+        }
+        if classifier.resolve_agent_plane(&item.agent_id, &item.group_id)
+            == EffectiveAgentPlane::Private
+        {
+            return true;
+        }
+        let Ok(ev) = event_from_json(&item.event, item.ts_ns) else {
+            return false;
+        };
+        let schemas = self.current_schemas();
+        classifier
+            .classify_exclusive_event(
+                &item.action,
+                &ev,
+                None,
+                Some(&schemas.mcp_namespace_to_server),
+            )
+            .any_exclusive_or_endpoint()
+    }
+
+    /// Returns `true` when a taint alert mentions a `Private`-plane agent ID or an
+    /// `exclusive_private` resource ID in `workspace_id`.
+    pub(crate) fn alert_mentions_private_plane(
+        &self,
+        workspace_id: &str,
+        alert_agent: Option<&str>,
+        message: &str,
+    ) -> bool {
+        let classifier = self.world.classifier();
+        if !classifier.has_private_plane_rules() {
+            return false;
+        }
+        if let Some(a) = alert_agent
+            && classifier.resolve_agent_plane(a, workspace_id) == EffectiveAgentPlane::Private
+        {
+            return true;
+        }
+        let reg = self.world.config();
+        for ag in &reg.agents {
+            if classifier.resolve_agent_plane(&ag.id, workspace_id) == EffectiveAgentPlane::Private
+                && message.contains(&ag.id)
+            {
+                return true;
+            }
+        }
+        for res in &reg.resources {
+            if res.enabled && (res.exclusive_private || res.private_endpoint)
+                && message.contains(&res.id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns the dual-plane operational status for `workspace_id`.
+    pub fn private_plane_status(
+        &self,
+        workspace_id: &str,
+        redact_for_public: bool,
+    ) -> PrivatePlaneStatusResponse {
+        let classifier = self.world.classifier();
+        let now = now_ns().max(self.high_water());
+        self.private_plane.status(
+            workspace_id,
+            &classifier,
+            &self.registry,
+            now,
+            self.heartbeat_ttl_ns,
+            redact_for_public,
+        )
+    }
+
+    /// Transitions `workspace_id` into `PrivateActive` via the async suspend confirmation barrier.
+    pub async fn enter_private_async(
+        &self,
+        workspace_id: &str,
+        req: EnterPrivateRequest,
+    ) -> Result<EnterPrivateResponse, ApiError> {
+        let classifier = self.world.classifier();
+        let default_timeout = self
+            .runtime_controls
+            .private_suspend_timeout_ms
+            .unwrap_or(DEFAULT_PRIVATE_SUSPEND_TIMEOUT_MS);
+        self.private_plane
+            .enter_private_async(
+                workspace_id,
+                req,
+                &classifier,
+                &self.registry,
+                &self.batch_log,
+                default_timeout,
+                self.heartbeat_ttl_ns,
+                || now_ns().max(self.high_water()),
+            )
+            .await
+    }
+
+    /// Validates and wraps a sealed context snapshot in memory using the active session key.
+    pub async fn seal_private_async(
+        &self,
+        workspace_id: &str,
+        req: SealPrivateContextRequest,
+    ) -> Result<SealPrivateContextResponse, ApiError> {
+        let max_bytes = self
+            .runtime_controls
+            .max_sealed_context_bytes
+            .unwrap_or(DEFAULT_MAX_SEALED_CONTEXT_BYTES);
+        self.private_plane
+            .seal_private_async(workspace_id, req, max_bytes, now_ns().max(self.high_water()))
+            .await
+    }
+
+    /// Reverts a `PrivateActive` workspace back to `PublicActive` (`AdminAuth` only).
+    pub async fn revert_private_async(
+        &self,
+        workspace_id: &str,
+        req: RevertPrivateRequest,
+    ) -> Result<RevertPrivateResponse, ApiError> {
+        let classifier = self.world.classifier();
+        let max_bytes = self
+            .runtime_controls
+            .max_sealed_context_bytes
+            .unwrap_or(DEFAULT_MAX_SEALED_CONTEXT_BYTES);
+        let now = now_ns().max(self.high_water());
+        self.private_plane
+            .revert_private_async(
+                workspace_id,
+                req,
+                &classifier,
+                &self.registry,
+                &self.batch_log,
+                max_bytes,
+                self.heartbeat_ttl_ns,
+                now,
+                |priv_agents| {
+                    for agent_id in priv_agents {
+                        let _ = self.advance_epoch(&agent_id, AdvanceEpochRequest::default());
+                    }
+                },
+            )
+            .await
+    }
+
+    /// Runs authoritative volume wipe verification to clear a residency latch (`AdminAuth` only).
+    pub async fn sweep_private_async(
+        &self,
+        workspace_id: &str,
+        req: SweepPrivateVolumeRequest,
+    ) -> Result<RevertPrivateResponse, ApiError> {
+        let classifier = self.world.classifier();
+        self.private_plane
+            .sweep_private_async(
+                workspace_id,
+                req,
+                &classifier,
+                &self.registry,
+                &self.batch_log,
+                self.heartbeat_ttl_ns,
+                now_ns().max(self.high_water()),
+            )
+            .await
+    }
+
+    /// Closes a private session and zeroizes its in-memory ephemeral session key (`AdminAuth` only).
+    pub async fn close_private_async(
+        &self,
+        workspace_id: &str,
+        req: ClosePrivateSessionRequest,
+    ) -> Result<ClosePrivateSessionResponse, ApiError> {
+        let classifier = self.world.classifier();
+        self.private_plane
+            .close_private_async(
+                workspace_id,
+                req,
+                &classifier,
+                &self.registry,
+                &self.batch_log,
+                self.heartbeat_ttl_ns,
+                now_ns().max(self.high_water()),
+            )
+            .await
     }
 
     /// Lists registered agents aggregated with live online status, taint tags, risk, quarantine
@@ -8932,7 +9873,8 @@ impl PdpService {
             if q.group_id.as_deref().is_some_and(|g| rec.group_id != g) {
                 continue;
             }
-            let online = AgentRegistry::is_online(rec.last_seen_ns, now, self.heartbeat_ttl_ns);
+            let online = !rec.force_offline
+                && AgentRegistry::is_online(rec.last_seen_ns, now, self.heartbeat_ttl_ns);
             let status = if online { "online" } else { "offline" };
             if q.status.as_deref().is_some_and(|s| s != status) {
                 continue;
@@ -8949,6 +9891,8 @@ impl PdpService {
                 .unwrap_or_default();
             let admin_entry = self.quarantine.entry(&rec.agent_id);
             let admin_q = admin_entry.is_some();
+            let rv_entry = self.private_plane.residency_violation(&rec.agent_id);
+            let rv_q = rv_entry.is_some();
 
             let mut restrictions = Vec::new();
             if let Some(ref q_entry) = admin_entry {
@@ -8959,6 +9903,14 @@ impl PdpService {
                         .clone()
                         .unwrap_or_else(|| "manually quarantined by admin".to_string()),
                     scope: None,
+                    expires_at_ns: None,
+                });
+            }
+            if let Some(ref rv) = rv_entry {
+                restrictions.push(AgentRestriction {
+                    source: AgentRestrictionSource::ResidencyViolation,
+                    reason: rv.reason.clone(),
+                    scope: Some(rv.workspace_id.clone()),
                     expires_at_ns: None,
                 });
             }
@@ -8991,7 +9943,7 @@ impl PdpService {
                 });
             }
 
-            let quarantined = deleg_q || taint_q || admin_q;
+            let quarantined = deleg_q || taint_q || admin_q || rv_q;
             let taint_risk = if taint_q {
                 QUARANTINED_RISK
             } else if !integ_set.is_empty() {
@@ -9001,7 +9953,7 @@ impl PdpService {
             };
             let risk = deleg_risk
                 .max(taint_risk)
-                .max(if admin_q { QUARANTINED_RISK } else { 0 });
+                .max(if admin_q || rv_q { QUARANTINED_RISK } else { 0 });
             let deny_count = deny_counts
                 .get(&(rec.agent_id.clone(), rec.group_id.clone()))
                 .copied()
@@ -9012,6 +9964,11 @@ impl PdpService {
                 .into_iter()
                 .collect();
             let workspace_id = rec.group_id.clone();
+            let plane = match classifier.resolve_agent_plane(&rec.agent_id, &rec.group_id) {
+                EffectiveAgentPlane::Public => Some(AgentPlane::Public),
+                EffectiveAgentPlane::Private => Some(AgentPlane::Private),
+                _ => None,
+            };
 
             agents.push(AgentSummary {
                 agent_id: rec.agent_id,
@@ -9035,6 +9992,8 @@ impl PdpService {
                 restrictions,
                 deny_count,
                 roles: effective_roles,
+                plane,
+                execution_state: rec.execution_state,
             });
         }
         agents.sort_by(|a, b| (&a.agent_id, &a.group_id).cmp(&(&b.agent_id, &b.group_id)));
@@ -9281,6 +10240,36 @@ fn attach_role_parents_for_effective(
         }
     }
     builder.build()
+}
+
+fn build_event_from_audit(rec: &DecisionAuditRecord) -> Result<Event, String> {
+    let id = NodeIdentity::new(&rec.agent_id, &rec.group_id);
+    let mut fields = Vec::new();
+    if let serde_json::Value::Object(ref map) = rec.input {
+        for (k, v) in map {
+            let dv = match v {
+                serde_json::Value::String(s) => Value::String(s.clone()),
+                serde_json::Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        Value::Int(i)
+                    } else {
+                        continue;
+                    }
+                }
+                serde_json::Value::Bool(b) => Value::Bool(*b),
+                _ => continue,
+            };
+            fields.push((k.as_str(), dv));
+        }
+    }
+    Ok(build_event(
+        &id,
+        &rec.action,
+        KIND_REQUEST,
+        &rec.request_id,
+        &fields,
+        None,
+    ))
 }
 
 fn build_audit_context(
@@ -14983,15 +15972,10 @@ agent_id = "peer-v6-bare"
         reg.resources.push(dbox_proto::ResourceRegistryEntry {
             id: "status-2bit-pdp".to_string(),
             enabled: true,
-            description: String::new(),
             matchers: vec!["channel:status-2bit-pdp".to_string()],
-            tags: Vec::new(),
-            shared: false,
-            write_methods: None,
-            read_methods: None,
-            enum_values: Vec::new(),
             max_enum_size: Some(4),
             max_bits: Some(2.0),
+            ..Default::default()
         });
         let mut deleg = DelegationConfig::with_key("k1", b"r302-key-0123456789".to_vec());
         deleg.risk_threshold = 10;
@@ -21248,12 +22232,7 @@ when temporal {
                     description: "HR payroll data".to_string(),
                     matchers: vec!["fs:/workspace/hr/**".to_string()],
                     tags: vec!["secret:hr:payroll".to_string()],
-                    shared: false,
-                    write_methods: None,
-                    read_methods: None,
-                    enum_values: Vec::new(),
-                    max_enum_size: None,
-                    max_bits: None,
+                    ..Default::default()
                 },
                 expected_generation: None,
                 author: Some("admin".to_string()),
@@ -22265,12 +23244,7 @@ when { context has dbox && context.dbox has res_tags && context.dbox.res_tags.co
                     description: "temporary".to_string(),
                     matchers: vec!["fs:/workspace/temp/**".to_string()],
                     tags: vec!["res:temp".to_string()],
-                    shared: false,
-                    write_methods: None,
-                    read_methods: None,
-                    enum_values: Vec::new(),
-                    max_enum_size: None,
-                    max_bits: None,
+                    ..Default::default()
                 },
                 expected_generation: Some(1),
                 author: Some("admin".to_string()),

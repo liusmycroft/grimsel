@@ -12,9 +12,10 @@ use crate::delegation::{
     normalize_url_path, parse_host_port_shorthand, sha256_hex,
 };
 use crate::event::{
-    ACTION_FS_DELETE, ACTION_FS_MOVE, ACTION_FS_OTHER, ACTION_FS_READ, ACTION_FS_WRITE,
-    ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_NET_CONNECT, ACTION_WEBSOCKET_CONNECT,
-    FS_READ_OPERATION_TYPE, extract_namespaced_mcp_action, mcp_action_namespace_pattern,
+    ACTION_AGENT_HANDOFF, ACTION_AGENT_MESSAGE, ACTION_FS_DELETE, ACTION_FS_MOVE, ACTION_FS_OTHER,
+    ACTION_FS_READ, ACTION_FS_WRITE, ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_NET_CONNECT,
+    ACTION_SHELL_EXEC, ACTION_SHELL_SPAWN, ACTION_WEBSOCKET_CONNECT, FS_READ_OPERATION_TYPE,
+    extract_namespaced_mcp_action, mcp_action_namespace_pattern,
 };
 use crate::taint::{
     DEFAULT_MAX_OBJECTS, DEFAULT_MAX_TASK_TTL_SECS, DEFAULT_SPREAD_ALERT_THRESHOLD, SourceRule,
@@ -24,6 +25,48 @@ use crate::wire::RequestEnvelope;
 
 fn default_true() -> bool {
     true
+}
+
+/// Minimum allowed `runtime_controls.private_suspend_timeout_ms`.
+pub const MIN_PRIVATE_SUSPEND_TIMEOUT_MS: u64 = 100;
+/// Default `runtime_controls.private_suspend_timeout_ms` when omitted.
+pub const DEFAULT_PRIVATE_SUSPEND_TIMEOUT_MS: u64 = 5_000;
+/// Maximum allowed `runtime_controls.private_suspend_timeout_ms`.
+pub const MAX_PRIVATE_SUSPEND_TIMEOUT_MS: u64 = 60_000;
+/// Default and maximum allowed `runtime_controls.max_sealed_context_bytes` (64 MiB).
+pub const DEFAULT_MAX_SEALED_CONTEXT_BYTES: usize = 64 * 1024 * 1024;
+
+pub(crate) const RESERVED_SYSTEM_DIRS: &[&str] = &[
+    "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin",
+    "/sys", "/tmp", "/usr", "/var",
+];
+
+/// Returns `true` when `norm_abs_dir` is `/` or one of the reserved system top-level directories.
+pub(crate) fn is_reserved_system_dir(norm_abs_dir: &str) -> bool {
+    norm_abs_dir == "/" || RESERVED_SYSTEM_DIRS.contains(&norm_abs_dir)
+}
+
+/// Explicit dual-plane classification declared on an `[[agents]]` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentPlane {
+    /// External/public plane agent capable of outbound connectivity (`external_egress = true`).
+    Public,
+    /// Isolated private plane agent without external egress (`external_egress = false`).
+    Private,
+}
+
+/// Effective runtime plane resolved for an `(agent_id, workspace_id)` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveAgentPlane {
+    /// Workspace has no exclusive private-plane governance rules (zero-overhead compatibility path).
+    Ungoverned,
+    /// Public/egress-capable agent inside a governed workspace (includes undeclared and wildcard agents).
+    Public,
+    /// Exact-ID private agent explicitly bound to the governed workspace.
+    Private,
+    /// Unregistered principal or out-of-scope private agent inside a governed workspace (fail-closed deny).
+    UnknownDenied,
 }
 
 /// Optional endpoint declaration on an [`AgentRegistryEntry`]: either a single
@@ -73,6 +116,13 @@ pub struct AgentRegistryEntry {
     /// When `true`, workload actions by this agent require a valid `Delegation Permit`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_delegation: bool,
+    /// Optional explicit execution plane (`"public"` or `"private"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<AgentPlane>,
+    /// Optional explicit outbound egress capability (`true` = `Public`, `false` = `Private`).
+    /// Must agree with `plane` when both are specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_egress: Option<bool>,
 }
 
 /// Resource declaration in the `[[resources]]` block of `registry.toml`.
@@ -112,6 +162,44 @@ pub struct ResourceRegistryEntry {
     /// Cumulative confidentiality release budget in bits per `(agent, epoch, channel)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bits: Option<f64>,
+    /// Marks this resource as accessible only to `Private` principals in `PrivateActive` mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclusive_private: bool,
+    /// Marks an `exclusive_private` absolute `fs:/.../**` resource as a wipeable session volume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_wipeable: bool,
+    /// Marks an `http:`, `net:`, or `mcp:` resource as dedicated to the `Private` plane.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_endpoint: bool,
+    /// Optional single workspace scope binding (mutually exclusive with `workspaces`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Optional multi-workspace scope binding (mutually exclusive with `workspace`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<String>,
+}
+
+impl Default for ResourceRegistryEntry {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: true,
+            description: String::new(),
+            matchers: Vec::new(),
+            tags: Vec::new(),
+            shared: false,
+            write_methods: None,
+            read_methods: None,
+            enum_values: Vec::new(),
+            max_enum_size: None,
+            max_bits: None,
+            exclusive_private: false,
+            private_wipeable: false,
+            private_endpoint: false,
+            workspace: None,
+            workspaces: Vec::new(),
+        }
+    }
 }
 
 /// Top-level unified two-block world registry (`registry.toml`).
@@ -201,6 +289,8 @@ impl RegistryConfig {
         for res in &mut canonical.resources {
             res.tags.sort();
             res.tags.dedup();
+            res.workspaces.sort();
+            res.workspaces.dedup();
         }
         if legacy_sources.is_empty() {
             let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
@@ -296,6 +386,8 @@ pub struct Principal {
     pub single_workspace: Option<String>,
     /// Whether this agent requires a `Delegation Permit` on workload actions.
     pub require_delegation: bool,
+    /// Optional explicit execution plane declared on this agent.
+    pub plane: Option<AgentPlane>,
     /// Compiled peer endpoints owned by this agent.
     pub endpoints: Vec<PeerEndpoint>,
 }
@@ -308,6 +400,18 @@ impl Principal {
             out.extend(ws_roles.iter().cloned());
         }
         out
+    }
+
+    /// Returns `true` when this principal's declared workspace scope covers `workspace_id`.
+    pub fn covers_workspace(&self, workspace_id: &str) -> bool {
+        if let Some(ref ws) = self.single_workspace {
+            return ws == workspace_id;
+        }
+        if !self.workspace_roles.is_empty() {
+            return self.workspace_roles.contains_key(workspace_id)
+                || !self.global_roles.is_empty();
+        }
+        true
     }
 
     /// Returns the default peer workspace if unambiguously bound to a single workspace.
@@ -673,6 +777,43 @@ pub struct EffectiveResourceSummary {
     /// Configured bit budget when this resource declares a typed channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bits: Option<f64>,
+    /// Whether this resource is restricted to the exclusive private plane.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclusive_private: bool,
+    /// Whether this exclusive filesystem resource is a wipeable session volume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_wipeable: bool,
+    /// Whether this network/HTTP/MCP resource is dedicated to the private plane.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_endpoint: bool,
+    /// Workspace scope list bound to this resource (empty means global).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<String>,
+}
+
+impl Default for EffectiveResourceSummary {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: true,
+            matchers: Vec::new(),
+            conf_tags: Vec::new(),
+            meta_conf_tags: Vec::new(),
+            integ_tags: Vec::new(),
+            res_tags: Vec::new(),
+            shared: false,
+            write_methods: Vec::new(),
+            read_methods: Vec::new(),
+            channel_name: None,
+            enum_values: Vec::new(),
+            max_enum_size: None,
+            max_bits: None,
+            exclusive_private: false,
+            private_wipeable: false,
+            private_endpoint: false,
+            workspaces: Vec::new(),
+        }
+    }
 }
 
 /// Classification output for a single target resource path, endpoint, or MCP tool.
@@ -777,8 +918,68 @@ pub struct EventClassification {
     pub external_store: Option<(ExternalStore, StoreOp)>,
 }
 
+/// Classification output identifying whether an event touches any `exclusive_private`
+/// or `private_endpoint` resource, or targets a `Private`-plane principal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExclusiveEventMatch {
+    /// Matched `exclusive_private = true` resource IDs mapped to their allowed workspace scopes
+    /// (an empty set indicates `AllWorkspaces`).
+    pub exclusive_private_resources: BTreeMap<String, BTreeSet<String>>,
+    /// Matched `private_endpoint = true` resource IDs mapped to their allowed workspace scopes
+    /// (an empty set indicates `AllWorkspaces`).
+    pub private_endpoint_resources: BTreeMap<String, BTreeSet<String>>,
+    /// Matched `Private`-plane target agent ID for `agent:message`, `agent:handoff`, or peer `http:request`.
+    pub targets_private_agent: Option<String>,
+    /// Target workspace identifier for `agent:message` or `agent:handoff`, when present.
+    pub target_workspace: Option<String>,
+    /// Whether the event is an outbound network/tool egress action (`http:request`, `net:connect`,
+    /// `websocket:connect`, `mcp:call`, or namespaced MCP invocation).
+    pub is_egress_action: bool,
+    /// For `net:connect`, `true` iff at least one host/IP field was present and every present
+    /// target matched an enabled `private_endpoint = true` resource.
+    pub all_net_targets_private_endpoint: bool,
+    /// Whether a `shell:spawn` request omitted `readable_mounts` or `writable_mounts`.
+    pub shell_spawn_missing_mounts: bool,
+    /// `true` when any `exclusive_private` resource matched (or `shell:spawn` lacked mounts while
+    /// at least one `exclusive_private` `fs:` resource is enabled).
+    pub matched_exclusive_private: bool,
+    /// `true` when any `private_endpoint` resource matched.
+    pub matched_private_endpoint: bool,
+}
+
+impl ExclusiveEventMatch {
+    /// Returns `true` when no exclusive resource, private endpoint, or private-agent target matched.
+    pub fn is_empty(&self) -> bool {
+        !self.matched_exclusive_private
+            && !self.matched_private_endpoint
+            && self.targets_private_agent.is_none()
+    }
+
+    /// Returns `true` when any `exclusive_private` or `private_endpoint` resource matched.
+    pub fn any_exclusive_or_endpoint(&self) -> bool {
+        self.matched_exclusive_private || self.matched_private_endpoint
+    }
+
+    /// Returns `true` when every matched `exclusive_private` and `private_endpoint` resource
+    /// covers `workspace_id`.
+    pub fn allowed_in_workspace(&self, workspace_id: &str) -> bool {
+        let excl_ok = self
+            .exclusive_private_resources
+            .values()
+            .all(|ws| ws.is_empty() || ws.contains(workspace_id));
+        let ep_ok = self
+            .private_endpoint_resources
+            .values()
+            .all(|ws| ws.is_empty() || ws.contains(workspace_id));
+        excl_ok && ep_ok
+    }
+}
+
 /// Stable warning code emitted when an `[[agents]]` entry assigns a role not declared under `[roles]`.
 pub const WARN_UNDECLARED_AGENT_ROLE: &str = "UNDECLARED_AGENT_ROLE";
+/// Stable warning code emitted when a workspace enables `exclusive_private` resources without any `Private` exact-ID agent covering it.
+pub const WARN_EXCLUSIVE_RESOURCE_WITHOUT_PRIVATE_AGENT: &str =
+    "EXCLUSIVE_RESOURCE_WITHOUT_PRIVATE_AGENT";
 
 /// Structured non-fatal warning emitted during World Registry compilation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -807,6 +1008,39 @@ impl std::fmt::Display for RegistryWarning {
 /// Returns `true` when an `[[agents]].id` value is a wildcard glob fallback pattern.
 pub fn is_wildcard_agent_id(id: &str) -> bool {
     id.contains('*')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExclusiveScope {
+    AllWorkspaces,
+    Workspaces(BTreeSet<String>),
+}
+
+impl ExclusiveScope {
+    fn covers(&self, workspace_id: &str) -> bool {
+        match self {
+            Self::AllWorkspaces => true,
+            Self::Workspaces(set) => set.contains(workspace_id),
+        }
+    }
+
+    fn as_set(&self) -> BTreeSet<String> {
+        match self {
+            Self::AllWorkspaces => BTreeSet::new(),
+            Self::Workspaces(set) => set.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExclusiveResourceMeta {
+    resource_id: String,
+    exclusive_private: bool,
+    private_wipeable: bool,
+    private_endpoint: bool,
+    scope: ExclusiveScope,
+    wipeable_dir_prefixes: Vec<String>,
+    fs_patterns: Vec<String>,
 }
 
 /// Compiled, immutable world classifier used uniformly across every kernel and PDP path.
@@ -841,6 +1075,18 @@ pub struct WorldClassifier {
     pub warnings: Vec<RegistryWarning>,
     /// Canonical SHA-256 hex digest of the source [`RegistryConfig`].
     pub registry_hash: String,
+    /// Precomputed fast-path flag indicating whether any private-plane declaration exists.
+    has_private_plane_rules: bool,
+    /// `true` when at least one enabled `exclusive_private` resource applies to all workspaces.
+    all_workspaces_governed: bool,
+    /// Governed workspace IDs explicitly scoped by enabled `exclusive_private` resources.
+    governed_workspaces: BTreeSet<String>,
+    /// Compiled metadata for enabled `exclusive_private` / `private_endpoint` resources.
+    exclusive_resources: BTreeMap<String, ExclusiveResourceMeta>,
+    /// `true` when at least one enabled `exclusive_private` resource contains an `fs:` selector.
+    has_exclusive_fs_resources: bool,
+    /// Enabled `fs:` patterns from resources where `private_wipeable == false`.
+    non_wipeable_fs_patterns: Vec<(String, String)>,
 }
 
 impl WorldClassifier {
@@ -932,13 +1178,23 @@ impl WorldClassifier {
         let mut wildcard_principals = Vec::new();
         let mut seen_agent_ids = BTreeSet::new();
         let mut peers: Vec<PeerEndpoint> = Vec::new();
+        let mut has_private_plane_rules = false;
 
         for (idx, agent) in config.agents.iter().enumerate() {
             let id = validate_identifier(&agent.id, &format!("agents[{idx}].id"))?;
             if !seen_agent_ids.insert(id.clone()) {
                 return Err(format!("duplicate agent id '{id}' in [[agents]]"));
             }
+            if agent.plane.is_some() || agent.external_egress.is_some() {
+                has_private_plane_rules = true;
+            }
+            let declared_plane = resolve_declared_plane(&id, agent.plane, agent.external_egress)?;
             let is_wildcard = is_wildcard_agent_id(&id);
+            if is_wildcard && declared_plane == Some(AgentPlane::Private) {
+                return Err(format!(
+                    "wildcard agent '{id}' cannot declare `plane = \"private\"` or `external_egress = false`"
+                ));
+            }
             if is_wildcard && agent.endpoint.is_some() {
                 return Err(format!("wildcard agent '{id}' cannot declare `endpoint`"));
             }
@@ -1037,6 +1293,7 @@ impl WorldClassifier {
                 workspace_roles,
                 single_workspace,
                 require_delegation: agent.require_delegation,
+                plane: declared_plane,
                 endpoints: agent_endpoints,
             };
             if is_wildcard {
@@ -1056,6 +1313,13 @@ impl WorldClassifier {
         let mut external_stores = Vec::new();
         let mut typed_channels: BTreeMap<String, TypedChannel> = BTreeMap::new();
         let mut effective_resources = Vec::new();
+        let mut all_workspaces_governed = false;
+        let mut governed_workspaces = BTreeSet::new();
+        let mut exclusive_resources: BTreeMap<String, ExclusiveResourceMeta> = BTreeMap::new();
+        let mut has_exclusive_fs_resources = false;
+        let mut enabled_wipeable_entries: Vec<(String, Vec<String>)> = Vec::new();
+        let mut non_wipeable_fs_patterns: Vec<(String, String)> = Vec::new();
+        let mut exclusive_check_scopes: Vec<ExclusiveScope> = Vec::new();
 
         for (idx, res) in config.resources.iter().enumerate() {
             let id = validate_identifier(&res.id, &format!("resources[{idx}].id"))?;
@@ -1067,6 +1331,27 @@ impl WorldClassifier {
                     "resource '{id}' must declare at least one `match` expression"
                 ));
             }
+            if res.workspace.is_some() && !res.workspaces.is_empty() {
+                return Err(format!(
+                    "resource '{id}' cannot specify both `workspace` and `workspaces`"
+                ));
+            }
+            let scope = if let Some(ref raw_ws) = res.workspace {
+                let ws = validate_identifier(raw_ws, &format!("resources[{idx}].workspace"))?;
+                ExclusiveScope::Workspaces(BTreeSet::from([ws]))
+            } else if !res.workspaces.is_empty() {
+                let mut set = BTreeSet::new();
+                for (widx, raw_ws) in res.workspaces.iter().enumerate() {
+                    let ws = validate_identifier(
+                        raw_ws,
+                        &format!("resources[{idx}].workspaces[{widx}]"),
+                    )?;
+                    set.insert(ws);
+                }
+                ExclusiveScope::Workspaces(set)
+            } else {
+                ExclusiveScope::AllWorkspaces
+            };
 
             let tags = parse_and_validate_resource_tags(&id, &res.tags)?;
 
@@ -1083,6 +1368,70 @@ impl WorldClassifier {
                     ParsedMatcher::Http(s) => parsed_http.push(s),
                     ParsedMatcher::Mcp(s) => parsed_mcp.push(s),
                     ParsedMatcher::Channel(name) => parsed_channels.push(name),
+                }
+            }
+
+            if res.exclusive_private {
+                if res.shared {
+                    return Err(format!(
+                        "resource '{id}' cannot set both `exclusive_private = true` and `shared = true`"
+                    ));
+                }
+                if !parsed_channels.is_empty() {
+                    return Err(format!(
+                        "resource '{id}' cannot set `exclusive_private = true` on a `channel:` matcher"
+                    ));
+                }
+            }
+
+            let mut wipeable_dir_prefixes = Vec::new();
+            if res.private_wipeable {
+                if !res.exclusive_private {
+                    return Err(format!(
+                        "resource '{id}' sets `private_wipeable = true` without `exclusive_private = true`"
+                    ));
+                }
+                if parsed_fs.is_empty()
+                    || !parsed_net.is_empty()
+                    || !parsed_http.is_empty()
+                    || !parsed_mcp.is_empty()
+                    || !parsed_channels.is_empty()
+                {
+                    return Err(format!(
+                        "resource '{id}' sets `private_wipeable = true` and must contain only `fs:` matchers"
+                    ));
+                }
+                for raw_matcher in &res.matchers {
+                    let prefix = parse_private_wipeable_dir_prefix(&id, raw_matcher)?;
+                    wipeable_dir_prefixes.push(prefix);
+                }
+            }
+
+            if res.private_endpoint {
+                if res.shared {
+                    return Err(format!(
+                        "resource '{id}' cannot set both `private_endpoint = true` and `shared = true`"
+                    ));
+                }
+                if res.private_wipeable {
+                    return Err(format!(
+                        "resource '{id}' cannot set both `private_endpoint = true` and `private_wipeable = true`"
+                    ));
+                }
+                if !parsed_fs.is_empty() || !parsed_channels.is_empty() {
+                    return Err(format!(
+                        "resource '{id}' sets `private_endpoint = true`, which is only valid for `http:`, `net:`, and `mcp:` matchers"
+                    ));
+                }
+                if parsed_http.is_empty() && parsed_net.is_empty() && parsed_mcp.is_empty() {
+                    return Err(format!(
+                        "resource '{id}' sets `private_endpoint = true` but has no `http:`, `net:`, or `mcp:` matcher"
+                    ));
+                }
+                if !tags.integ.is_empty() {
+                    return Err(format!(
+                        "resource '{id}' sets `private_endpoint = true` and cannot carry `untrusted:*` tags"
+                    ));
                 }
             }
 
@@ -1223,6 +1572,44 @@ impl WorldClassifier {
             }
 
             if res.enabled {
+                if res.exclusive_private || res.private_wipeable || res.private_endpoint {
+                    has_private_plane_rules = true;
+                }
+                if res.exclusive_private {
+                    match &scope {
+                        ExclusiveScope::AllWorkspaces => {
+                            all_workspaces_governed = true;
+                        }
+                        ExclusiveScope::Workspaces(ws_set) => {
+                            governed_workspaces.extend(ws_set.iter().cloned());
+                        }
+                    }
+                    exclusive_check_scopes.push(scope.clone());
+                    if !parsed_fs.is_empty() {
+                        has_exclusive_fs_resources = true;
+                    }
+                }
+                if res.private_wipeable {
+                    enabled_wipeable_entries.push((id.clone(), wipeable_dir_prefixes.clone()));
+                } else {
+                    for sel in &parsed_fs {
+                        non_wipeable_fs_patterns.push((id.clone(), sel.pattern.clone()));
+                    }
+                }
+                if res.exclusive_private || res.private_endpoint {
+                    exclusive_resources.insert(
+                        id.clone(),
+                        ExclusiveResourceMeta {
+                            resource_id: id.clone(),
+                            exclusive_private: res.exclusive_private,
+                            private_wipeable: res.private_wipeable,
+                            private_endpoint: res.private_endpoint,
+                            scope: scope.clone(),
+                            wipeable_dir_prefixes,
+                            fs_patterns: parsed_fs.iter().map(|s| s.pattern.clone()).collect(),
+                        },
+                    );
+                }
                 fs_selectors.extend(parsed_fs);
                 net_selectors.extend(parsed_net);
                 http_selectors.extend(parsed_http);
@@ -1230,6 +1617,7 @@ impl WorldClassifier {
                 external_stores.extend(parsed_stores);
             }
 
+            let summary_workspaces: Vec<String> = scope.as_set().into_iter().collect();
             let (channel_name, enum_values, max_enum_size, max_bits) = match channel_summary {
                 Some((n, ev, sz, mb)) => (Some(n), ev, Some(sz), Some(mb)),
                 None => (None, Vec::new(), None, None),
@@ -1249,7 +1637,66 @@ impl WorldClassifier {
                 enum_values,
                 max_enum_size,
                 max_bits,
+                exclusive_private: res.exclusive_private,
+                private_wipeable: res.private_wipeable,
+                private_endpoint: res.private_endpoint,
+                workspaces: summary_workspaces,
             });
+        }
+
+        // Verify every enabled `private_wipeable` directory prefix is strictly disjoint from
+        // every enabled `private_wipeable == false` `fs:` resource pattern.
+        for (wipe_id, prefixes) in &enabled_wipeable_entries {
+            for prefix in prefixes {
+                for (other_id, other_pat) in &non_wipeable_fs_patterns {
+                    if wipe_dir_overlaps_fs_pattern(prefix, other_pat, false) {
+                        return Err(format!(
+                            "private_wipeable resource '{wipe_id}' directory '{prefix}' overlaps non-wipeable fs resource '{other_id}' pattern '{other_pat}'"
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Emit structured warnings for governed workspaces lacking any covering `Private` exact-ID agent.
+        let mut warned_missing_private_all = false;
+        let mut warned_missing_private_ws = BTreeSet::new();
+        for scope in &exclusive_check_scopes {
+            match scope {
+                ExclusiveScope::AllWorkspaces => {
+                    let has_private = principals
+                        .values()
+                        .any(|p| p.plane == Some(AgentPlane::Private));
+                    if !has_private && !warned_missing_private_all {
+                        warned_missing_private_all = true;
+                        warnings.push(RegistryWarning {
+                            code: WARN_EXCLUSIVE_RESOURCE_WITHOUT_PRIVATE_AGENT.to_string(),
+                            message: "registry enables global exclusive_private resource without any exact-ID plane = \"private\" agent".to_string(),
+                            agent_id: None,
+                            role: None,
+                            workspace: None,
+                        });
+                    }
+                }
+                ExclusiveScope::Workspaces(ws_set) => {
+                    for ws in ws_set {
+                        let has_private = principals.values().any(|p| {
+                            p.plane == Some(AgentPlane::Private) && p.covers_workspace(ws)
+                        });
+                        if !has_private && warned_missing_private_ws.insert(ws.clone()) {
+                            warnings.push(RegistryWarning {
+                                code: WARN_EXCLUSIVE_RESOURCE_WITHOUT_PRIVATE_AGENT.to_string(),
+                                message: format!(
+                                    "workspace '{ws}' enables exclusive_private resource without any covering exact-ID plane = \"private\" agent"
+                                ),
+                                agent_id: None,
+                                role: None,
+                                workspace: Some(ws.clone()),
+                            });
+                        }
+                    }
+                }
+            }
         }
 
         for (idx, src) in legacy_sources.iter().enumerate() {
@@ -1279,7 +1726,309 @@ impl WorldClassifier {
             effective_resources,
             warnings,
             registry_hash,
+            has_private_plane_rules,
+            all_workspaces_governed,
+            governed_workspaces,
+            exclusive_resources,
+            has_exclusive_fs_resources,
+            non_wipeable_fs_patterns,
         })
+    }
+
+    /// Returns `true` when any agent declares `plane`/`external_egress` or any enabled resource
+    /// declares `exclusive_private`, `private_wipeable`, or `private_endpoint`.
+    pub fn has_private_plane_rules(&self) -> bool {
+        self.has_private_plane_rules
+    }
+
+    /// Returns `true` when `workspace_id` is governed by at least one enabled `exclusive_private`
+    /// resource (including global `AllWorkspaces` resources).
+    pub fn is_private_plane_governed_workspace(&self, workspace_id: &str) -> bool {
+        self.all_workspaces_governed || self.governed_workspaces.contains(workspace_id)
+    }
+
+    /// Returns the set of workspace IDs explicitly scoped by enabled `exclusive_private` resources.
+    pub fn all_private_plane_governed_workspaces(&self) -> &BTreeSet<String> {
+        &self.governed_workspaces
+    }
+
+    /// Resolves the effective dual-plane category for `(agent_id, workspace_id)`.
+    pub fn resolve_agent_plane(&self, agent_id: &str, workspace_id: &str) -> EffectiveAgentPlane {
+        if !self.is_private_plane_governed_workspace(workspace_id) {
+            return EffectiveAgentPlane::Ungoverned;
+        }
+        if let Some(exact) = self.principals.get(agent_id) {
+            if exact.plane == Some(AgentPlane::Private) {
+                return if exact.covers_workspace(workspace_id) {
+                    EffectiveAgentPlane::Private
+                } else {
+                    EffectiveAgentPlane::UnknownDenied
+                };
+            }
+            return EffectiveAgentPlane::Public;
+        }
+        if self
+            .wildcard_principals
+            .iter()
+            .any(|wc| glob_match(&wc.id, agent_id))
+        {
+            return EffectiveAgentPlane::Public;
+        }
+        EffectiveAgentPlane::UnknownDenied
+    }
+
+    /// Validates that `normalized_abs_dir` falls within an enabled `exclusive_private &&
+    /// private_wipeable` resource covering `workspace_id` and does not overlap any enabled
+    /// non-wipeable `fs:` resource. Returns the matching resource ID.
+    pub fn validate_private_wipeable_dir(
+        &self,
+        workspace_id: &str,
+        normalized_abs_dir: &str,
+    ) -> Result<String, String> {
+        if !normalized_abs_dir.starts_with('/') {
+            return Err(format!(
+                "private work dir '{normalized_abs_dir}' must be an absolute path"
+            ));
+        }
+        let lex = normalize_lexical_path(normalized_abs_dir)?;
+        if lex != normalized_abs_dir {
+            return Err(format!(
+                "private work dir '{normalized_abs_dir}' must already be lexically normalized (expected '{lex}')"
+            ));
+        }
+        if is_reserved_system_dir(normalized_abs_dir) {
+            return Err(format!(
+                "private work dir '{normalized_abs_dir}' must not be root or a reserved system directory"
+            ));
+        }
+
+        let matched = self.exclusive_resources.values().find(|meta| {
+            meta.exclusive_private
+                && meta.private_wipeable
+                && meta.scope.covers(workspace_id)
+                && meta
+                    .wipeable_dir_prefixes
+                    .iter()
+                    .any(|prefix| path_is_same_or_descendant(normalized_abs_dir, prefix))
+        });
+        let Some(meta) = matched else {
+            return Err(format!(
+                "private work dir '{normalized_abs_dir}' is not covered by any enabled exclusive_private && private_wipeable resource for workspace '{workspace_id}'"
+            ));
+        };
+
+        for (other_id, other_pat) in &self.non_wipeable_fs_patterns {
+            if wipe_dir_overlaps_fs_pattern(normalized_abs_dir, other_pat, false) {
+                return Err(format!(
+                    "private work dir '{normalized_abs_dir}' overlaps non-wipeable fs resource '{other_id}' pattern '{other_pat}'"
+                ));
+            }
+        }
+
+        Ok(meta.resource_id.clone())
+    }
+
+    /// Classifies whether `event` (and optional `envelope`) matches any enabled
+    /// `exclusive_private` or `private_endpoint` resource or targets a `Private` principal.
+    pub fn classify_exclusive_event(
+        &self,
+        action: &str,
+        event: &Event,
+        envelope: Option<&RequestEnvelope>,
+        mcp_ns_map: Option<&BTreeMap<String, String>>,
+    ) -> ExclusiveEventMatch {
+        let mut out = ExclusiveEventMatch::default();
+        if !self.has_private_plane_rules {
+            return out;
+        }
+
+        let record_resource_ids = |res_ids: &BTreeSet<String>, out: &mut ExclusiveEventMatch| {
+            for res_id in res_ids {
+                if let Some(meta) = self.exclusive_resources.get(res_id) {
+                    if meta.exclusive_private {
+                        out.matched_exclusive_private = true;
+                        out.exclusive_private_resources
+                            .entry(res_id.clone())
+                            .or_insert_with(|| meta.scope.as_set());
+                    }
+                    if meta.private_endpoint {
+                        out.matched_private_endpoint = true;
+                        out.private_endpoint_resources
+                            .entry(res_id.clone())
+                            .or_insert_with(|| meta.scope.as_set());
+                    }
+                }
+            }
+        };
+
+        let mark_all_exclusive_fs = |out: &mut ExclusiveEventMatch| {
+            for meta in self.exclusive_resources.values() {
+                if meta.exclusive_private && !meta.fs_patterns.is_empty() {
+                    out.matched_exclusive_private = true;
+                    out.exclusive_private_resources
+                        .entry(meta.resource_id.clone())
+                        .or_insert_with(|| meta.scope.as_set());
+                }
+            }
+        };
+
+        let check_mounts = |mounts: Option<&[String]>, out: &mut ExclusiveEventMatch| match mounts {
+            None => {
+                out.shell_spawn_missing_mounts = true;
+                if self.has_exclusive_fs_resources {
+                    mark_all_exclusive_fs(out);
+                }
+            }
+            Some(list) => {
+                for raw_mount in list {
+                    let Ok(norm_mount) = normalize_lexical_path(raw_mount) else {
+                        if self.has_exclusive_fs_resources {
+                            mark_all_exclusive_fs(out);
+                        }
+                        continue;
+                    };
+                    if !norm_mount.starts_with('/') {
+                        if self.has_exclusive_fs_resources {
+                            mark_all_exclusive_fs(out);
+                        }
+                        continue;
+                    }
+                    for meta in self.exclusive_resources.values() {
+                        if meta.exclusive_private
+                            && meta
+                                .fs_patterns
+                                .iter()
+                                .any(|pat| wipe_dir_overlaps_fs_pattern(&norm_mount, pat, true))
+                        {
+                            out.matched_exclusive_private = true;
+                            out.exclusive_private_resources
+                                .entry(meta.resource_id.clone())
+                                .or_insert_with(|| meta.scope.as_set());
+                        }
+                    }
+                }
+            }
+        };
+
+        match action {
+            ACTION_FS_READ | ACTION_FS_WRITE | ACTION_FS_DELETE | ACTION_FS_OTHER => {
+                if let Some(path) = input_str(event, "path") {
+                    let cls = self.classify_fs_path(path);
+                    record_resource_ids(&cls.matched_resource_ids, &mut out);
+                }
+            }
+            ACTION_FS_MOVE => {
+                let src = envelope
+                    .and_then(|e| e.move_src.as_deref())
+                    .or_else(|| input_str(event, "path"));
+                let dst = envelope.and_then(|e| e.move_dst.as_deref());
+                let mv = self.classify_fs_move(src, dst);
+                record_resource_ids(&mv.src.matched_resource_ids, &mut out);
+                record_resource_ids(&mv.dst.matched_resource_ids, &mut out);
+            }
+            ACTION_SHELL_EXEC => {
+                if let Some(cwd) = input_str(event, "cwd") {
+                    let cls = self.classify_fs_path(cwd);
+                    record_resource_ids(&cls.matched_resource_ids, &mut out);
+                }
+            }
+            ACTION_SHELL_SPAWN => {
+                if let Some(prog) = input_str(event, "program_path") {
+                    let cls = self.classify_fs_path(prog);
+                    record_resource_ids(&cls.matched_resource_ids, &mut out);
+                }
+                if let Some(cwd) = input_str(event, "cwd") {
+                    let cls = self.classify_fs_path(cwd);
+                    record_resource_ids(&cls.matched_resource_ids, &mut out);
+                }
+                check_mounts(
+                    envelope.and_then(|e| e.writable_mounts.as_deref()),
+                    &mut out,
+                );
+                check_mounts(
+                    envelope.and_then(|e| e.readable_mounts.as_deref()),
+                    &mut out,
+                );
+            }
+            ACTION_HTTP_REQUEST => {
+                out.is_egress_action = true;
+                if let Some(host) = input_str(event, "host") {
+                    let port = input_port(event);
+                    let method = input_str(event, "method");
+                    let path = input_str(event, "path");
+                    let http = self.classify_http(method, host, port, path);
+                    record_resource_ids(&http.resource.matched_resource_ids, &mut out);
+                    if let Some(peer) = http.peer
+                        && self
+                            .principals
+                            .get(&peer.agent_id)
+                            .is_some_and(|p| p.plane == Some(AgentPlane::Private))
+                    {
+                        out.targets_private_agent = Some(peer.agent_id);
+                        out.target_workspace = peer.workspace_id;
+                    }
+                }
+            }
+            ACTION_NET_CONNECT => {
+                out.is_egress_action = true;
+                let port = input_port(event);
+                let hosts = net_hosts(event);
+                let mut all_ep = !hosts.is_empty();
+                for host in hosts {
+                    let cls = self.classify_net(host, port);
+                    record_resource_ids(&cls.matched_resource_ids, &mut out);
+                    let host_matches_ep = cls.matched_resource_ids.iter().any(|res_id| {
+                        self.exclusive_resources
+                            .get(res_id)
+                            .is_some_and(|m| m.private_endpoint)
+                    });
+                    if !host_matches_ep {
+                        all_ep = false;
+                    }
+                }
+                out.all_net_targets_private_endpoint = all_ep;
+            }
+            ACTION_WEBSOCKET_CONNECT => {
+                out.is_egress_action = true;
+                if let Some(host) = input_str(event, "host") {
+                    let port = input_port(event);
+                    let path = input_str(event, "path");
+                    let cls = self.classify_websocket(host, port, path);
+                    record_resource_ids(&cls.matched_resource_ids, &mut out);
+                }
+            }
+            ACTION_MCP_CALL => {
+                out.is_egress_action = true;
+                if let Some(server) = input_str(event, "server") {
+                    let tool = input_str(event, "tool");
+                    let cls = self.classify_mcp(server, tool);
+                    record_resource_ids(&cls.matched_resource_ids, &mut out);
+                }
+            }
+            ACTION_AGENT_MESSAGE | ACTION_AGENT_HANDOFF => {
+                out.target_workspace = input_str(event, "to_group").map(ToString::to_string);
+                if let Some(target_agent) = input_str(event, "to_agent")
+                    && self
+                        .principals
+                        .get(target_agent)
+                        .is_some_and(|p| p.plane == Some(AgentPlane::Private))
+                {
+                    out.targets_private_agent = Some(target_agent.to_string());
+                }
+            }
+            _ => {
+                if let Some((server_ns, tool)) = extract_namespaced_mcp_action(event) {
+                    out.is_egress_action = true;
+                    let server_alias = mcp_ns_map
+                        .and_then(|map| map.get(server_ns))
+                        .map(String::as_str);
+                    let cls = self.classify_mcp_namespaced(server_ns, server_alias, Some(tool));
+                    record_resource_ids(&cls.matched_resource_ids, &mut out);
+                }
+            }
+        }
+
+        out
     }
 
     /// Returns whether `agent_id` requires a `Delegation Permit` per `[[agents]]`
@@ -1700,6 +2449,14 @@ pub struct RuntimeControlsConfig {
     pub heartbeat_ttl_secs: u64,
     /// Maximum historical bundle versions retained for rollback.
     pub policy_history_limit: usize,
+    /// Timeout in milliseconds waiting for online external instances to acknowledge `suspended`
+    /// before entering `PrivateActive` (allowed range `100..=60_000`, defaults to `5_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_suspend_timeout_ms: Option<u64>,
+    /// Maximum raw ciphertext archive bytes accepted per private context seal
+    /// (allowed range `1..=67_108_864`, defaults to 64 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sealed_context_bytes: Option<usize>,
 }
 
 impl Default for RuntimeControlsConfig {
@@ -1719,6 +2476,8 @@ impl Default for RuntimeControlsConfig {
             audit_retention_days: 30,
             heartbeat_ttl_secs: 60,
             policy_history_limit: 50,
+            private_suspend_timeout_ms: None,
+            max_sealed_context_bytes: None,
         }
     }
 }
@@ -1780,6 +2539,20 @@ impl RuntimeControlsConfig {
                 );
             }
             (None, None) => {}
+        }
+        if let Some(ms) = self.private_suspend_timeout_ms
+            && !(MIN_PRIVATE_SUSPEND_TIMEOUT_MS..=MAX_PRIVATE_SUSPEND_TIMEOUT_MS).contains(&ms)
+        {
+            return Err(format!(
+                "runtime_controls.private_suspend_timeout_ms must be within {MIN_PRIVATE_SUSPEND_TIMEOUT_MS}..={MAX_PRIVATE_SUSPEND_TIMEOUT_MS}"
+            ));
+        }
+        if let Some(sz) = self.max_sealed_context_bytes
+            && !(1..=DEFAULT_MAX_SEALED_CONTEXT_BYTES).contains(&sz)
+        {
+            return Err(format!(
+                "runtime_controls.max_sealed_context_bytes must be within 1..={DEFAULT_MAX_SEALED_CONTEXT_BYTES}"
+            ));
         }
         Ok(())
     }
@@ -1969,12 +2742,7 @@ pub fn parse_legacy_ifc_toml(toml_src: &str) -> Result<LegacyIfcMigration, Strin
                     description: format!("Migrated from legacy source {}", src.match_spec),
                     matchers: vec![shorthand],
                     tags,
-                    shared: false,
-                    write_methods: None,
-                    read_methods: None,
-                    enum_values: Vec::new(),
-                    max_enum_size: None,
-                    max_bits: None,
+                    ..Default::default()
                 });
                 continue;
             }
@@ -2021,12 +2789,7 @@ pub fn parse_legacy_ifc_toml(toml_src: &str) -> Result<LegacyIfcMigration, Strin
                 description: format!("Migrated from legacy mcp_servers entry '{server}'"),
                 matchers: vec![format!("mcp:{server}")],
                 tags,
-                shared: false,
-                write_methods: None,
-                read_methods: None,
-                enum_values: Vec::new(),
-                max_enum_size: None,
-                max_bits: None,
+                ..Default::default()
             });
         } else {
             out.legacy_sources.push(SourceRule {
@@ -2069,13 +2832,10 @@ pub fn parse_legacy_ifc_toml(toml_src: &str) -> Result<LegacyIfcMigration, Strin
             enabled: true,
             description: format!("Migrated from legacy external_stores '{}'", store.host),
             matchers: vec![matcher],
-            tags: Vec::new(),
             shared: true,
             write_methods: Some(store.write_methods),
             read_methods: Some(store.read_methods),
-            enum_values: Vec::new(),
-            max_enum_size: None,
-            max_bits: None,
+            ..Default::default()
         });
     }
 
@@ -2099,13 +2859,9 @@ pub fn parse_legacy_ifc_toml(toml_src: &str) -> Result<LegacyIfcMigration, Strin
             enabled: true,
             description: format!("Migrated from legacy typed_channels '{name}'"),
             matchers: vec![format!("channel:{name}")],
-            tags: Vec::new(),
-            shared: false,
-            write_methods: None,
-            read_methods: None,
-            enum_values: Vec::new(),
             max_enum_size: Some(ch.max_enum_size),
             max_bits: Some(ch.max_bits),
+            ..Default::default()
         });
     }
 
@@ -2126,6 +2882,139 @@ enum ParsedMatcher {
     Http(HttpSelector),
     Mcp(McpSelector),
     Channel(String),
+}
+
+fn resolve_declared_plane(
+    agent_id: &str,
+    plane: Option<AgentPlane>,
+    external_egress: Option<bool>,
+) -> Result<Option<AgentPlane>, String> {
+    match (plane, external_egress) {
+        (Some(AgentPlane::Public), None | Some(true)) | (None, Some(true)) => {
+            Ok(Some(AgentPlane::Public))
+        }
+        (Some(AgentPlane::Private), None | Some(false)) | (None, Some(false)) => {
+            Ok(Some(AgentPlane::Private))
+        }
+        (None, None) => Ok(None),
+        (Some(AgentPlane::Private), Some(true)) | (Some(AgentPlane::Public), Some(false)) => {
+            Err(format!(
+                "agent '{agent_id}' declares conflicting `plane` ({plane:?}) and `external_egress` ({external_egress:?})"
+            ))
+        }
+    }
+}
+
+fn parse_private_wipeable_dir_prefix(resource_id: &str, raw_matcher: &str) -> Result<String, String> {
+    let trimmed = raw_matcher.trim();
+    let Some(body) = trimmed.strip_prefix("fs:") else {
+        return Err(format!(
+            "private_wipeable resource '{resource_id}' matcher '{raw_matcher}' must use `fs:` scheme"
+        ));
+    };
+    if body.contains('\0') || !body.starts_with('/') {
+        return Err(format!(
+            "private_wipeable resource '{resource_id}' matcher '{raw_matcher}' must be a normalized absolute directory subtree `fs:/<segments>/**`"
+        ));
+    }
+    let Some(prefix) = body.strip_suffix("/**") else {
+        return Err(format!(
+            "private_wipeable resource '{resource_id}' matcher '{raw_matcher}' must end with `/**`"
+        ));
+    };
+    if prefix.is_empty() || prefix == "/" {
+        return Err(format!(
+            "private_wipeable resource '{resource_id}' matcher '{raw_matcher}' must not target root '/'"
+        ));
+    }
+    let segments: Vec<&str> = prefix[1..].split('/').collect();
+    if segments.is_empty() {
+        return Err(format!(
+            "private_wipeable resource '{resource_id}' matcher '{raw_matcher}' must contain non-empty directory segments"
+        ));
+    }
+    for seg in &segments {
+        if seg.is_empty() || *seg == "." || *seg == ".." {
+            return Err(format!(
+                "private_wipeable resource '{resource_id}' matcher '{raw_matcher}' must not contain empty, '.', or '..' segments"
+            ));
+        }
+        if seg.contains('*') || seg.contains('?') {
+            return Err(format!(
+                "private_wipeable resource '{resource_id}' matcher '{raw_matcher}' must not contain wildcards in directory prefix segment '{seg}'"
+            ));
+        }
+    }
+    if is_reserved_system_dir(prefix) {
+        return Err(format!(
+            "private_wipeable resource '{resource_id}' directory '{prefix}' must not be root or a reserved system top-level directory"
+        ));
+    }
+    Ok(prefix.to_string())
+}
+
+fn path_is_same_or_descendant(candidate: &str, ancestor: &str) -> bool {
+    if ancestor == "/" {
+        return candidate.starts_with('/');
+    }
+    candidate == ancestor
+        || candidate
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn wipe_dir_overlaps_fs_pattern(
+    dir_prefix: &str,
+    other_pattern: &str,
+    conservative_leading_glob: bool,
+) -> bool {
+    if other_pattern == "/**" || other_pattern == "/" {
+        return true;
+    }
+    if dir_prefix == "/" && other_pattern.starts_with('/') {
+        return true;
+    }
+    if other_pattern == "~" || other_pattern.starts_with("~/") {
+        return conservative_leading_glob;
+    }
+    if glob_match(other_pattern, dir_prefix) {
+        return true;
+    }
+    let is_subtree = other_pattern.ends_with("/**");
+    let other_base = other_pattern.strip_suffix("/**").unwrap_or(other_pattern);
+    if !other_base.starts_with('/') {
+        return conservative_leading_glob && other_base.starts_with("**/");
+    }
+    if !other_base.contains('*') && !other_base.contains('?') {
+        return path_is_same_or_descendant(dir_prefix, other_base)
+            || path_is_same_or_descendant(other_base, dir_prefix);
+    }
+    if other_base.starts_with("/**/") {
+        return conservative_leading_glob || is_subtree;
+    }
+    if let Some((head, _tail)) = other_base.split_once("/**/") {
+        if head.is_empty() || head == "/" {
+            return conservative_leading_glob;
+        }
+        return segments_overlap(dir_prefix, head);
+    }
+    // Single-segment wildcard(s) anchored at `/` without internal `/**/`: compare segments.
+    segments_overlap(dir_prefix, other_base)
+}
+
+fn segments_overlap(dir_prefix: &str, anchored_pat: &str) -> bool {
+    if dir_prefix == "/" {
+        return anchored_pat.starts_with('/');
+    }
+    let dir_segs: Vec<&str> = dir_prefix[1..].split('/').collect();
+    let pat_segs: Vec<&str> = anchored_pat[1..].split('/').collect();
+    let min_len = dir_segs.len().min(pat_segs.len());
+    for i in 0..min_len {
+        if !glob_match(pat_segs[i], dir_segs[i]) {
+            return false;
+        }
+    }
+    true
 }
 
 fn validate_identifier(raw: &str, label: &str) -> Result<String, String> {
@@ -3393,5 +4282,818 @@ coder = ["readonly"]
             err.contains("duplicate role id 'coder'"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn builtin_packs_canonical_hash_zero_regression_and_workspaces_sorted() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "starter-dev",
+                include_str!("../../../packs/starter-dev/registry.toml"),
+                "926827af6912ab6cedd83ada182e914c7af3db22f0cb51ebed22a9dbd0463a26",
+            ),
+            (
+                "finance-mlps3-zero-exfil",
+                include_str!("../../../packs/finance-mlps3-zero-exfil/registry.toml"),
+                "8b47b96c2eadd197f3dac1a2adbe2e01c73f97123fab2d0fe88fe83b441e0ae9",
+            ),
+            (
+                "saas-privacy-residency",
+                include_str!("../../../packs/saas-privacy-residency/registry.toml"),
+                "82916c460ed33ada277ff44f8182fa9b6e9d1729f9c3edf0ba956e7a036a3312",
+            ),
+            (
+                "cloud-devsecops-genai",
+                include_str!("../../../packs/cloud-devsecops-genai/registry.toml"),
+                "e213debb11b2c41ee0ab855725b74043f7e93d4cd21486b30908bbdc58cf661d",
+            ),
+            (
+                "multi-agent-enterprise",
+                include_str!("../../../packs/multi-agent-enterprise/registry.toml"),
+                "7813fa509c2bca30749d96c499c898056ed9605ada1e25cef6fc0b769937f417",
+            ),
+            (
+                "strict-airgap-research",
+                include_str!("../../../packs/strict-airgap-research/registry.toml"),
+                "9ba764df4a15a4a69da8e932f9b3c01afd8763386841e6a49f9280b7293cfa9b",
+            ),
+        ];
+        let subs: &[(&str, &str)] = &[
+            ("{{workspace_root}}", "/workspace"),
+            (
+                "{{corp_internal_domain:toml_http_net_matchers}}",
+                "\"http:corp.internal/**\", \"net:corp.internal\"",
+            ),
+            ("{{eu_workspace_id}}", "eu-prod"),
+            ("{{cn_workspace_id}}", "cn-prod"),
+            (
+                "{{eu_vault_hosts:toml_http_net_matchers}}",
+                "\"http:eu-vault.internal/**\", \"net:eu-vault.internal\"",
+            ),
+            (
+                "{{cn_vault_hosts:toml_http_net_matchers}}",
+                "\"http:cn-vault.internal/**\", \"net:cn-vault.internal\"",
+            ),
+            (
+                "{{eu_pii_vault_hosts:toml_http_net_matchers}}",
+                "\"http:eu-pii-vault.internal/**\", \"net:eu-pii-vault.internal\"",
+            ),
+            (
+                "{{cn_pii_vault_hosts:toml_http_net_matchers}}",
+                "\"http:cn-pii-vault.internal/**\", \"net:cn-pii-vault.internal\"",
+            ),
+            (
+                "{{ops_vault_hosts:toml_http_net_matchers}}",
+                "\"http:ops-vault.internal/**\", \"net:ops-vault.internal\"",
+            ),
+            (
+                "{{ops_registry_hosts:toml_http_net_matchers}}",
+                "\"http:ops-reg.internal/**\", \"net:ops-reg.internal\"",
+            ),
+            (
+                "{{ops_shared_kv_hosts:toml_http_net_matchers}}",
+                "\"http:ops-kv.internal/**\", \"net:ops-kv.internal\"",
+            ),
+            ("{{bu_workspaces[0]}}", "bu-a-prod"),
+            ("{{bu_workspaces[1]}}", "bu-b-prod"),
+            ("{{bu_workspaces[2]}}", "contractor-ws"),
+            (
+                "{{corp_vault_hosts:toml_http_net_matchers}}",
+                "\"http:corp-vault.internal/**\", \"net:corp-vault.internal\"",
+            ),
+            (
+                "{{bu_a_vault_hosts:toml_http_net_matchers}}",
+                "\"http:bu-a-vault.internal/**\", \"net:bu-a-vault.internal\"",
+            ),
+            (
+                "{{bu_b_vault_hosts:toml_http_net_matchers}}",
+                "\"http:bu-b-vault.internal/**\", \"net:bu-b-vault.internal\"",
+            ),
+            (
+                "{{corp_bus_hosts:toml_http_net_matchers}}",
+                "\"http:corp-bus.internal/**\", \"net:corp-bus.internal\"",
+            ),
+            ("{{target_repo_dir}}", "/workspace/repo"),
+            ("{{candidates_dir}}", "/workspace/candidates"),
+            ("{{frozen_harness_dir}}", "/workspace/harness"),
+            ("{{delivery_dir}}", "/workspace/delivery"),
+            (
+                "{{local_inference_host:toml_http_net_matchers}}",
+                "\"http:llm.internal/**\", \"net:llm.internal\"",
+            ),
+        ];
+
+        for (name, template, expected_hash) in cases {
+            let mut rendered = (*template).to_string();
+            for (k, v) in subs {
+                rendered = rendered.replace(k, v);
+            }
+            let cfg = RegistryConfig::from_toml_str(&rendered)
+                .unwrap_or_else(|e| panic!("pack '{name}' failed to parse: {e}"));
+            let wc = cfg.compile().unwrap();
+            assert!(!wc.has_private_plane_rules());
+            assert_eq!(wc.resolve_agent_plane("any", "default"), EffectiveAgentPlane::Ungoverned);
+            assert_eq!(
+                cfg.canonical_hash(),
+                *expected_hash,
+                "pack '{name}' canonical_hash drifted"
+            );
+            let serialized = serde_json::to_string(&cfg).unwrap();
+            for forbidden_key in [
+                "\"plane\"",
+                "\"external_egress\"",
+                "\"exclusive_private\"",
+                "\"private_wipeable\"",
+                "\"private_endpoint\"",
+            ] {
+                assert!(
+                    !serialized.contains(forbidden_key),
+                    "pack '{name}' unexpectedly emitted {forbidden_key}"
+                );
+            }
+        }
+
+        let reg_a = RegistryConfig {
+            resources: vec![ResourceRegistryEntry {
+                id: "r1".to_string(),
+                matchers: vec!["fs:/workspace/vol/**".to_string()],
+                exclusive_private: true,
+                workspaces: vec!["ws-b".to_string(), "ws-a".to_string(), "ws-b".to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let reg_b = RegistryConfig {
+            resources: vec![ResourceRegistryEntry {
+                id: "r1".to_string(),
+                matchers: vec!["fs:/workspace/vol/**".to_string()],
+                exclusive_private: true,
+                workspaces: vec!["ws-a".to_string(), "ws-b".to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(reg_a.canonical_hash(), reg_b.canonical_hash());
+    }
+
+    #[test]
+    fn exclusive_private_plane_compile_validation_and_warnings() {
+        // Contradictory plane + external_egress rejected.
+        assert!(
+            RegistryConfig::from_toml_str(
+                r#"
+[[agents]]
+id = "bad"
+plane = "private"
+external_egress = true
+"#
+            )
+            .is_err()
+        );
+        assert!(
+            RegistryConfig::from_toml_str(
+                r#"
+[[agents]]
+id = "bad"
+plane = "public"
+external_egress = false
+"#
+            )
+            .is_err()
+        );
+
+        // Wildcard agent cannot be Private.
+        assert!(
+            RegistryConfig::from_toml_str(
+                r#"
+[[agents]]
+id = "oh-sb-*"
+plane = "private"
+"#
+            )
+            .is_err()
+        );
+        assert!(
+            RegistryConfig::from_toml_str(
+                r#"
+[[agents]]
+id = "oh-sb-*"
+external_egress = false
+"#
+            )
+            .is_err()
+        );
+
+        // exclusive_private rejects shared and channel:.
+        assert!(
+            RegistryConfig::from_toml_str(
+                r#"
+[[resources]]
+id = "bad-shared"
+match = ["http:a.internal/**"]
+shared = true
+exclusive_private = true
+"#
+            )
+            .is_err()
+        );
+        assert!(
+            RegistryConfig::from_toml_str(
+                r#"
+[[resources]]
+id = "bad-ch"
+match = ["channel:status"]
+enum_values = ["a", "b"]
+max_bits = 4
+exclusive_private = true
+"#
+            )
+            .is_err()
+        );
+
+        // private_endpoint rejects shared, fs:, channel:, private_wipeable, untrusted:*.
+        for bad in [
+            r#"
+[[resources]]
+id = "pe1"
+match = ["http:a.internal/**"]
+private_endpoint = true
+shared = true
+"#,
+            r#"
+[[resources]]
+id = "pe2"
+match = ["fs:/srv/a/**"]
+private_endpoint = true
+"#,
+            r#"
+[[resources]]
+id = "pe3"
+match = ["http:a.internal/**"]
+private_endpoint = true
+tags = ["untrusted:web"]
+"#,
+            r#"
+[[resources]]
+id = "pe4"
+match = ["http:a.internal/**"]
+exclusive_private = true
+private_wipeable = true
+private_endpoint = true
+"#,
+        ] {
+            assert!(RegistryConfig::from_toml_str(bad).is_err(), "expected err: {bad}");
+        }
+
+        // private_wipeable four hard checks:
+        for bad in [
+            // Missing exclusive_private
+            r#"
+[[resources]]
+id = "w1"
+match = ["fs:/workspace/vol/**"]
+private_wipeable = true
+"#,
+            // Non-fs matcher
+            r#"
+[[resources]]
+id = "w2"
+match = ["http:a.internal/**"]
+exclusive_private = true
+private_wipeable = true
+"#,
+            // System dir
+            r#"
+[[resources]]
+id = "w3"
+match = ["fs:/etc/**"]
+exclusive_private = true
+private_wipeable = true
+"#,
+            // Root dir
+            r#"
+[[resources]]
+id = "w4"
+match = ["fs:/**"]
+exclusive_private = true
+private_wipeable = true
+"#,
+            // Traversal / empty segment / wildcard prefix
+            r#"
+[[resources]]
+id = "w5"
+match = ["fs:/workspace/*/vol/**"]
+exclusive_private = true
+private_wipeable = true
+"#,
+            r#"
+[[resources]]
+id = "w6"
+match = ["fs:/workspace//vol/**"]
+exclusive_private = true
+private_wipeable = true
+"#,
+            r#"
+[[resources]]
+id = "w7"
+match = ["fs:/workspace/a/../vol/**"]
+exclusive_private = true
+private_wipeable = true
+"#,
+            // Overlap with non-wipeable read-only vault (equal / ancestor / descendant)
+            r#"
+[[resources]]
+id = "ro"
+match = ["fs:/srv/vault/portfolio/**"]
+exclusive_private = true
+
+[[resources]]
+id = "rw"
+match = ["fs:/srv/vault/**"]
+exclusive_private = true
+private_wipeable = true
+"#,
+            r#"
+[[resources]]
+id = "ro"
+match = ["fs:/srv/vault/**"]
+exclusive_private = true
+
+[[resources]]
+id = "rw"
+match = ["fs:/srv/vault/sub/**"]
+exclusive_private = true
+private_wipeable = true
+"#,
+            // Both workspace and workspaces set
+            r#"
+[[resources]]
+id = "ws-dup"
+match = ["fs:/srv/vault/**"]
+exclusive_private = true
+workspace = "w1"
+workspaces = ["w2"]
+"#,
+        ] {
+            assert!(RegistryConfig::from_toml_str(bad).is_err(), "expected err: {bad}");
+        }
+
+        // Warning emitted when governed workspace lacks Private agent.
+        let warn_cfg = RegistryConfig::from_toml_str(
+            r#"
+[[agents]]
+id = "pub-1"
+workspaces = { "fin-strict" = [] }
+plane = "public"
+
+[[resources]]
+id = "vault"
+match = ["fs:/srv/vault/**"]
+exclusive_private = true
+workspace = "fin-strict"
+"#,
+        )
+        .unwrap();
+        let warnings = warn_cfg.validate_warnings().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.code == WARN_EXCLUSIVE_RESOURCE_WITHOUT_PRIVATE_AGENT
+                    && w.workspace.as_deref() == Some("fin-strict"))
+        );
+
+        // RuntimeControlsConfig boundary validation.
+        assert!(
+            RuntimeControlsConfig {
+                private_suspend_timeout_ms: Some(99),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RuntimeControlsConfig {
+                private_suspend_timeout_ms: Some(60_001),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RuntimeControlsConfig {
+                private_suspend_timeout_ms: Some(100),
+                max_sealed_context_bytes: Some(DEFAULT_MAX_SEALED_CONTEXT_BYTES),
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            RuntimeControlsConfig {
+                max_sealed_context_bytes: Some(0),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RuntimeControlsConfig {
+                max_sealed_context_bytes: Some(DEFAULT_MAX_SEALED_CONTEXT_BYTES + 1),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn world_classifier_plane_resolution_wipeable_dir_and_exclusive_event_matching() {
+        let cfg = RegistryConfig::from_toml_str(
+            r#"
+[roles]
+pub-role = []
+priv-role = []
+
+[[agents]]
+id = "pub-1"
+workspaces = { "fin-strict" = ["pub-role"] }
+plane = "public"
+external_egress = true
+
+[[agents]]
+id = "priv-1"
+workspaces = { "fin-strict" = ["priv-role"] }
+plane = "private"
+external_egress = false
+
+[[agents]]
+id = "oh-sb-*"
+workspaces = { "fin-strict" = ["pub-role"] }
+
+[[resources]]
+id = "env-secrets"
+match = ["fs:/**/.env"]
+tags = ["secret:env:dev"]
+
+[[resources]]
+id = "portfolio-ro"
+match = ["fs:/srv/vault/portfolio/**"]
+tags = ["res:top-secret"]
+exclusive_private = true
+workspace = "fin-strict"
+
+[[resources]]
+id = "private-vol"
+match = ["fs:/workspace/fin-strict/.private-vol/**"]
+exclusive_private = true
+private_wipeable = true
+workspace = "fin-strict"
+
+[[resources]]
+id = "priv-llm"
+match = ["http:llm-priv.internal:8443/v1/**", "net:llm-priv.internal:8443", "mcp:priv-mcp/query"]
+private_endpoint = true
+workspace = "fin-strict"
+"#,
+        )
+        .unwrap();
+        let wc = cfg.compile().unwrap();
+        assert!(wc.has_private_plane_rules());
+        assert!(wc.is_private_plane_governed_workspace("fin-strict"));
+        assert!(!wc.is_private_plane_governed_workspace("public-ws"));
+        assert!(wc.warnings.is_empty());
+
+        // Agent plane resolution truth table.
+        assert_eq!(wc.resolve_agent_plane("priv-1", "fin-strict"), EffectiveAgentPlane::Private);
+        assert_eq!(wc.resolve_agent_plane("pub-1", "fin-strict"), EffectiveAgentPlane::Public);
+        assert_eq!(wc.resolve_agent_plane("oh-sb-99", "fin-strict"), EffectiveAgentPlane::Public);
+        assert_eq!(wc.resolve_agent_plane("ghost", "fin-strict"), EffectiveAgentPlane::UnknownDenied);
+        assert_eq!(wc.resolve_agent_plane("priv-1", "public-ws"), EffectiveAgentPlane::Ungoverned);
+
+        // validate_private_wipeable_dir.
+        assert_eq!(
+            wc.validate_private_wipeable_dir("fin-strict", "/workspace/fin-strict/.private-vol")
+                .unwrap(),
+            "private-vol"
+        );
+        assert_eq!(
+            wc.validate_private_wipeable_dir(
+                "fin-strict",
+                "/workspace/fin-strict/.private-vol/s1"
+            )
+            .unwrap(),
+            "private-vol"
+        );
+        assert!(wc.validate_private_wipeable_dir("fin-strict", "/srv/vault/portfolio").is_err());
+        assert!(
+            wc.validate_private_wipeable_dir("other-ws", "/workspace/fin-strict/.private-vol")
+                .is_err()
+        );
+
+        let id = NodeIdentity::new("pub-1", "fin-strict");
+        // fs:move checking move_src and move_dst.
+        let mv_ev = build_event(
+            &id,
+            ACTION_FS_MOVE,
+            KIND_REQUEST,
+            "m1",
+            &[("path", Value::String("/workspace/tmp/a".to_string()))],
+            None,
+        );
+        let mv_env = RequestEnvelope {
+            move_src: Some("/workspace/tmp/a".to_string()),
+            move_dst: Some("/srv/vault/portfolio/b".to_string()),
+            ..Default::default()
+        };
+        let mv_cls = wc.classify_exclusive_event(ACTION_FS_MOVE, &mv_ev, Some(&mv_env), None);
+        assert!(mv_cls.matched_exclusive_private);
+        assert!(mv_cls.exclusive_private_resources.contains_key("portfolio-ro"));
+
+        // shell:spawn checking readable_mounts and missing mounts.
+        let sp_ev = build_event(
+            &id,
+            ACTION_SHELL_SPAWN,
+            KIND_REQUEST,
+            "s1",
+            &[
+                ("program_path", Value::String("/bin/ls".to_string())),
+                ("cwd", Value::String("/workspace/public".to_string())),
+            ],
+            None,
+        );
+        let sp_missing = wc.classify_exclusive_event(ACTION_SHELL_SPAWN, &sp_ev, None, None);
+        assert!(sp_missing.shell_spawn_missing_mounts);
+        assert!(sp_missing.matched_exclusive_private);
+
+        let sp_ro_env = RequestEnvelope {
+            writable_mounts: Some(vec!["/workspace/public".to_string()]),
+            readable_mounts: Some(vec!["/srv/vault".to_string()]),
+            ..Default::default()
+        };
+        let sp_ro = wc.classify_exclusive_event(ACTION_SHELL_SPAWN, &sp_ev, Some(&sp_ro_env), None);
+        assert!(sp_ro.matched_exclusive_private);
+        assert!(sp_ro.exclusive_private_resources.contains_key("portfolio-ro"));
+
+        let sp_clean_env = RequestEnvelope {
+            writable_mounts: Some(vec!["/workspace/public".to_string()]),
+            readable_mounts: Some(vec!["/usr/lib".to_string()]),
+            ..Default::default()
+        };
+        let sp_clean =
+            wc.classify_exclusive_event(ACTION_SHELL_SPAWN, &sp_ev, Some(&sp_clean_env), None);
+        assert!(!sp_clean.matched_exclusive_private);
+
+        // http:request, net:connect, websocket:connect, mcp:call & namespaced MCP.
+        let http_ev = build_event(
+            &id,
+            ACTION_HTTP_REQUEST,
+            KIND_REQUEST,
+            "h1",
+            &[
+                ("method", Value::String("POST".to_string())),
+                ("host", Value::String("llm-priv.internal".to_string())),
+                ("port", Value::Int(8443)),
+                ("path", Value::String("/v1/chat".to_string())),
+            ],
+            None,
+        );
+        let http_cls = wc.classify_exclusive_event(ACTION_HTTP_REQUEST, &http_ev, None, None);
+        assert!(http_cls.is_egress_action);
+        assert!(http_cls.matched_private_endpoint);
+        assert!(http_cls.private_endpoint_resources.contains_key("priv-llm"));
+
+        let net_ev_mixed = build_event(
+            &id,
+            ACTION_NET_CONNECT,
+            KIND_REQUEST,
+            "n1",
+            &[
+                ("host", Value::String("llm-priv.internal".to_string())),
+                ("ip4", Value::String("1.2.3.4".to_string())),
+                ("port", Value::Int(8443)),
+            ],
+            None,
+        );
+        let net_cls = wc.classify_exclusive_event(ACTION_NET_CONNECT, &net_ev_mixed, None, None);
+        assert!(net_cls.is_egress_action);
+        assert!(net_cls.matched_private_endpoint);
+        assert!(!net_cls.all_net_targets_private_endpoint);
+
+        let ws_ev = build_event(
+            &id,
+            ACTION_WEBSOCKET_CONNECT,
+            KIND_REQUEST,
+            "w1",
+            &[
+                ("host", Value::String("llm-priv.internal".to_string())),
+                ("port", Value::Int(8443)),
+                ("path", Value::String("/v1/ws".to_string())),
+            ],
+            None,
+        );
+        assert!(
+            wc.classify_exclusive_event(ACTION_WEBSOCKET_CONNECT, &ws_ev, None, None)
+                .matched_private_endpoint
+        );
+
+        let mcp_ev = build_event(
+            &id,
+            ACTION_MCP_CALL,
+            KIND_REQUEST,
+            "mc1",
+            &[
+                ("server", Value::String("priv-mcp".to_string())),
+                ("tool", Value::String("query".to_string())),
+            ],
+            None,
+        );
+        assert!(
+            wc.classify_exclusive_event(ACTION_MCP_CALL, &mcp_ev, None, None)
+                .matched_private_endpoint
+        );
+
+        let ns_ev = crate::event::build_namespaced_event(
+            &id,
+            &["priv_mcp", "Action"],
+            "query",
+            KIND_REQUEST,
+            "mc2",
+            Value::Object(BTreeMap::new()),
+            None,
+        );
+        let ns_cls = wc.classify_exclusive_event("query", &ns_ev, None, None);
+        assert!(ns_cls.is_egress_action);
+        assert!(ns_cls.matched_private_endpoint);
+
+        // agent:message & agent:handoff targeting private agent.
+        let a2a_ev = build_event(
+            &id,
+            ACTION_AGENT_MESSAGE,
+            KIND_REQUEST,
+            "a1",
+            &[
+                ("to_agent", Value::String("priv-1".to_string())),
+                ("to_group", Value::String("fin-strict".to_string())),
+            ],
+            None,
+        );
+        let a2a_cls = wc.classify_exclusive_event(ACTION_AGENT_MESSAGE, &a2a_ev, None, None);
+        assert_eq!(a2a_cls.targets_private_agent.as_deref(), Some("priv-1"));
+        assert_eq!(a2a_cls.target_workspace.as_deref(), Some("fin-strict"));
+
+        let ho_ev = build_event(
+            &id,
+            ACTION_AGENT_HANDOFF,
+            KIND_REQUEST,
+            "a2",
+            &[
+                ("to_agent", Value::String("priv-1".to_string())),
+                ("to_group", Value::String("fin-strict".to_string())),
+            ],
+            None,
+        );
+        let ho_cls = wc.classify_exclusive_event(ACTION_AGENT_HANDOFF, &ho_ev, None, None);
+        assert_eq!(ho_cls.targets_private_agent.as_deref(), Some("priv-1"));
+        assert_eq!(ho_cls.target_workspace.as_deref(), Some("fin-strict"));
+    }
+
+    #[test]
+    fn wipe_dir_overlap_catches_root_mounts_home_patterns_and_interior_double_star() {
+        // 1. Global fs:/**/.env must NOT falsely conflict with private_wipeable at compile time.
+        let ok_cfg = RegistryConfig::from_toml_str(
+            r#"
+[[agents]]
+id = "priv-1"
+workspaces = { "fin-strict" = [] }
+plane = "private"
+
+[[resources]]
+id = "global-env"
+match = ["fs:/**/.env"]
+tags = ["secret:env:dev"]
+
+[[resources]]
+id = "private-vol"
+match = ["fs:/workspace/fin-strict/.private-vol/**"]
+exclusive_private = true
+private_wipeable = true
+workspace = "fin-strict"
+"#,
+        )
+        .expect("global fs:/**/.env must not trigger false compile-time overlap");
+        assert!(ok_cfg.compile().is_ok());
+
+        // 2. Non-subtree fs:/srv/vault/**/positions.dat MUST fail compile-time disjointness with fs:/srv/vault/**.
+        assert!(
+            RegistryConfig::from_toml_str(
+                r#"
+[[resources]]
+id = "vault-positions"
+match = ["fs:/srv/vault/**/positions.dat"]
+exclusive_private = true
+
+[[resources]]
+id = "vault-wipe"
+match = ["fs:/srv/vault/**"]
+exclusive_private = true
+private_wipeable = true
+"#,
+            )
+            .is_err(),
+            "fs:/srv/vault/**/positions.dat must overlap fs:/srv/vault/**"
+        );
+
+        // 3. Nested wipeable dir under head prefix /srv/vault MUST also fail compile-time disjointness.
+        assert!(
+            RegistryConfig::from_toml_str(
+                r#"
+[[resources]]
+id = "vault-positions"
+match = ["fs:/srv/vault/**/positions.dat"]
+exclusive_private = true
+
+[[resources]]
+id = "vault-wipe-sub"
+match = ["fs:/srv/vault/session-1/**"]
+exclusive_private = true
+private_wipeable = true
+"#,
+            )
+            .is_err()
+        );
+
+        // 4. shell:spawn mounting `/` MUST hit single-wildcard exclusive_private path patterns.
+        let star_cfg = RegistryConfig::from_toml_str(
+            r#"
+[[agents]]
+id = "pub-1"
+workspaces = { "ws" = [] }
+plane = "public"
+
+[[resources]]
+id = "vault-star"
+match = ["fs:/srv/vault/*.dat", "fs:/srv/*/portfolio/**"]
+exclusive_private = true
+workspace = "ws"
+"#,
+        )
+        .unwrap();
+        let star_wc = star_cfg.compile().unwrap();
+        let id = NodeIdentity::new("pub-1", "ws");
+        let sp_ev = build_event(
+            &id,
+            ACTION_SHELL_SPAWN,
+            KIND_REQUEST,
+            "sp-root",
+            &[
+                ("program_path", Value::String("/bin/cat".to_string())),
+                ("cwd", Value::String("/workspace".to_string())),
+            ],
+            None,
+        );
+        let root_ro = RequestEnvelope {
+            readable_mounts: Some(vec!["/".to_string()]),
+            writable_mounts: Some(vec!["/workspace".to_string()]),
+            ..Default::default()
+        };
+        let cls_ro = star_wc.classify_exclusive_event(ACTION_SHELL_SPAWN, &sp_ev, Some(&root_ro), None);
+        assert!(cls_ro.matched_exclusive_private);
+        assert!(cls_ro.exclusive_private_resources.contains_key("vault-star"));
+
+        let root_rw = RequestEnvelope {
+            readable_mounts: Some(vec!["/usr/lib".to_string()]),
+            writable_mounts: Some(vec!["/".to_string()]),
+            ..Default::default()
+        };
+        let cls_rw = star_wc.classify_exclusive_event(ACTION_SHELL_SPAWN, &sp_ev, Some(&root_rw), None);
+        assert!(cls_rw.matched_exclusive_private);
+        assert!(cls_rw.exclusive_private_resources.contains_key("vault-star"));
+
+        // 5. Home-anchored `~/` exclusive_private rules MUST conservatively match runtime shell:spawn mounts.
+        let home_cfg = RegistryConfig::from_toml_str(
+            r#"
+[[agents]]
+id = "pub-1"
+workspaces = { "ws" = [] }
+plane = "public"
+
+[[resources]]
+id = "home-vault"
+match = ["fs:~/vault/**"]
+exclusive_private = true
+workspace = "ws"
+"#,
+        )
+        .unwrap();
+        let home_wc = home_cfg.compile().unwrap();
+        let home_env = RequestEnvelope {
+            readable_mounts: Some(vec!["/home".to_string()]),
+            writable_mounts: Some(vec!["/workspace".to_string()]),
+            ..Default::default()
+        };
+        let cls_home =
+            home_wc.classify_exclusive_event(ACTION_SHELL_SPAWN, &sp_ev, Some(&home_env), None);
+        assert!(cls_home.matched_exclusive_private);
+        assert!(cls_home.exclusive_private_resources.contains_key("home-vault"));
     }
 }

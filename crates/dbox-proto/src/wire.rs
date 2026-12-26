@@ -72,6 +72,18 @@ pub mod error_code {
     pub const REGISTRY_VALIDATION_ERROR: &str = "REGISTRY_VALIDATION_ERROR";
     /// Release approval signing key is not configured on the server (HTTP 503).
     pub const APPROVAL_KEY_NOT_CONFIGURED: &str = "APPROVAL_KEY_NOT_CONFIGURED";
+    /// External caller blocked by an active private-plane residency gate or latch (HTTP 403).
+    pub const RESIDENCY_GATE_BLOCKED: &str = "RESIDENCY_GATE_BLOCKED";
+    /// Caller attempted to access an exclusive private resource or privileged private endpoint (HTTP 403).
+    pub const EXCLUSIVE_PRIVATE_ACCESS_DENIED: &str = "EXCLUSIVE_PRIVATE_ACCESS_DENIED";
+    /// Entering private mode timed out waiting for external sandbox `suspended` confirmations (HTTP 409).
+    pub const SUSPEND_CONFIRMATION_TIMEOUT: &str = "SUSPEND_CONFIRMATION_TIMEOUT";
+    /// Revert or sweep failed wipe verification or found live private workers, engaging fail-closed latch (HTTP 409).
+    pub const RESIDENCY_LATCH_TRIPPED: &str = "RESIDENCY_LATCH_TRIPPED";
+    /// Operation conflicts with an active or latched private-plane session (HTTP 409).
+    pub const PRIVATE_SESSION_ACTIVE: &str = "PRIVATE_SESSION_ACTIVE";
+    /// Sealed context digest, GCM authentication tag, sequence number, or quota failed validation (HTTP 400).
+    pub const SEAL_INTEGRITY_ERROR: &str = "SEAL_INTEGRITY_ERROR";
     /// Requested resource was not found (HTTP 404).
     pub const NOT_FOUND: &str = "NOT_FOUND";
     /// Unclassified internal server failure (HTTP 500).
@@ -140,16 +152,22 @@ impl ApiError {
             | error_code::INVALID_EVENT_KIND
             | error_code::INVALID_QUERY
             | error_code::REGISTRY_VALIDATION_ERROR
-            | error_code::SELF_REPORTED_CONTEXT_FORBIDDEN => 400,
+            | error_code::SELF_REPORTED_CONTEXT_FORBIDDEN
+            | error_code::SEAL_INTEGRITY_ERROR => 400,
             error_code::UNAUTHORIZED => 401,
             error_code::FORBIDDEN
             | error_code::DELEGATION_INVALID
             | error_code::DELEGATION_REVOKED
-            | error_code::DECLASSIFY_FORBIDDEN => 403,
+            | error_code::DECLASSIFY_FORBIDDEN
+            | error_code::RESIDENCY_GATE_BLOCKED
+            | error_code::EXCLUSIVE_PRIVATE_ACCESS_DENIED => 403,
             error_code::NOT_FOUND => 404,
             error_code::POLICY_GENERATION_CONFLICT
             | error_code::OBJECT_VERSION_CONFLICT
-            | error_code::CONFLICT => 409,
+            | error_code::CONFLICT
+            | error_code::SUSPEND_CONFIRMATION_TIMEOUT
+            | error_code::RESIDENCY_LATCH_TRIPPED
+            | error_code::PRIVATE_SESSION_ACTIVE => 409,
             error_code::PAYLOAD_TOO_LARGE => 413,
             error_code::UNSUPPORTED_MEDIA_TYPE => 415,
             error_code::EVENT_NONCONFORMING => 422,
@@ -362,6 +380,10 @@ pub struct RequestEnvelope {
     /// Writable mount root paths exposed to a `shell:spawn` subprocess for conservative tagging.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writable_mounts: Option<Vec<String>>,
+    /// Read-only mount root paths exposed to a `shell:spawn` subprocess for governed-workspace
+    /// isolation checks against `exclusive_private` filesystem resources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readable_mounts: Option<Vec<String>>,
     /// Estimated remaining hard-link count after `fs:delete::response`; only `Some(0)` permits
     /// inode label reclamation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -386,6 +408,7 @@ impl RequestEnvelope {
             file_content_sha256,
             file_hash_drift_unverifiable,
             writable_mounts,
+            readable_mounts,
             nlink_after_delete,
         } = self;
         delegation_permit.is_none()
@@ -402,6 +425,7 @@ impl RequestEnvelope {
             && file_content_sha256.is_none()
             && !*file_hash_drift_unverifiable
             && writable_mounts.is_none()
+            && readable_mounts.is_none()
             && nlink_after_delete.is_none()
     }
 }
@@ -1098,6 +1122,48 @@ pub struct AuditStreamQuery {
 // Agent asset registry, heartbeat, quarantine & dynamic tokens DTOs
 // ---------------------------------------------------------------------------
 
+/// Host workload process tree execution state reported by `grimsel-box` and targeted by PDP directives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentExecutionState {
+    /// Normal active workload execution.
+    Running,
+    /// All workload descendants are verified frozen in kernel `TASK_STOPPED` (`'T'`) and in-process IO is drained.
+    Suspended,
+    /// Clean box shutdown terminal heartbeat immediately removing the instance from active online barriers.
+    Terminated,
+    /// Host controller failed to freeze or drain workload tasks; triggers fail-closed abort on PDP.
+    Error,
+}
+
+/// Dual-plane operational state of a governed workspace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspacePlaneMode {
+    /// External plane active; `exclusive_private` resources locked.
+    #[default]
+    PublicActive,
+    /// Control-plane residency gate engaged; waiting for in-flight public drain and external `SIGSTOP` acks.
+    EnteringPrivate,
+    /// External plane frozen; `Private` principals authorized to access workspace `exclusive_private` resources.
+    PrivateActive,
+    /// Wrapping sealed context and wiping `private_wipeable` working volume under engaged residency latch.
+    Reverting,
+    /// Fail-closed latch engaged due to wipe failure, residue > 0, live private worker, or server crash restart.
+    ResidencyLatched,
+}
+
+/// Execution control directive piggybacked on `POST /v1/agents/heartbeat` responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatControlDirective {
+    /// Desired host workload execution state.
+    pub desired_execution_state: AgentExecutionState,
+    /// Monotonically increasing control fence sequence number.
+    pub fence_seq: u64,
+    /// Current workspace dual-plane mode.
+    pub workspace_mode: WorkspacePlaneMode,
+}
+
 /// Request body for `POST /v1/agents/heartbeat`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeartbeatRequest {
@@ -1130,10 +1196,16 @@ pub struct HeartbeatRequest {
     /// Optional arbitrary key-value labels attached by the node.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Host-verified workload execution state reported by the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_state: Option<AgentExecutionState>,
+    /// Latest control fence sequence number acknowledged by the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acked_fence_seq: Option<u64>,
 }
 
 /// Response body for `POST /v1/agents/heartbeat`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeartbeatResponse {
     /// Whether the heartbeat was accepted.
     pub ok: bool,
@@ -1141,6 +1213,9 @@ pub struct HeartbeatResponse {
     pub server_ts_ns: i64,
     /// Current active policy generation on the server.
     pub current_generation: u64,
+    /// Optional execution control directive emitted only for governed workspaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<HeartbeatControlDirective>,
 }
 
 /// Query parameters for `GET /v1/agents`.
@@ -1168,6 +1243,8 @@ pub enum AgentRestrictionSource {
     TaskTtl,
     /// Delegation risk threshold exceeded or elevated risk score.
     DelegationRisk,
+    /// Late external connection failed to suspend during an active private-plane session.
+    ResidencyViolation,
 }
 
 /// Structured active restriction entry attached to an [`AgentSummary`].
@@ -1241,6 +1318,277 @@ pub struct AgentSummary {
     /// Effective roles assigned to this agent for its active `(agent_id, workspace_id)` scope.
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Resolved plane classification (`"public"` or `"private"`; omitted for ungoverned workspaces).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<crate::registry::AgentPlane>,
+    /// Last host-verified execution state reported via heartbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_state: Option<AgentExecutionState>,
+}
+
+// ---------------------------------------------------------------------------
+// Exclusive Private Plane lifecycle DTOs
+// ---------------------------------------------------------------------------
+
+/// Encrypted seal payload submitted by a client to `dbox-server`.
+///
+/// Implements redacted `fmt::Debug` (hiding `data_key_b64` and ciphertext content) and
+/// volatile `Drop` zeroization of `data_key_b64`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealSubmissionPayload {
+    /// Strictly monotonic seal sequence number.
+    pub seal_seq: u64,
+    /// URL-safe Base64 encoding of the 32-byte one-time `AES-256-GCM` data key `K_data`.
+    pub data_key_b64: String,
+    /// URL-safe Base64 encoding of the 12-byte `AES-256-GCM` data nonce.
+    pub data_nonce_b64: String,
+    /// URL-safe Base64 encoding of the ciphertext plus 16-byte GCM authentication tag.
+    pub ciphertext_b64: String,
+    /// Lowercase hex SHA-256 digest of the raw decoded ciphertext bytes.
+    pub ciphertext_sha256: String,
+}
+
+impl fmt::Debug for SealSubmissionPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealSubmissionPayload")
+            .field("seal_seq", &self.seal_seq)
+            .field("data_key_b64", &"[REDACTED]")
+            .field("data_nonce_b64", &self.data_nonce_b64)
+            .field("ciphertext_b64_len", &self.ciphertext_b64.len())
+            .field("ciphertext_sha256", &self.ciphertext_sha256)
+            .finish()
+    }
+}
+
+impl Drop for SealSubmissionPayload {
+    fn drop(&mut self) {
+        crate::sealing::zeroize_string_in_place(&mut self.data_key_b64);
+    }
+}
+
+/// Unwrapped seal recovery credential returned by `dbox-server` when re-entering `PrivateActive`.
+///
+/// Implements redacted `fmt::Debug` (hiding `data_key_b64` and ciphertext content) and
+/// volatile `Drop` zeroization of `data_key_b64`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnwrappedSealPayload {
+    /// Session identifier bound into the seal AAD.
+    pub session_id: String,
+    /// Strictly monotonic seal sequence number.
+    pub seal_seq: u64,
+    /// URL-safe Base64 encoding of the 32-byte `AES-256-GCM` data key `K_data`.
+    pub data_key_b64: String,
+    /// URL-safe Base64 encoding of the 12-byte `AES-256-GCM` data nonce.
+    pub data_nonce_b64: String,
+    /// URL-safe Base64 encoding of the ciphertext plus 16-byte GCM authentication tag.
+    pub ciphertext_b64: String,
+    /// Lowercase hex SHA-256 digest of the raw decoded ciphertext bytes.
+    pub ciphertext_sha256: String,
+}
+
+impl fmt::Debug for UnwrappedSealPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnwrappedSealPayload")
+            .field("session_id", &self.session_id)
+            .field("seal_seq", &self.seal_seq)
+            .field("data_key_b64", &"[REDACTED]")
+            .field("data_nonce_b64", &self.data_nonce_b64)
+            .field("ciphertext_b64_len", &self.ciphertext_b64.len())
+            .field("ciphertext_sha256", &self.ciphertext_sha256)
+            .finish()
+    }
+}
+
+impl Drop for UnwrappedSealPayload {
+    fn drop(&mut self) {
+        crate::sealing::zeroize_string_in_place(&mut self.data_key_b64);
+    }
+}
+
+/// Wipe verification report for a private working volume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WipeAttestation {
+    /// `true` iff zero plaintext entries remain in the private working volume.
+    pub clean: bool,
+    /// Number of remaining entries discovered by recursive post-wipe scanning.
+    pub remaining_entries: usize,
+    /// `true` iff all private workload instances have terminated cleanly.
+    pub private_workers_stopped: bool,
+}
+
+/// Response body for `GET /v1/workspaces/{workspace_id}/private/status`.
+///
+/// For same-workspace `Public` Agent Key callers, `latch_reason`, `active_session_id`,
+/// `latest_seal_seq`, `has_ephemeral_session_key`, and `online_private_instances` are omitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivatePlaneStatusResponse {
+    /// Workspace identifier.
+    pub workspace_id: String,
+    /// Whether this workspace is governed by exclusive private-plane rules.
+    pub governed: bool,
+    /// Current operational plane mode.
+    pub mode: WorkspacePlaneMode,
+    /// Whether the fail-closed residency latch is currently engaged.
+    pub residency_latch: bool,
+    /// Human-readable latch reason (omitted for `Public` Agent Key callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latch_reason: Option<String>,
+    /// Current monotonic control fence sequence number.
+    pub fence_seq: u64,
+    /// Active private session ID (omitted for `Public` Agent Key callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_id: Option<String>,
+    /// Latest accepted seal sequence number (omitted for `Public` Agent Key callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_seal_seq: Option<u64>,
+    /// Whether an in-memory ephemeral session key exists (omitted for `Public` Agent Key callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_ephemeral_session_key: Option<bool>,
+    /// Count of online external `grimsel-box` instances in the workspace.
+    pub online_external_instances: usize,
+    /// Count of online external instances verified `Suspended`.
+    pub suspended_external_instances: usize,
+    /// Count of online private instances (omitted for `Public` Agent Key callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_private_instances: Option<usize>,
+}
+
+/// Request body for `POST /v1/workspaces/{workspace_id}/private/enter`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnterPrivateRequest {
+    /// Optional session identifier to resume or create.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Optional host path to bind as the mutable `private_wipeable` working volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_work_dir: Option<String>,
+    /// Optional override for the suspend confirmation barrier timeout (`100..=60_000` ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend_timeout_ms: Option<u64>,
+    /// When `true`, omit exact remaining entry counts from wipe error responses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_session: bool,
+}
+
+/// Response body for `POST /v1/workspaces/{workspace_id}/private/enter`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnterPrivateResponse {
+    /// Workspace identifier.
+    pub workspace_id: String,
+    /// Active private session identifier.
+    pub session_id: String,
+    /// Resulting workspace mode (`PrivateActive` on success).
+    pub mode: WorkspacePlaneMode,
+    /// Active control fence sequence number after entering private mode.
+    pub fence_seq: u64,
+    /// Number of online external instances that confirmed `Suspended`.
+    pub suspended_external_instances: usize,
+    /// Unwrapped recovery payload when resuming a previously sealed session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwrapped_seal: Option<UnwrappedSealPayload>,
+}
+
+/// Request body for `POST /v1/workspaces/{workspace_id}/private/seal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealPrivateContextRequest {
+    /// Active private session identifier.
+    pub session_id: String,
+    /// Client-encrypted archive payload and data key for in-memory wrapping.
+    pub seal: SealSubmissionPayload,
+}
+
+/// Response body for `POST /v1/workspaces/{workspace_id}/private/seal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealPrivateContextResponse {
+    /// Workspace identifier.
+    pub workspace_id: String,
+    /// Active private session identifier.
+    pub session_id: String,
+    /// Accepted monotonic seal sequence number.
+    pub seal_seq: u64,
+    /// Verified lowercase hex SHA-256 digest of raw ciphertext bytes.
+    pub ciphertext_sha256: String,
+    /// Server timestamp in Unix nanoseconds when the seal was wrapped and stored.
+    pub sealed_at_ns: i64,
+}
+
+/// Request body for `POST /v1/workspaces/{workspace_id}/private/revert` (`AdminAuth` only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertPrivateRequest {
+    /// Active private session identifier.
+    pub session_id: String,
+    /// Optional final encrypted seal snapshot to wrap before wiping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal: Option<SealSubmissionPayload>,
+    /// Optional wipe attestation for remote deployments without a shared host volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wipe_attestation: Option<WipeAttestation>,
+    /// Whether to advance context epochs for all `Private` agents in the workspace (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub advance_private_epochs: bool,
+}
+
+/// Response body for `POST /v1/workspaces/{workspace_id}/private/revert` and `/sweep`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertPrivateResponse {
+    /// Workspace identifier.
+    pub workspace_id: String,
+    /// Session identifier associated with the revert or sweep, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Resulting workspace mode (`PublicActive` when clean, `ResidencyLatched` otherwise).
+    pub mode: WorkspacePlaneMode,
+    /// `true` iff the workspace cleanly reverted to `PublicActive`.
+    pub reverted: bool,
+    /// `true` iff zero plaintext residue remained in the private volume.
+    pub clean: bool,
+    /// `true` iff a seal snapshot was accepted and wrapped during revert.
+    pub sealed: bool,
+    /// Whether the fail-closed residency latch remains engaged.
+    pub residency_latch: bool,
+    /// Updated monotonic control fence sequence number.
+    pub fence_seq: u64,
+    /// Accepted seal sequence number, if sealed during revert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_seq: Option<u64>,
+}
+
+/// Request body for `POST /v1/workspaces/{workspace_id}/private/sweep`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepPrivateVolumeRequest {
+    /// Optional volume path (cannot override an already bound `private_work_dir`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_work_dir: Option<String>,
+    /// Optional wipe attestation for remote deployments without a shared host volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wipe_attestation: Option<WipeAttestation>,
+}
+
+/// Request body for `POST /v1/workspaces/{workspace_id}/private/close`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosePrivateSessionRequest {
+    /// Session identifier to close and zeroize.
+    pub session_id: String,
+    /// When `true`, force-wipe any bound volume before closing and zeroizing the session key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_wipe: bool,
+}
+
+/// Response body for `POST /v1/workspaces/{workspace_id}/private/close`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosePrivateSessionResponse {
+    /// Workspace identifier.
+    pub workspace_id: String,
+    /// Closed session identifier.
+    pub session_id: String,
+    /// Whether the session was closed.
+    pub closed: bool,
+    /// Whether the in-memory ephemeral session key was dropped and zeroized.
+    pub session_key_zeroized: bool,
+    /// Resulting workspace mode.
+    pub mode: WorkspacePlaneMode,
+    /// Whether the residency latch remains engaged.
+    pub residency_latch: bool,
 }
 
 /// Response body for `GET /v1/agents`.
@@ -3147,6 +3495,7 @@ mod tests {
                 file_content_sha256: Some("cafebabe".to_string()),
                 file_hash_drift_unverifiable: true,
                 writable_mounts: Some(vec!["/workspace".to_string()]),
+                readable_mounts: Some(vec!["/usr/lib".to_string()]),
                 nlink_after_delete: Some(0),
             },
         );
@@ -3156,6 +3505,7 @@ mod tests {
         assert!(wire.contains(r#""file_content_sha256":"cafebabe""#));
         assert!(wire.contains(r#""file_hash_drift_unverifiable":true"#));
         assert!(wire.contains(r#""writable_mounts":["/workspace"]"#));
+        assert!(wire.contains(r#""readable_mounts":["/usr/lib"]"#));
         assert!(wire.contains(r#""nlink_after_delete":0"#));
         let decoded: DecideRequest = serde_json::from_str(&wire).unwrap();
         assert_eq!(decoded, req);
@@ -3200,11 +3550,109 @@ mod tests {
         };
         assert!(!with_empty_mounts.is_empty());
 
+        let with_readable_mounts = RequestEnvelope {
+            readable_mounts: Some(vec!["/usr/lib".to_string()]),
+            ..RequestEnvelope::default()
+        };
+        assert!(!with_readable_mounts.is_empty());
+
+        let with_empty_readable_mounts = RequestEnvelope {
+            readable_mounts: Some(Vec::new()),
+            ..RequestEnvelope::default()
+        };
+        assert!(!with_empty_readable_mounts.is_empty());
+
         let with_nlink = RequestEnvelope {
             nlink_after_delete: Some(0),
             ..RequestEnvelope::default()
         };
         assert!(!with_nlink.is_empty());
+    }
+
+    #[test]
+    fn private_plane_error_codes_and_dtos_roundtrip_and_omit_unset_fields() {
+        assert_eq!(
+            ApiError::new(error_code::RESIDENCY_GATE_BLOCKED, "blocked").status_code(),
+            403
+        );
+        assert_eq!(
+            ApiError::new(error_code::EXCLUSIVE_PRIVATE_ACCESS_DENIED, "denied").status_code(),
+            403
+        );
+        assert_eq!(
+            ApiError::new(error_code::SUSPEND_CONFIRMATION_TIMEOUT, "timeout").status_code(),
+            409
+        );
+        assert_eq!(
+            ApiError::new(error_code::RESIDENCY_LATCH_TRIPPED, "latched").status_code(),
+            409
+        );
+        assert_eq!(
+            ApiError::new(error_code::PRIVATE_SESSION_ACTIVE, "active").status_code(),
+            409
+        );
+        assert_eq!(
+            ApiError::new(error_code::SEAL_INTEGRITY_ERROR, "bad seal").status_code(),
+            400
+        );
+        assert_eq!(
+            serde_json::to_string(&AgentRestrictionSource::ResidencyViolation).unwrap(),
+            r#""residency_violation""#
+        );
+        assert_eq!(
+            serde_json::to_string(&AgentExecutionState::Suspended).unwrap(),
+            r#""suspended""#
+        );
+        assert_eq!(
+            serde_json::to_string(&WorkspacePlaneMode::ResidencyLatched).unwrap(),
+            r#""residency_latched""#
+        );
+
+        let hb_resp = HeartbeatResponse {
+            ok: true,
+            server_ts_ns: 1,
+            current_generation: 2,
+            ..Default::default()
+        };
+        let hb_json = serde_json::to_string(&hb_resp).unwrap();
+        assert!(!hb_json.contains("control"));
+        assert_eq!(
+            serde_json::from_str::<HeartbeatResponse>(&hb_json).unwrap(),
+            hb_resp
+        );
+
+        let status = PrivatePlaneStatusResponse {
+            workspace_id: "fin-strict".to_string(),
+            governed: true,
+            mode: WorkspacePlaneMode::PrivateActive,
+            residency_latch: false,
+            latch_reason: None,
+            fence_seq: 7,
+            active_session_id: None,
+            latest_seal_seq: None,
+            has_ephemeral_session_key: None,
+            online_external_instances: 1,
+            suspended_external_instances: 1,
+            online_private_instances: None,
+        };
+        let st_json = serde_json::to_string(&status).unwrap();
+        for omitted in [
+            "latch_reason",
+            "active_session_id",
+            "latest_seal_seq",
+            "has_ephemeral_session_key",
+            "online_private_instances",
+        ] {
+            assert!(!st_json.contains(omitted), "field {omitted} must be omitted");
+        }
+        assert_eq!(
+            serde_json::from_str::<PrivatePlaneStatusResponse>(&st_json).unwrap(),
+            status
+        );
+
+        let revert: RevertPrivateRequest =
+            serde_json::from_str(r#"{"session_id":"sess-1"}"#).unwrap();
+        assert!(revert.advance_private_epochs);
     }
 
     #[test]

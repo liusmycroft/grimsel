@@ -11,6 +11,7 @@ pub mod openhands;
 pub mod pack;
 pub mod paseo;
 pub mod paths;
+pub mod private_plane;
 pub mod redactor;
 pub mod rsi;
 pub mod state;

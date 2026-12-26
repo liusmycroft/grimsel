@@ -441,12 +441,7 @@ fn ro_runtime_cacheable_with_ifc_rejects_sources_and_tainted_objects() {
             description: String::new(),
             matchers: vec!["fs:/usr/share/secret/*".to_string()],
             tags: vec!["secret:runtime".to_string()],
-            shared: false,
-            write_methods: None,
-            read_methods: None,
-            enum_values: Vec::new(),
-            max_enum_size: None,
-            max_bits: None,
+            ..Default::default()
         });
         let service = open_service(
             PERMISSIVE_FS_POLICY,

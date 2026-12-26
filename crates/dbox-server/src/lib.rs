@@ -10,6 +10,7 @@ mod engine;
 mod http;
 mod layered;
 mod pdp;
+mod private_plane;
 mod registry;
 mod schema;
 mod scoped_sets;

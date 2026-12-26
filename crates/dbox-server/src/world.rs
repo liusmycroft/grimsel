@@ -911,12 +911,7 @@ impl RegistryStore {
             description: req.description.unwrap_or_default().trim().to_string(),
             matchers,
             tags,
-            shared: false,
-            write_methods: None,
-            read_methods: None,
-            enum_values: Vec::new(),
-            max_enum_size: None,
-            max_bits: None,
+            ..Default::default()
         };
         let staged = self.stage_upsert_resource(entry.clone(), now_ns)?;
         let group = resource_entry_to_legacy_group(&entry, &staged.inner.meta)
@@ -1180,12 +1175,7 @@ fn merge_legacy_stores(
             description: group.description,
             matchers,
             tags,
-            shared: false,
-            write_methods: None,
-            read_methods: None,
-            enum_values: Vec::new(),
-            max_enum_size: None,
-            max_bits: None,
+            ..Default::default()
         });
     }
     Ok(())

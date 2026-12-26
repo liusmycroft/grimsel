@@ -8271,12 +8271,7 @@ mod tests {
             description: String::new(),
             matchers: matchers.iter().map(|s| (*s).to_string()).collect(),
             tags: tags.iter().map(|s| (*s).to_string()).collect(),
-            shared: false,
-            write_methods: None,
-            read_methods: None,
-            enum_values: Vec::new(),
-            max_enum_size: None,
-            max_bits: None,
+            ..Default::default()
         }
     }
 
@@ -8295,41 +8290,32 @@ mod tests {
             agents: vec![
                 AgentRegistryEntry {
                     id: "agent-b".to_string(),
-                    description: String::new(),
-                    roles: Vec::new(),
                     workspace: Some("group-h".to_string()),
-                    workspaces: BTreeMap::new(),
                     endpoint: Some(dbox_proto::EndpointSpec::Single(
                         "agent-b.internal:8080".to_string(),
                     )),
-                    require_delegation: false,
+                    ..Default::default()
                 },
                 AgentRegistryEntry {
                     id: "redactor-svc".to_string(),
-                    description: String::new(),
                     roles: vec!["env-redactor".to_string()],
                     workspace: Some("g1".to_string()),
-                    workspaces: BTreeMap::new(),
-                    endpoint: None,
                     require_delegation: true,
+                    ..Default::default()
                 },
                 AgentRegistryEntry {
                     id: "endorser-low".to_string(),
-                    description: String::new(),
                     roles: vec!["endorser-low".to_string()],
                     workspace: Some("g1".to_string()),
-                    workspaces: BTreeMap::new(),
-                    endpoint: None,
                     require_delegation: true,
+                    ..Default::default()
                 },
                 AgentRegistryEntry {
                     id: "endorser-high".to_string(),
-                    description: String::new(),
                     roles: vec!["endorser-high".to_string()],
                     workspace: Some("g1".to_string()),
-                    workspaces: BTreeMap::new(),
-                    endpoint: None,
                     require_delegation: true,
+                    ..Default::default()
                 },
             ],
             resources: vec![

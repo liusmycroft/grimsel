@@ -5,7 +5,8 @@ use clap::{Args, Parser, Subcommand};
 
 use dbox_cli::error::Result;
 use dbox_cli::governance::{
-    ApprovalIssueOptions, ApprovalRedeemOptions, CliPolicyLayer, CompletionPatchStatusOptions,
+    ApprovalIssueOptions, ApprovalRedeemOptions, CliAgentPlane, CliPolicyLayer,
+    CompletionPatchStatusOptions,
     CompletionsListOptions, DelegateIssueOptions, GovernanceTarget, KeyCreateOptions,
     PolicyDeleteOptions, PolicyPutOptions, PolicyToggleOptions, PolicyValidateOptions,
     RegistryAgentSetOptions, RegistryApplyOptions, RegistryDeleteOptions,
@@ -43,6 +44,12 @@ use dbox_cli::paseo::{
     PaseoInstallOptions, print_paseo_install_summary, run_paseo_detach, run_paseo_install,
 };
 use dbox_cli::paths::HomeLayout;
+use dbox_cli::private_plane::{
+    PrivateCloseOptions, PrivateEnterOptions, PrivateRevertOptions, PrivateSealOptions,
+    PrivateSweepOptions, format_private_close, format_private_enter, format_private_revert,
+    format_private_seal, format_private_status, private_close, private_enter, private_revert,
+    private_seal, private_status, private_sweep,
+};
 use dbox_cli::redactor::{
     format_redactor_status, format_redactor_test, run_redactor_start, run_redactor_status,
     run_redactor_test,
@@ -159,6 +166,9 @@ enum Commands {
 
     /// Manage dynamic resource groups and tags on the Grimsel PDP
     Resource(ResourceCommand),
+
+    /// Manage Exclusive Private Plane lifecycle and sealed context volumes
+    Private(PrivateCommand),
 }
 
 #[derive(Debug, Args)]
@@ -940,6 +950,19 @@ struct RegistryAgentSetArgs {
     #[arg(long, conflicts_with = "file")]
     require_delegation: bool,
 
+    /// Explicit dual-plane classification (`public` or `private`)
+    #[arg(long, value_enum, conflicts_with = "file")]
+    plane: Option<CliAgentPlane>,
+
+    /// Explicit outbound egress capability (`true` or `false`)
+    #[arg(
+        long,
+        action = clap::ArgAction::Set,
+        value_name = "BOOL",
+        conflicts_with = "file"
+    )]
+    external_egress: Option<bool>,
+
     /// Optimistic concurrency guard matching active generation
     #[arg(long)]
     expected_generation: Option<u64>,
@@ -1034,6 +1057,22 @@ struct RegistryResourceSetArgs {
     /// Cumulative confidentiality release budget in bits per (agent, epoch, channel)
     #[arg(long, conflicts_with = "file")]
     max_bits: Option<f64>,
+
+    /// Mark this resource as exclusively accessible by Private principals in PrivateActive mode
+    #[arg(long, conflicts_with = "file")]
+    exclusive_private: bool,
+
+    /// Mark an exclusive_private absolute fs:/.../** resource as a wipeable session volume
+    #[arg(long, conflicts_with = "file")]
+    private_wipeable: bool,
+
+    /// Mark an http:/net:/mcp: resource as dedicated to the Private plane
+    #[arg(long, conflicts_with = "file")]
+    private_endpoint: bool,
+
+    /// Workspace scope binding(s) for exclusive/private resources (repeatable)
+    #[arg(long = "workspace", conflicts_with = "file")]
+    workspaces: Vec<String>,
 
     /// Optimistic concurrency guard matching active generation
     #[arg(long)]
@@ -1514,6 +1553,150 @@ enum RedactorSubcommand {
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct PrivateCommand {
+    #[command(flatten)]
+    target: GovernanceTargetArgs,
+
+    #[command(subcommand)]
+    action: PrivateSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum PrivateSubcommand {
+    /// Query Exclusive Private Plane status for a workspace
+    Status {
+        /// Target workspace identifier
+        #[arg(
+            long = "workspace",
+            visible_alias = "group",
+            alias = "workspace-id",
+            alias = "group-id"
+        )]
+        workspace: String,
+    },
+
+    /// Suspend external agents and enter PrivateActive mode (Admin Key only)
+    Enter {
+        /// Target workspace identifier
+        #[arg(
+            long = "workspace",
+            visible_alias = "group",
+            alias = "workspace-id",
+            alias = "group-id"
+        )]
+        workspace: String,
+
+        /// Optional session identifier to create or resume
+        #[arg(long)]
+        session_id: Option<String>,
+
+        /// Optional absolute host path to bind (and restore historical seal into at mode 0700)
+        #[arg(long = "work-dir")]
+        work_dir: Option<String>,
+
+        /// Optional suspend confirmation barrier timeout in milliseconds (100..=60000)
+        #[arg(long)]
+        suspend_timeout_ms: Option<u64>,
+
+        /// Hide exact remaining entry counts in wipe error responses
+        #[arg(long)]
+        strict: bool,
+    },
+
+    /// Locally encrypt a private working directory and submit it to /private/seal
+    Seal {
+        /// Target workspace identifier
+        #[arg(
+            long = "workspace",
+            visible_alias = "group",
+            alias = "workspace-id",
+            alias = "group-id"
+        )]
+        workspace: String,
+
+        /// Active private session identifier
+        #[arg(long)]
+        session_id: String,
+
+        /// Absolute private working directory to seal
+        #[arg(long = "work-dir")]
+        work_dir: String,
+
+        /// Optional strictly monotonic seal sequence number (defaults to latest + 1)
+        #[arg(long)]
+        seal_seq: Option<u64>,
+    },
+
+    /// Optionally seal, wipe locally, and revert a workspace to PublicActive (Admin Key only)
+    Revert {
+        /// Target workspace identifier
+        #[arg(
+            long = "workspace",
+            visible_alias = "group",
+            alias = "workspace-id",
+            alias = "group-id"
+        )]
+        workspace: String,
+
+        /// Active private session identifier
+        #[arg(long)]
+        session_id: String,
+
+        /// Optional absolute private working directory to seal and wipe before reverting
+        #[arg(long = "work-dir")]
+        work_dir: Option<String>,
+
+        /// Skip sealing before reverting (or wiping when --local-wipe is set)
+        #[arg(long)]
+        no_seal: bool,
+
+        /// Perform local directory wipe after /private/seal and registry validation (remote deployments only)
+        #[arg(long = "local-wipe", requires = "work_dir")]
+        local_wipe: bool,
+    },
+
+    /// Verify and sweep a private working directory (Admin Key only)
+    Sweep {
+        /// Target workspace identifier
+        #[arg(
+            long = "workspace",
+            visible_alias = "group",
+            alias = "workspace-id",
+            alias = "group-id"
+        )]
+        workspace: String,
+
+        /// Optional absolute private working directory to sweep and verify empty
+        #[arg(long = "work-dir")]
+        work_dir: Option<String>,
+
+        /// Perform local directory wipe after registry and status validation (remote deployments only)
+        #[arg(long = "local-wipe", requires = "work_dir")]
+        local_wipe: bool,
+    },
+
+    /// Close a private session and zeroize its in-memory session key (Admin Key only)
+    Close {
+        /// Target workspace identifier
+        #[arg(
+            long = "workspace",
+            visible_alias = "group",
+            alias = "workspace-id",
+            alias = "group-id"
+        )]
+        workspace: String,
+
+        /// Session identifier to close
+        #[arg(long)]
+        session_id: String,
+
+        /// Force-wipe any server-bound volume before closing
+        #[arg(long)]
+        force_wipe: bool,
     },
 }
 
@@ -2065,6 +2248,8 @@ fn run() -> Result<ExitCode> {
                             workspace_roles,
                             endpoints,
                             require_delegation,
+                            plane,
+                            external_egress,
                             expected_generation,
                             author,
                             comment,
@@ -2081,6 +2266,8 @@ fn run() -> Result<ExitCode> {
                                 workspace_roles,
                                 endpoints,
                                 require_delegation,
+                                plane: plane.map(Into::into),
+                                external_egress,
                                 expected_generation,
                                 author,
                                 comment,
@@ -2126,6 +2313,10 @@ fn run() -> Result<ExitCode> {
                             enum_values,
                             max_enum_size,
                             max_bits,
+                            exclusive_private,
+                            private_wipeable,
+                            private_endpoint,
+                            workspaces,
                             expected_generation,
                             author,
                             comment,
@@ -2146,6 +2337,10 @@ fn run() -> Result<ExitCode> {
                                 enum_values,
                                 max_enum_size,
                                 max_bits,
+                                exclusive_private,
+                                private_wipeable,
+                                private_endpoint,
+                                workspaces,
                                 expected_generation,
                                 author,
                                 comment,
@@ -2582,6 +2777,141 @@ fn run() -> Result<ExitCode> {
                 ResourceSubcommand::Delete { group_id } => {
                     let resp = resource_delete(&client, &target, &group_id)?;
                     print!("{}", format_resource_delete(&resp, json)?);
+                }
+            }
+        }
+        Commands::Private(cmd) => {
+            let json = cmd.target.json;
+            match cmd.action {
+                PrivateSubcommand::Status { workspace } => {
+                    let target = GovernanceTarget::resolve_allow_agent_key(
+                        cmd.target.url.as_deref(),
+                        cmd.target.token.as_deref(),
+                        &layout,
+                    )?;
+                    let resp = private_status(&client, &target, &workspace)?;
+                    print!("{}", format_private_status(&resp, json)?);
+                }
+                PrivateSubcommand::Enter {
+                    workspace,
+                    session_id,
+                    work_dir,
+                    suspend_timeout_ms,
+                    strict,
+                } => {
+                    let target = GovernanceTarget::resolve(
+                        cmd.target.url.as_deref(),
+                        cmd.target.token.as_deref(),
+                        &layout,
+                    )?;
+                    let resp = private_enter(
+                        &client,
+                        &target,
+                        &PrivateEnterOptions {
+                            workspace_id: workspace,
+                            session_id,
+                            work_dir: work_dir.clone(),
+                            suspend_timeout_ms,
+                            strict,
+                            max_sealed_bytes: None,
+                        },
+                    )?;
+                    print!(
+                        "{}",
+                        format_private_enter(&resp, work_dir.as_deref(), json)?
+                    );
+                }
+                PrivateSubcommand::Seal {
+                    workspace,
+                    session_id,
+                    work_dir,
+                    seal_seq,
+                } => {
+                    let target = GovernanceTarget::resolve_allow_agent_key(
+                        cmd.target.url.as_deref(),
+                        cmd.target.token.as_deref(),
+                        &layout,
+                    )?;
+                    let resp = private_seal(
+                        &client,
+                        &target,
+                        &PrivateSealOptions {
+                            workspace_id: workspace,
+                            session_id,
+                            work_dir,
+                            seal_seq,
+                            max_sealed_bytes: None,
+                        },
+                    )?;
+                    print!("{}", format_private_seal(&resp, json)?);
+                }
+                PrivateSubcommand::Revert {
+                    workspace,
+                    session_id,
+                    work_dir,
+                    no_seal,
+                    local_wipe,
+                } => {
+                    let target = GovernanceTarget::resolve(
+                        cmd.target.url.as_deref(),
+                        cmd.target.token.as_deref(),
+                        &layout,
+                    )?;
+                    let resp = private_revert(
+                        &client,
+                        &target,
+                        &PrivateRevertOptions {
+                            workspace_id: workspace,
+                            session_id,
+                            work_dir,
+                            no_seal,
+                            local_wipe,
+                            max_sealed_bytes: None,
+                        },
+                    )?;
+                    print!("{}", format_private_revert(&resp, "Reverted", json)?);
+                }
+                PrivateSubcommand::Sweep {
+                    workspace,
+                    work_dir,
+                    local_wipe,
+                } => {
+                    let target = GovernanceTarget::resolve(
+                        cmd.target.url.as_deref(),
+                        cmd.target.token.as_deref(),
+                        &layout,
+                    )?;
+                    let resp = private_sweep(
+                        &client,
+                        &target,
+                        &PrivateSweepOptions {
+                            workspace_id: workspace,
+                            work_dir,
+                            local_wipe,
+                        },
+                    )?;
+                    print!("{}", format_private_revert(&resp, "Swept", json)?);
+                }
+                PrivateSubcommand::Close {
+                    workspace,
+                    session_id,
+                    force_wipe,
+                } => {
+                    let target = GovernanceTarget::resolve(
+                        cmd.target.url.as_deref(),
+                        cmd.target.token.as_deref(),
+                        &layout,
+                    )?;
+                    let resp = private_close(
+                        &client,
+                        &target,
+                        &PrivateCloseOptions {
+                            workspace_id: workspace,
+                            session_id,
+                            force_wipe,
+                        },
+                    )?;
+                    print!("{}", format_private_close(&resp, json)?);
                 }
             }
         }
@@ -3373,6 +3703,253 @@ mod tests {
                 "starter-dev",
                 "--no-keys",
                 "--issue-keys"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_registry_private_plane_flags_and_private_subcommands() {
+        let agent_cli = Cli::try_parse_from([
+            "grimsel",
+            "registry",
+            "agent",
+            "set",
+            "priv-analyst-1",
+            "--workspace-role",
+            "fin-strict=private-risk-analyst",
+            "--plane",
+            "private",
+            "--external-egress",
+            "false",
+        ])
+        .expect("registry agent set private flags should parse");
+        match agent_cli.command {
+            Commands::Registry(cmd) => match cmd.action {
+                RegistrySubcommand::Agent(a) => match a.action {
+                    RegistryAgentSubcommand::Set(args) => {
+                        assert_eq!(args.plane, Some(CliAgentPlane::Private));
+                        assert_eq!(args.external_egress, Some(false));
+                    }
+                    other => panic!("unexpected agent action: {other:?}"),
+                },
+                other => panic!("unexpected registry action: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let res_cli = Cli::try_parse_from([
+            "grimsel",
+            "registry",
+            "resource",
+            "set",
+            "private-vol",
+            "--match",
+            "fs:/srv/work/priv/**",
+            "--tag",
+            "res:priv-vol",
+            "--exclusive-private",
+            "--private-wipeable",
+            "--workspace",
+            "fin-strict",
+            "--workspace",
+            "risk-lab",
+        ])
+        .expect("registry resource set private flags should parse");
+        match res_cli.command {
+            Commands::Registry(cmd) => match cmd.action {
+                RegistrySubcommand::Resource(r) => match r.action {
+                    RegistryResourceSubcommand::Set(args) => {
+                        assert!(args.exclusive_private);
+                        assert!(args.private_wipeable);
+                        assert!(!args.private_endpoint);
+                        assert_eq!(args.workspaces, vec!["fin-strict", "risk-lab"]);
+                    }
+                    other => panic!("unexpected resource action: {other:?}"),
+                },
+                other => panic!("unexpected registry action: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let ep_cli = Cli::try_parse_from([
+            "grimsel",
+            "registry",
+            "resource",
+            "set",
+            "airgap-llm",
+            "--match",
+            "http:llm-priv.internal:8443/v1/**",
+            "--private-endpoint",
+            "--workspace",
+            "fin-strict",
+        ])
+        .expect("registry resource set private-endpoint should parse");
+        match ep_cli.command {
+            Commands::Registry(cmd) => match cmd.action {
+                RegistrySubcommand::Resource(r) => match r.action {
+                    RegistryResourceSubcommand::Set(args) => {
+                        assert!(args.private_endpoint);
+                        assert_eq!(args.workspaces, vec!["fin-strict"]);
+                    }
+                    other => panic!("unexpected resource action: {other:?}"),
+                },
+                other => panic!("unexpected registry action: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for argv in [
+            vec![
+                "grimsel",
+                "private",
+                "status",
+                "--workspace",
+                "fin-strict",
+                "--json",
+            ],
+            vec![
+                "grimsel",
+                "private",
+                "enter",
+                "--workspace",
+                "fin-strict",
+                "--session-id",
+                "sess-1",
+                "--work-dir",
+                "/srv/work/priv",
+                "--suspend-timeout-ms",
+                "10000",
+                "--strict",
+                "--json",
+            ],
+            vec![
+                "grimsel",
+                "private",
+                "seal",
+                "--workspace",
+                "fin-strict",
+                "--session-id",
+                "sess-1",
+                "--work-dir",
+                "/srv/work/priv",
+                "--seal-seq",
+                "2",
+                "--json",
+            ],
+            vec![
+                "grimsel",
+                "private",
+                "revert",
+                "--workspace",
+                "fin-strict",
+                "--session-id",
+                "sess-1",
+                "--work-dir",
+                "/srv/work/priv",
+                "--no-seal",
+                "--local-wipe",
+                "--json",
+            ],
+            vec![
+                "grimsel",
+                "private",
+                "sweep",
+                "--workspace",
+                "fin-strict",
+                "--work-dir",
+                "/srv/work/priv",
+                "--local-wipe",
+                "--json",
+            ],
+            vec![
+                "grimsel",
+                "private",
+                "close",
+                "--workspace",
+                "fin-strict",
+                "--session-id",
+                "sess-1",
+                "--force-wipe",
+                "--json",
+            ],
+        ] {
+            Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
+        }
+
+        // Conflicts with --file and invalid plane/missing required flags must fail parsing.
+        assert!(
+            Cli::try_parse_from([
+                "grimsel",
+                "registry",
+                "agent",
+                "set",
+                "a1",
+                "--file",
+                "a.toml",
+                "--plane",
+                "private",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "grimsel",
+                "registry",
+                "agent",
+                "set",
+                "a1",
+                "--plane",
+                "secret",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "grimsel",
+                "registry",
+                "resource",
+                "set",
+                "r1",
+                "--file",
+                "r.toml",
+                "--private-wipeable",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "grimsel",
+                "private",
+                "seal",
+                "--workspace",
+                "fin-strict",
+                "--session-id",
+                "sess-1",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "grimsel",
+                "private",
+                "revert",
+                "--workspace",
+                "fin-strict",
+                "--session-id",
+                "sess-1",
+                "--local-wipe",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "grimsel",
+                "private",
+                "sweep",
+                "--workspace",
+                "fin-strict",
+                "--local-wipe",
             ])
             .is_err()
         );

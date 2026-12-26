@@ -9916,15 +9916,10 @@ async fn e2e_explicit_token_multi_obligation_a2a_and_monotonic_delete_guard() {
         reg.resources.push(ResourceRegistryEntry {
             id: "status-2bit-e2e".to_string(),
             enabled: true,
-            description: String::new(),
             matchers: vec!["channel:status-2bit-e2e".to_string()],
-            tags: Vec::new(),
-            shared: false,
-            write_methods: None,
-            read_methods: None,
-            enum_values: Vec::new(),
             max_enum_size: Some(4),
             max_bits: Some(2.0),
+            ..Default::default()
         });
         let mut deleg = DelegationConfig::with_key("k1", DELEG_KEY_V1.to_vec());
         deleg.risk_threshold = 10;

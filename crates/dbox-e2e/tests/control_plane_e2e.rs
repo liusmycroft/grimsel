@@ -699,6 +699,7 @@ async fn dynamic_token_heartbeat_agents_quarantine_and_revocation_lifecycle() {
             workload: Some("coding-agent".to_string()),
             policy_generation: Some(0),
             labels,
+            ..Default::default()
         })
     })
     .await

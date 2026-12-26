@@ -49,6 +49,8 @@ pub(crate) const META_COMPLETIONS: &str = "dbox.completions.v1";
 pub(crate) const META_MCP_SCHEMAS: &str = "dbox.mcp.schemas.v1";
 /// Durable log metadata key storing per-group scoped allowlist rules.
 pub(crate) const META_SCOPED_SETS: &str = "dbox.scoped_sets.v1";
+/// Durable log metadata key storing non-secret Exclusive Private Plane latch/fence state.
+pub(crate) const META_PRIVATE_PLANE_STATE: &str = "dbox.private_plane.v1";
 
 const DEFAULT_AUDIT_LIMIT: usize = 50;
 const MAX_AUDIT_LIMIT: usize = 500;
@@ -1573,6 +1575,8 @@ pub(crate) struct RecoveredState {
     pub(crate) mcp_schemas: Option<Vec<u8>>,
     /// Persisted per-group scoped allowlist rules read independently of event retention.
     pub(crate) scoped_sets: Option<Vec<u8>>,
+    /// Persisted Exclusive Private Plane non-secret control state read independently of retention.
+    pub(crate) private_plane_state: Option<Vec<u8>>,
 }
 
 fn read_meta_be8(log: &DurableLog, key: &str) -> Result<Option<[u8; 8]>, String> {
@@ -2144,6 +2148,9 @@ pub(crate) fn recover_from_log_at(
     let scoped_sets = log
         .get_meta(META_SCOPED_SETS)
         .map_err(|err| format!("failed to read `{META_SCOPED_SETS}` metadata: {err}"))?;
+    let private_plane_state = log
+        .get_meta(META_PRIVATE_PLANE_STATE)
+        .map_err(|err| format!("failed to read `{META_PRIVATE_PLANE_STATE}` metadata: {err}"))?;
     let mut max_ts_ns = committed_last_ts_ns.unwrap_or(0);
 
     let cutoff = now_ns.saturating_sub(config.retention_ns.max(0));
@@ -2238,6 +2245,7 @@ pub(crate) fn recover_from_log_at(
         completions,
         mcp_schemas,
         scoped_sets,
+        private_plane_state,
     })
 }
 

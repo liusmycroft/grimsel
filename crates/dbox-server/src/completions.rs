@@ -165,18 +165,23 @@ impl FileCompletionStore {
     }
 
     /// Returns the highest persisted `completion_id` (`0` if no completion records exist yet),
-    /// optionally scoped to `workspace_id`.
-    pub(crate) fn latest_completion_id_for_workspace(&self, workspace_id: Option<&str>) -> u64 {
+    /// optionally scoped to `workspace_id` and `enforced_agent`.
+    pub(crate) fn latest_completion_id_for_workspace(
+        &self,
+        workspace_id: Option<&str>,
+        enforced_agent: Option<&str>,
+    ) -> u64 {
         let guard = read_lock(&self.state);
-        match workspace_id {
-            Some(ws) => guard
+        match (workspace_id, enforced_agent) {
+            (None, None) => guard.next_completion_id.saturating_sub(1),
+            (ws, agent) => guard
                 .records
                 .iter()
-                .filter(|r| r.workspace_id == ws)
+                .filter(|r| ws.is_none_or(|w| r.workspace_id == w))
+                .filter(|r| agent.is_none_or(|a| r.producer_id == a))
                 .map(|r| r.completion_id)
                 .max()
                 .unwrap_or(0),
-            None => guard.next_completion_id.saturating_sub(1),
         }
     }
 
@@ -526,6 +531,7 @@ impl FileCompletionStore {
         &self,
         q: &CompletionsQuery,
         enforced_workspace: Option<&str>,
+        enforced_agent: Option<&str>,
     ) -> Result<CompletionsResponse, ApiError> {
         let effective_ws = match (enforced_workspace, q.workspace_id.as_deref()) {
             (Some(bound), Some(requested)) if requested != bound => {
@@ -544,20 +550,22 @@ impl FileCompletionStore {
             .min(MAX_COMPLETIONS_LIMIT);
 
         let guard = read_lock(&self.state);
-        let latest_completion_id = match effective_ws {
-            Some(ws) => guard
+        let latest_completion_id = match (effective_ws, enforced_agent) {
+            (None, None) => guard.next_completion_id.saturating_sub(1),
+            (ws, agent) => guard
                 .records
                 .iter()
-                .filter(|r| r.workspace_id == ws)
+                .filter(|r| ws.is_none_or(|w| r.workspace_id == w))
+                .filter(|r| agent.is_none_or(|a| r.producer_id == a))
                 .map(|r| r.completion_id)
                 .max()
                 .unwrap_or(0),
-            None => guard.next_completion_id.saturating_sub(1),
         };
         let ready_count = guard
             .records
             .iter()
             .filter(|r| effective_ws.is_none_or(|ws| r.workspace_id == ws))
+            .filter(|r| enforced_agent.is_none_or(|a| r.producer_id == a))
             .filter(|r| r.review_status == FileReviewStatus::Ready)
             .count() as u64;
 
@@ -568,6 +576,7 @@ impl FileCompletionStore {
                 .filter(|r| r.updated_seq > since_seq)
                 .filter(|r| q.since_id.is_none_or(|id| r.completion_id > id))
                 .filter(|r| effective_ws.is_none_or(|ws| r.workspace_id == ws))
+                .filter(|r| enforced_agent.is_none_or(|a| r.producer_id == a))
                 .filter(|r| q.status.is_none_or(|st| r.review_status == st))
                 .cloned()
                 .collect();
@@ -580,6 +589,7 @@ impl FileCompletionStore {
                 .iter()
                 .filter(|r| r.completion_id > since_id)
                 .filter(|r| effective_ws.is_none_or(|ws| r.workspace_id == ws))
+                .filter(|r| enforced_agent.is_none_or(|a| r.producer_id == a))
                 .filter(|r| q.status.is_none_or(|st| r.review_status == st))
                 .take(limit)
                 .cloned()
@@ -590,6 +600,7 @@ impl FileCompletionStore {
                 .iter()
                 .rev()
                 .filter(|r| effective_ws.is_none_or(|ws| r.workspace_id == ws))
+                .filter(|r| enforced_agent.is_none_or(|a| r.producer_id == a))
                 .filter(|r| q.status.is_none_or(|st| r.review_status == st))
                 .take(limit)
                 .cloned()
@@ -608,6 +619,7 @@ impl FileCompletionStore {
     pub(crate) fn query_stream_backfill(
         &self,
         workspace_id: Option<&str>,
+        enforced_agent: Option<&str>,
         since_seq: Option<u64>,
         since_id: Option<u64>,
         max_records: usize,
@@ -617,6 +629,7 @@ impl FileCompletionStore {
             .records
             .iter()
             .filter(|r| workspace_id.is_none_or(|ws| r.workspace_id == ws))
+            .filter(|r| enforced_agent.is_none_or(|a| r.producer_id == a))
             .filter(|r| since_seq.is_none_or(|seq| r.updated_seq > seq))
             .filter(|r| since_id.is_none_or(|id| r.completion_id > id))
             .cloned()

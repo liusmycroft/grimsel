@@ -166,14 +166,18 @@ pub(crate) fn normalize_base_url(raw: &str) -> Result<String> {
     Ok(raw.trim_end_matches('/').to_string())
 }
 
-fn require_non_empty_id(kind: &str, id: &str) -> Result<()> {
+pub(crate) fn require_non_empty_id(kind: &str, id: &str) -> Result<()> {
     if id.trim().is_empty() {
         return Err(CliError::Validation(format!("{kind} cannot be empty")));
     }
     Ok(())
 }
 
-fn build_endpoint_url(base_url: &str, segments: &[&str], query: &[(&str, &str)]) -> Result<String> {
+pub(crate) fn build_endpoint_url(
+    base_url: &str,
+    segments: &[&str],
+    query: &[(&str, &str)],
+) -> Result<String> {
     let mut url = Url::parse(base_url)
         .map_err(|err| CliError::Validation(format!("invalid PDP URL '{base_url}': {err}")))?;
     {
@@ -197,7 +201,8 @@ fn build_endpoint_url(base_url: &str, segments: &[&str], query: &[(&str, &str)])
 // ---------------------------------------------------------------------------
 
 pub use dbox_proto::{
-    AgentRegistryEntry, AgentRoleBinding, AgentRolesResponse, ApiError, ApplyBundlePolicyDocument,
+    AgentPlane, AgentRegistryEntry, AgentRoleBinding, AgentRolesResponse, ApiError,
+    ApplyBundlePolicyDocument,
     ApplyBundleRequest, ApplyBundleResponse, BundleApplyMode, CompletionsResponse,
     CreateKeyRequest, CreateKeyResponse, DecisionKind, DeclassifyRequest, DeclassifyResponse,
     DeletePolicyDocumentResponse, DeleteRegistryItemResponse, DeleteResourceGroupResponse,
@@ -235,6 +240,22 @@ impl From<CliPolicyLayer> for PolicyLayer {
             CliPolicyLayer::Role => PolicyLayer::Role,
             CliPolicyLayer::Workspace => PolicyLayer::Workspace,
             CliPolicyLayer::Resource => PolicyLayer::Resource,
+        }
+    }
+}
+
+/// Clap-compatible wrapper for [`AgentPlane`] CLI flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliAgentPlane {
+    Public,
+    Private,
+}
+
+impl From<CliAgentPlane> for AgentPlane {
+    fn from(value: CliAgentPlane) -> Self {
+        match value {
+            CliAgentPlane::Public => AgentPlane::Public,
+            CliAgentPlane::Private => AgentPlane::Private,
         }
     }
 }
@@ -402,6 +423,8 @@ pub struct RegistryAgentSetOptions {
     pub workspace_roles: Vec<String>,
     pub endpoints: Vec<String>,
     pub require_delegation: bool,
+    pub plane: Option<AgentPlane>,
+    pub external_egress: Option<bool>,
     pub expected_generation: Option<u64>,
     pub author: Option<String>,
     pub comment: Option<String>,
@@ -421,6 +444,10 @@ pub struct RegistryResourceSetOptions {
     pub enum_values: Vec<String>,
     pub max_enum_size: Option<u32>,
     pub max_bits: Option<f64>,
+    pub exclusive_private: bool,
+    pub private_wipeable: bool,
+    pub private_endpoint: bool,
+    pub workspaces: Vec<String>,
     pub expected_generation: Option<u64>,
     pub author: Option<String>,
     pub comment: Option<String>,
@@ -541,16 +568,19 @@ pub struct CompletionPatchStatusOptions {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AuthHintKind {
+pub(crate) enum AuthHintKind {
     AdminOnly,
     AdminOrAgent,
 }
 
-fn decode_response<T: for<'de> Deserialize<'de>>(resp: HttpResponse, has_token: bool) -> Result<T> {
+pub(crate) fn decode_response<T: for<'de> Deserialize<'de>>(
+    resp: HttpResponse,
+    has_token: bool,
+) -> Result<T> {
     decode_response_with_hint(resp, has_token, AuthHintKind::AdminOnly)
 }
 
-fn decode_response_with_hint<T: for<'de> Deserialize<'de>>(
+pub(crate) fn decode_response_with_hint<T: for<'de> Deserialize<'de>>(
     resp: HttpResponse,
     has_token: bool,
     hint: AuthHintKind,
@@ -1237,6 +1267,7 @@ pub fn registry_agent_set(
             1 => Some(EndpointSpec::Single(opts.endpoints[0].clone())),
             _ => Some(EndpointSpec::Multiple(opts.endpoints.clone())),
         };
+        #[allow(clippy::needless_update)]
         AgentRegistryEntry {
             id: opts.agent_id.clone(),
             description: opts.description.clone().unwrap_or_default(),
@@ -1245,6 +1276,9 @@ pub fn registry_agent_set(
             workspaces,
             endpoint,
             require_delegation: opts.require_delegation,
+            plane: opts.plane,
+            external_egress: opts.external_egress,
+            ..Default::default()
         }
     };
     agent.id = opts.agent_id.clone();
@@ -1339,6 +1373,12 @@ pub fn registry_resource_set(
                 "specify at least one --match <pattern>, or pass --file <path>".into(),
             ));
         }
+        let (workspace, workspaces) = match opts.workspaces.len() {
+            0 => (None, Vec::new()),
+            1 => (Some(opts.workspaces[0].clone()), Vec::new()),
+            _ => (None, opts.workspaces.clone()),
+        };
+        #[allow(clippy::needless_update)]
         ResourceRegistryEntry {
             id: opts.resource_id.clone(),
             enabled: !opts.disabled,
@@ -1351,6 +1391,12 @@ pub fn registry_resource_set(
             enum_values: opts.enum_values.clone(),
             max_enum_size: opts.max_enum_size,
             max_bits: opts.max_bits,
+            exclusive_private: opts.exclusive_private,
+            private_wipeable: opts.private_wipeable,
+            private_endpoint: opts.private_endpoint,
+            workspace,
+            workspaces,
+            ..Default::default()
         }
     };
     resource.id = opts.resource_id.clone();
@@ -1735,13 +1781,13 @@ pub fn operation_trace(
 // Output formatting
 // ---------------------------------------------------------------------------
 
-fn format_json<T: Serialize>(value: &T) -> Result<String> {
+pub(crate) fn format_json<T: Serialize>(value: &T) -> Result<String> {
     let mut s = serde_json::to_string_pretty(value)?;
     s.push('\n');
     Ok(s)
 }
 
-fn short_hash(hash: &str) -> String {
+pub(crate) fn short_hash(hash: &str) -> String {
     hash.chars().take(12).collect()
 }
 
@@ -2275,6 +2321,16 @@ pub fn format_registry_agents(agents: &[AgentRegistryEntry], json: bool) -> Resu
         if agent.require_delegation {
             out.push_str("  require_delegation=true");
         }
+        if let Some(plane) = agent.plane {
+            let plane_str = match plane {
+                AgentPlane::Public => "public",
+                AgentPlane::Private => "private",
+            };
+            out.push_str(&format!("  plane={plane_str}"));
+        }
+        if let Some(egress) = agent.external_egress {
+            out.push_str(&format!("  external_egress={egress}"));
+        }
         out.push('\n');
     }
     Ok(out)
@@ -2303,6 +2359,21 @@ pub fn format_registry_resources(
         ));
         if res.shared {
             out.push_str("  shared=true");
+        }
+        if res.exclusive_private {
+            out.push_str("  exclusive_private=true");
+        }
+        if res.private_wipeable {
+            out.push_str("  private_wipeable=true");
+        }
+        if res.private_endpoint {
+            out.push_str("  private_endpoint=true");
+        }
+        if let Some(ref ws) = res.workspace {
+            out.push_str(&format!("  workspace={ws}"));
+        }
+        if !res.workspaces.is_empty() {
+            out.push_str(&format!("  workspaces=[{}]", res.workspaces.join(",")));
         }
         if let Some(bits) = res.max_bits {
             out.push_str(&format!("  max_bits={bits}"));
@@ -4840,5 +4911,157 @@ url_path_pattern = "/v1/**"
             cas_err.to_string().contains("POLICY_GENERATION_CONFLICT"),
             "{cas_err}"
         );
+    }
+
+    #[test]
+    fn registry_agent_and_resource_set_support_private_plane_fields() {
+        let client = MockGovernanceClient::default();
+        let target = test_target();
+
+        // 1. Agent with plane = private & external_egress = false
+        client.on(
+            "PUT",
+            "http://127.0.0.1:8080/v1/registry/agents/priv-analyst-1",
+            200,
+            json!({
+                "generation": 2,
+                "model_hash": "1111222233334444",
+                "registry_hash": "aaaabbbbccccdddd",
+                "policy_hash": "9999888877776666",
+                "registry": {
+                    "roles": {},
+                    "agents": [{
+                        "id": "priv-analyst-1",
+                        "workspaces": { "fin-strict": ["private-risk"] },
+                        "plane": "private",
+                        "external_egress": false
+                    }],
+                    "resources": []
+                },
+                "warnings": []
+            }),
+        );
+        let agent_resp = registry_agent_set(
+            &client,
+            &target,
+            &RegistryAgentSetOptions {
+                agent_id: "priv-analyst-1".into(),
+                workspace_roles: vec!["fin-strict=private-risk".into()],
+                plane: Some(AgentPlane::Private),
+                external_egress: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rendered_agents = format_registry_agents(&agent_resp.registry.agents, false).unwrap();
+        assert!(rendered_agents.contains("plane=private"));
+        assert!(rendered_agents.contains("external_egress=false"));
+
+        // 2. Resource with single --workspace maps to `workspace` (not `workspaces`)
+        client.on(
+            "PUT",
+            "http://127.0.0.1:8080/v1/registry/resources/priv-vol",
+            200,
+            json!({
+                "generation": 3,
+                "model_hash": "2222333344445555",
+                "registry_hash": "bbbbccccddddeeee",
+                "policy_hash": "9999888877776666",
+                "registry": {
+                    "roles": {},
+                    "agents": [],
+                    "resources": [{
+                        "id": "priv-vol",
+                        "enabled": true,
+                        "match": ["fs:/srv/work/priv/**"],
+                        "tags": ["res:priv-vol"],
+                        "exclusive_private": true,
+                        "private_wipeable": true,
+                        "workspace": "fin-strict"
+                    }]
+                },
+                "warnings": []
+            }),
+        );
+        let vol_resp = registry_resource_set(
+            &client,
+            &target,
+            &RegistryResourceSetOptions {
+                resource_id: "priv-vol".into(),
+                matchers: vec!["fs:/srv/work/priv/**".into()],
+                tags: vec!["res:priv-vol".into()],
+                exclusive_private: true,
+                private_wipeable: true,
+                workspaces: vec!["fin-strict".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rendered_res = format_registry_resources(&vol_resp.registry.resources, false).unwrap();
+        assert!(rendered_res.contains("exclusive_private=true"));
+        assert!(rendered_res.contains("private_wipeable=true"));
+        assert!(rendered_res.contains("workspace=fin-strict"));
+
+        // 3. Resource with multiple --workspace flags + private_endpoint maps to `workspaces`
+        client.on(
+            "PUT",
+            "http://127.0.0.1:8080/v1/registry/resources/priv-llm",
+            200,
+            json!({
+                "generation": 4,
+                "model_hash": "3333444455556666",
+                "registry_hash": "ccccddddeeeeffff",
+                "policy_hash": "9999888877776666",
+                "registry": {
+                    "roles": {},
+                    "agents": [],
+                    "resources": [{
+                        "id": "priv-llm",
+                        "enabled": true,
+                        "match": ["http:llm-priv.internal:8443/v1/**"],
+                        "tags": ["res:priv-llm"],
+                        "private_endpoint": true,
+                        "workspaces": ["fin-strict", "risk-lab"]
+                    }]
+                },
+                "warnings": []
+            }),
+        );
+        let ep_resp = registry_resource_set(
+            &client,
+            &target,
+            &RegistryResourceSetOptions {
+                resource_id: "priv-llm".into(),
+                matchers: vec!["http:llm-priv.internal:8443/v1/**".into()],
+                tags: vec!["res:priv-llm".into()],
+                private_endpoint: true,
+                workspaces: vec!["fin-strict".into(), "risk-lab".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rendered_ep = format_registry_resources(&ep_resp.registry.resources, false).unwrap();
+        assert!(rendered_ep.contains("private_endpoint=true"));
+        assert!(rendered_ep.contains("workspaces=[fin-strict,risk-lab]"));
+
+        // Verify exact serialized request payloads sent over the wire (flattened DTOs).
+        let calls = client.calls();
+        assert_eq!(calls.len(), 3);
+        let agent_json = calls[0].body.as_ref().unwrap();
+        assert_eq!(agent_json["plane"], "private");
+        assert_eq!(agent_json["external_egress"], false);
+
+        let vol_json = calls[1].body.as_ref().unwrap();
+        assert_eq!(vol_json["exclusive_private"], true);
+        assert_eq!(vol_json["private_wipeable"], true);
+        assert!(vol_json.get("private_endpoint").is_none());
+        assert_eq!(vol_json["workspace"], "fin-strict");
+        assert!(vol_json.get("workspaces").is_none());
+
+        let ep_json = calls[2].body.as_ref().unwrap();
+        assert_eq!(ep_json["private_endpoint"], true);
+        assert!(ep_json.get("exclusive_private").is_none());
+        assert!(ep_json.get("workspace").is_none());
+        assert_eq!(ep_json["workspaces"], json!(["fin-strict", "risk-lab"]));
     }
 }

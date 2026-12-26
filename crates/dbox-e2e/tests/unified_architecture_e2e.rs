@@ -1878,6 +1878,7 @@ workspaces = { "ws-a" = ["coder"], "ws-b" = ["reviewer"] }
                     workload: Some(ws.to_string()),
                     policy_generation: Some(0),
                     labels: BTreeMap::new(),
+                    ..Default::default()
                 })
                 .unwrap(),
             ),

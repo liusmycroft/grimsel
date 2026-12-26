@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dbox_proto::{
-    ApiError, CreateKeyRequest, CreateKeyResponse, CreateTokenRequest, CreateTokenResponse,
-    DEFAULT_GROUP_ID, HeartbeatRequest, HeartbeatResponse, KeyInfo, ListKeysResponse,
-    ListTokensResponse, NodeIdentity, PolicyHistoryResponse, PolicyHistorySummary,
-    PolicyHistoryVersionResponse, RegistryConfig, RevokeKeyResponse, RevokeTokenResponse,
-    TokenInfo, error_code, random_nonce_hex, sha256_hex,
+    AgentExecutionState, ApiError, CreateKeyRequest, CreateKeyResponse, CreateTokenRequest,
+    CreateTokenResponse, DEFAULT_GROUP_ID, HeartbeatRequest, HeartbeatResponse, KeyInfo,
+    ListKeysResponse, ListTokensResponse, NodeIdentity, PolicyHistoryResponse,
+    PolicyHistorySummary, PolicyHistoryVersionResponse, RegistryConfig, RevokeKeyResponse,
+    RevokeTokenResponse, TokenInfo, error_code, random_nonce_hex, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,7 +56,7 @@ fn normalize_workspace_id(raw: &str) -> Result<String, ApiError> {
 // Multi-Workspace Agent Asset Registry & Heartbeat
 // ---------------------------------------------------------------------------
 
-/// Runtime metadata tracked for a single `(agent_id, workspace_id)` membership.
+/// Runtime metadata aggregated per `(agent_id, workspace_id)` membership for `/v1/agents`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentRecord {
     pub(crate) agent_id: String,
@@ -71,24 +71,82 @@ pub(crate) struct AgentRecord {
     pub(crate) first_seen_ns: i64,
     pub(crate) last_seen_ns: i64,
     pub(crate) policy_generation: u64,
+    pub(crate) execution_state: Option<AgentExecutionState>,
+    pub(crate) force_offline: bool,
 }
 
-/// In-memory multi-workspace registry keyed by `(agent_id, workspace_id)` so the same agent
-/// operating across multiple workspaces never overwrites its sibling workspace membership.
+/// Active heartbeat-registered instance keyed by `(agent_id, workspace_id, instance_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeartbeatInstanceRecord {
+    pub(crate) agent_id: String,
+    pub(crate) group_id: String,
+    pub(crate) instance_id: String,
+    pub(crate) mode: String,
+    pub(crate) host: Option<String>,
+    pub(crate) pid: Option<u32>,
+    pub(crate) conversation_id: Option<String>,
+    pub(crate) workload: Option<String>,
+    pub(crate) labels: BTreeMap<String, String>,
+    pub(crate) first_seen_ns: i64,
+    pub(crate) last_seen_ns: i64,
+    pub(crate) policy_generation: u64,
+    pub(crate) execution_state: Option<AgentExecutionState>,
+    pub(crate) acked_fence_seq: Option<u64>,
+}
+
+/// Passive observation metadata updated solely by `/v1/decide`, `/v1/record`, or terminal cleanup.
+/// Never participates in active heartbeat suspend/revert barriers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PassiveObservationRecord {
+    pub(crate) agent_id: String,
+    pub(crate) group_id: String,
+    pub(crate) first_seen_ns: i64,
+    pub(crate) last_seen_ns: i64,
+    pub(crate) policy_generation: u64,
+    pub(crate) last_execution_state: Option<AgentExecutionState>,
+    pub(crate) terminated_only: bool,
+}
+
+/// Return value emitted by [`AgentRegistry::record_heartbeat`] strictly after releasing its lock.
+#[derive(Debug, Clone)]
+pub(crate) struct HeartbeatRecordOutcome {
+    pub(crate) response: HeartbeatResponse,
+    pub(crate) agent_id: String,
+    pub(crate) workspace_id: String,
+    pub(crate) instance_id: String,
+    pub(crate) execution_state: Option<AgentExecutionState>,
+    pub(crate) acked_fence_seq: Option<u64>,
+    pub(crate) server_ts_ns: i64,
+}
+
+#[derive(Default)]
+struct AgentRegistryInner {
+    heartbeat_instances: HashMap<(String, String, String), HeartbeatInstanceRecord>,
+    passive_observations: HashMap<(String, String), PassiveObservationRecord>,
+}
+
+/// In-memory multi-workspace registry physically separating active heartbeat instances
+/// (`(agent_id, workspace_id, instance_id)`) from passive traffic observations
+/// (`(agent_id, workspace_id)`).
 #[derive(Default)]
 pub(crate) struct AgentRegistry {
-    agents: RwLock<HashMap<(String, String), AgentRecord>>,
+    agents: RwLock<AgentRegistryInner>,
 }
 
 impl AgentRegistry {
     /// Records an explicit node heartbeat from `POST /v1/agents/heartbeat`.
+    ///
+    /// Releases the `agents` write lock before returning so callers can invoke
+    /// `PrivatePlaneManager` without violating the global acyclic lock order.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_heartbeat(
         &self,
         req: HeartbeatRequest,
         bound: Option<&NodeIdentity>,
         server_ts_ns: i64,
         current_generation: u64,
-    ) -> Result<HeartbeatResponse, ApiError> {
+        require_grimsel_box: bool,
+    ) -> Result<HeartbeatRecordOutcome, ApiError> {
         let agent_id = validate_non_empty_id(&req.agent_id, "agent_id")?;
         let workspace_id = normalize_workspace_id(&req.group_id)?;
         if let Some(expected) = bound
@@ -104,68 +162,143 @@ impl AgentRegistry {
         }
 
         let mode_trimmed = req.mode.trim().to_string();
-        let instance_id = req
+        let raw_instance_id = req
             .instance_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+
+        if require_grimsel_box && (mode_trimmed != "grimsel-box" || raw_instance_id.is_none()) {
+            return Err(ApiError::new(
+                error_code::RESIDENCY_GATE_BLOCKED,
+                "external agent in governed workspace requires mode \"grimsel-box\" and non-empty instance_id",
+            ));
+        }
+
+        let instance_id =
+            raw_instance_id.unwrap_or_else(|| format!("hb-pid-{}", req.pid.unwrap_or(0)));
         let policy_generation = req.policy_generation.unwrap_or(current_generation);
+        let execution_state = req.execution_state;
+        let acked_fence_seq = req.acked_fence_seq;
 
-        let mut agents = write_lock(&self.agents);
-        agents
-            .entry((agent_id.clone(), workspace_id.clone()))
-            .and_modify(|rec| {
-                if instance_id.is_some() {
-                    rec.instance_id = instance_id.clone();
-                }
-                if !mode_trimmed.is_empty() {
-                    rec.mode = mode_trimmed.clone();
-                }
-                if req.host.is_some() {
-                    rec.host = req.host.clone();
-                }
-                if req.pid.is_some() {
-                    rec.pid = req.pid;
-                }
-                if req.conversation_id.is_some() {
-                    rec.conversation_id = req.conversation_id.clone();
-                }
-                if req.workload.is_some() {
-                    rec.workload = req.workload.clone();
-                }
-                if !req.labels.is_empty() {
-                    rec.labels = req.labels.clone();
-                }
-                rec.last_seen_ns = rec.last_seen_ns.max(server_ts_ns);
-                rec.policy_generation = policy_generation;
-            })
-            .or_insert_with(|| AgentRecord {
-                agent_id,
-                group_id: workspace_id,
-                instance_id,
-                mode: if mode_trimmed.is_empty() {
-                    "unknown".to_string()
-                } else {
-                    mode_trimmed
-                },
-                host: req.host,
-                pid: req.pid,
-                conversation_id: req.conversation_id,
-                workload: req.workload,
-                labels: req.labels,
-                first_seen_ns: server_ts_ns,
-                last_seen_ns: server_ts_ns,
-                policy_generation,
-            });
+        let mut inner = write_lock(&self.agents);
+        if execution_state == Some(AgentExecutionState::Terminated) {
+            inner
+                .heartbeat_instances
+                .remove(&(agent_id.clone(), workspace_id.clone(), instance_id.clone()));
+            let has_other_live_instance = inner
+                .heartbeat_instances
+                .keys()
+                .any(|(a, w, _)| a == &agent_id && w == &workspace_id);
+            inner
+                .passive_observations
+                .entry((agent_id.clone(), workspace_id.clone()))
+                .and_modify(|obs| {
+                    obs.last_seen_ns = obs.last_seen_ns.max(server_ts_ns);
+                    obs.policy_generation = policy_generation;
+                    obs.last_execution_state = Some(AgentExecutionState::Terminated);
+                    obs.terminated_only = !has_other_live_instance;
+                })
+                .or_insert_with(|| PassiveObservationRecord {
+                    agent_id: agent_id.clone(),
+                    group_id: workspace_id.clone(),
+                    first_seen_ns: server_ts_ns,
+                    last_seen_ns: server_ts_ns,
+                    policy_generation,
+                    last_execution_state: Some(AgentExecutionState::Terminated),
+                    terminated_only: !has_other_live_instance,
+                });
+        } else {
+            let mode_effective = if mode_trimmed.is_empty() {
+                "unknown".to_string()
+            } else {
+                mode_trimmed
+            };
+            inner
+                .heartbeat_instances
+                .entry((agent_id.clone(), workspace_id.clone(), instance_id.clone()))
+                .and_modify(|rec| {
+                    rec.mode = mode_effective.clone();
+                    if req.host.is_some() {
+                        rec.host = req.host.clone();
+                    }
+                    if req.pid.is_some() {
+                        rec.pid = req.pid;
+                    }
+                    if req.conversation_id.is_some() {
+                        rec.conversation_id = req.conversation_id.clone();
+                    }
+                    if req.workload.is_some() {
+                        rec.workload = req.workload.clone();
+                    }
+                    if !req.labels.is_empty() {
+                        rec.labels = req.labels.clone();
+                    }
+                    rec.last_seen_ns = rec.last_seen_ns.max(server_ts_ns);
+                    rec.policy_generation = policy_generation;
+                    if execution_state.is_some() {
+                        rec.execution_state = execution_state;
+                    }
+                    if acked_fence_seq.is_some() {
+                        rec.acked_fence_seq = acked_fence_seq;
+                    }
+                })
+                .or_insert_with(|| HeartbeatInstanceRecord {
+                    agent_id: agent_id.clone(),
+                    group_id: workspace_id.clone(),
+                    instance_id: instance_id.clone(),
+                    mode: mode_effective,
+                    host: req.host,
+                    pid: req.pid,
+                    conversation_id: req.conversation_id,
+                    workload: req.workload,
+                    labels: req.labels,
+                    first_seen_ns: server_ts_ns,
+                    last_seen_ns: server_ts_ns,
+                    policy_generation,
+                    execution_state,
+                    acked_fence_seq,
+                });
+            inner
+                .passive_observations
+                .entry((agent_id.clone(), workspace_id.clone()))
+                .and_modify(|obs| {
+                    obs.last_seen_ns = obs.last_seen_ns.max(server_ts_ns);
+                    obs.policy_generation = policy_generation;
+                    obs.terminated_only = false;
+                    if execution_state.is_some() {
+                        obs.last_execution_state = execution_state;
+                    }
+                })
+                .or_insert_with(|| PassiveObservationRecord {
+                    agent_id: agent_id.clone(),
+                    group_id: workspace_id.clone(),
+                    first_seen_ns: server_ts_ns,
+                    last_seen_ns: server_ts_ns,
+                    policy_generation,
+                    last_execution_state: execution_state,
+                    terminated_only: false,
+                });
+        }
+        drop(inner);
 
-        Ok(HeartbeatResponse {
-            ok: true,
+        Ok(HeartbeatRecordOutcome {
+            response: HeartbeatResponse {
+                ok: true,
+                server_ts_ns,
+                current_generation,
+                control: None,
+            },
+            agent_id,
+            workspace_id,
+            instance_id,
+            execution_state,
+            acked_fence_seq,
             server_ts_ns,
-            current_generation,
         })
     }
 
     /// Passively discovers or refreshes an `(agent_id, workspace_id)` membership observed on
-    /// `/v1/decide` or `/v1/record`.
+    /// `/v1/decide` or `/v1/record`. Never inserts into `heartbeat_instances`.
     pub(crate) fn touch_passive(
         &self,
         agent_id: &str,
@@ -173,32 +306,166 @@ impl AgentRegistry {
         ts_ns: i64,
         policy_generation: u64,
     ) {
-        let mut agents = write_lock(&self.agents);
-        agents
+        let mut inner = write_lock(&self.agents);
+        inner
+            .passive_observations
             .entry((agent_id.to_string(), workspace_id.to_string()))
             .and_modify(|rec| {
                 rec.last_seen_ns = rec.last_seen_ns.max(ts_ns);
                 rec.policy_generation = policy_generation;
             })
-            .or_insert_with(|| AgentRecord {
+            .or_insert_with(|| PassiveObservationRecord {
                 agent_id: agent_id.to_string(),
                 group_id: workspace_id.to_string(),
-                instance_id: None,
-                mode: "unknown".to_string(),
+                first_seen_ns: ts_ns,
+                last_seen_ns: ts_ns,
+                policy_generation,
+                last_execution_state: None,
+                terminated_only: false,
+            });
+    }
+
+    /// Restores a previously persisted external `grimsel-box` heartbeat instance after restart
+    /// with unconfirmed execution state and fence sequence.
+    pub(crate) fn seed_recovered_external_instance(
+        &self,
+        agent_id: &str,
+        workspace_id: &str,
+        instance_id: &str,
+        last_seen_ns: i64,
+        policy_generation: u64,
+    ) {
+        let mut inner = write_lock(&self.agents);
+        inner
+            .heartbeat_instances
+            .entry((
+                agent_id.to_string(),
+                workspace_id.to_string(),
+                instance_id.to_string(),
+            ))
+            .or_insert_with(|| HeartbeatInstanceRecord {
+                agent_id: agent_id.to_string(),
+                group_id: workspace_id.to_string(),
+                instance_id: instance_id.to_string(),
+                mode: "grimsel-box".to_string(),
                 host: None,
                 pid: None,
                 conversation_id: None,
                 workload: None,
                 labels: BTreeMap::new(),
-                first_seen_ns: ts_ns,
-                last_seen_ns: ts_ns,
+                first_seen_ns: last_seen_ns,
+                last_seen_ns,
                 policy_generation,
+                execution_state: None,
+                acked_fence_seq: None,
             });
     }
 
-    /// Returns a cloned snapshot of all registered `(agent_id, workspace_id)` records.
+    /// Returns `true` when `(agent_id, workspace_id)` has at least one online `grimsel-box`
+    /// heartbeat instance.
+    pub(crate) fn has_active_grimsel_box_heartbeat(
+        &self,
+        agent_id: &str,
+        workspace_id: &str,
+        now_ns: i64,
+        heartbeat_ttl_ns: i64,
+    ) -> bool {
+        let inner = read_lock(&self.agents);
+        inner.heartbeat_instances.values().any(|rec| {
+            rec.agent_id == agent_id
+                && rec.group_id == workspace_id
+                && rec.mode == "grimsel-box"
+                && Self::is_online(rec.last_seen_ns, now_ns, heartbeat_ttl_ns)
+        })
+    }
+
+    /// Returns all online heartbeat instances belonging to `workspace_id`.
+    pub(crate) fn online_instances_in_workspace(
+        &self,
+        workspace_id: &str,
+        now_ns: i64,
+        heartbeat_ttl_ns: i64,
+    ) -> Vec<HeartbeatInstanceRecord> {
+        let inner = read_lock(&self.agents);
+        inner
+            .heartbeat_instances
+            .values()
+            .filter(|rec| {
+                rec.group_id == workspace_id
+                    && Self::is_online(rec.last_seen_ns, now_ns, heartbeat_ttl_ns)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Returns a cloned aggregated snapshot of all known `(agent_id, workspace_id)` records.
     pub(crate) fn snapshot(&self) -> Vec<AgentRecord> {
-        read_lock(&self.agents).values().cloned().collect()
+        let inner = read_lock(&self.agents);
+        let mut by_key: HashMap<(String, String), AgentRecord> = HashMap::new();
+
+        for obs in inner.passive_observations.values() {
+            by_key.insert(
+                (obs.agent_id.clone(), obs.group_id.clone()),
+                AgentRecord {
+                    agent_id: obs.agent_id.clone(),
+                    group_id: obs.group_id.clone(),
+                    instance_id: None,
+                    mode: "unknown".to_string(),
+                    host: None,
+                    pid: None,
+                    conversation_id: None,
+                    workload: None,
+                    labels: BTreeMap::new(),
+                    first_seen_ns: obs.first_seen_ns,
+                    last_seen_ns: obs.last_seen_ns,
+                    policy_generation: obs.policy_generation,
+                    execution_state: obs.last_execution_state,
+                    force_offline: obs.terminated_only,
+                },
+            );
+        }
+
+        // Overlay active heartbeat instances (preferring the newest instance per agent/workspace).
+        let mut hb_records: Vec<&HeartbeatInstanceRecord> =
+            inner.heartbeat_instances.values().collect();
+        hb_records.sort_by_key(|r| (r.last_seen_ns, &r.instance_id));
+        for hb in hb_records {
+            let key = (hb.agent_id.clone(), hb.group_id.clone());
+            by_key
+                .entry(key)
+                .and_modify(|rec| {
+                    rec.instance_id = Some(hb.instance_id.clone());
+                    rec.mode = hb.mode.clone();
+                    rec.host = hb.host.clone();
+                    rec.pid = hb.pid;
+                    rec.conversation_id = hb.conversation_id.clone();
+                    rec.workload = hb.workload.clone();
+                    rec.labels = hb.labels.clone();
+                    rec.first_seen_ns = rec.first_seen_ns.min(hb.first_seen_ns);
+                    rec.last_seen_ns = rec.last_seen_ns.max(hb.last_seen_ns);
+                    rec.policy_generation = hb.policy_generation;
+                    rec.execution_state = hb.execution_state;
+                    rec.force_offline = false;
+                })
+                .or_insert_with(|| AgentRecord {
+                    agent_id: hb.agent_id.clone(),
+                    group_id: hb.group_id.clone(),
+                    instance_id: Some(hb.instance_id.clone()),
+                    mode: hb.mode.clone(),
+                    host: hb.host.clone(),
+                    pid: hb.pid,
+                    conversation_id: hb.conversation_id.clone(),
+                    workload: hb.workload.clone(),
+                    labels: hb.labels.clone(),
+                    first_seen_ns: hb.first_seen_ns,
+                    last_seen_ns: hb.last_seen_ns,
+                    policy_generation: hb.policy_generation,
+                    execution_state: hb.execution_state,
+                    force_offline: false,
+                });
+        }
+
+        by_key.into_values().collect()
     }
 
     /// Returns whether a record with `last_seen_ns` is online under `heartbeat_ttl_ns`.

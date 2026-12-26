@@ -13,10 +13,13 @@
 //! - [`registry`]: Ultra-minimal two-block `registry.toml` parser, compile-time namespace
 //!   validator, strongly typed [`WorldClassifier`], [`RuntimeControlsConfig`], and legacy
 //!   `--ifc-config` compatibility converter.
+//! - [`sealing`]: `AES-256-GCM` context archive sealing, in-memory key wrapping, zeroizing
+//!   sensitive containers, no-symlink path checks, and hardlink-safe directory wiping.
 
 pub mod delegation;
 pub mod event;
 pub mod registry;
+pub mod sealing;
 pub mod taint;
 pub mod wire;
 
@@ -41,12 +44,23 @@ pub use event::{
     mcp_action_namespace_pattern, reported_path,
 };
 pub use registry::{
-    AgentRegistryEntry, EffectiveResourceSummary, EndpointSpec, EventClassification, ExternalStore,
-    FilesystemSelector, FsMoveClassification, HttpClassification, HttpSelector, LegacyIfcMigration,
-    McpSelector, NetworkSelector, PeerEndpoint, Principal, RegistryConfig, RegistryWarning,
-    ResolvedRoleSet, ResourceClassification, ResourceRegistryEntry, ResourceTags, RoleGraph,
-    RuntimeControlsConfig, StoreOp, TypedChannel, WARN_UNDECLARED_AGENT_ROLE, WorldClassifier,
-    is_wildcard_agent_id, parse_and_validate_resource_tags, parse_legacy_ifc_toml,
+    AgentPlane, AgentRegistryEntry, DEFAULT_MAX_SEALED_CONTEXT_BYTES,
+    DEFAULT_PRIVATE_SUSPEND_TIMEOUT_MS, EffectiveAgentPlane, EffectiveResourceSummary,
+    EndpointSpec, EventClassification, ExclusiveEventMatch, ExternalStore, FilesystemSelector,
+    FsMoveClassification, HttpClassification, HttpSelector, LegacyIfcMigration,
+    MAX_PRIVATE_SUSPEND_TIMEOUT_MS, MIN_PRIVATE_SUSPEND_TIMEOUT_MS, McpSelector, NetworkSelector,
+    PeerEndpoint, Principal, RegistryConfig, RegistryWarning, ResolvedRoleSet,
+    ResourceClassification, ResourceRegistryEntry, ResourceTags, RoleGraph, RuntimeControlsConfig,
+    StoreOp, TypedChannel, WARN_EXCLUSIVE_RESOURCE_WITHOUT_PRIVATE_AGENT,
+    WARN_UNDECLARED_AGENT_ROLE, WorldClassifier, is_wildcard_agent_id,
+    parse_and_validate_resource_tags, parse_legacy_ifc_toml,
+};
+pub use sealing::{
+    PRIVATE_SEAL_BODY_LIMIT_BYTES, SealedArchiveEntry, SealedContextArchiveV1, ServerWrappedSeal,
+    WipeDirectoryReport, ZeroizingKey256, encode_seal_data_aad, encode_seal_wrap_aad,
+    normalize_and_verify_nofollow_dir, restore_sealed_directory_aes256_gcm,
+    seal_directory_aes256_gcm, unwrap_data_key_aes256_gcm, verify_directory_empty,
+    wipe_and_verify_directory, wrap_data_key_aes256_gcm,
 };
 pub use taint::{
     DEFAULT_MAX_OBJECTS, DEFAULT_MAX_TASK_TTL_SECS, DEFAULT_SPREAD_ALERT_THRESHOLD,
@@ -54,37 +68,42 @@ pub use taint::{
     project_label_class, project_label_classes, tag_matches,
 };
 pub use wire::{
-    AdvanceEpochRequest, AdvanceEpochResponse, AgentRestriction, AgentRestrictionSource,
-    AgentRoleBinding, AgentRolesResponse, AgentSummary, AgentsQuery, AgentsResponse, ApiError,
-    ApplyBundlePolicyDocument, ApplyBundleRequest, ApplyBundleResponse, AuditDecisionsQuery,
+    AdvanceEpochRequest, AdvanceEpochResponse, AgentExecutionState, AgentRestriction,
+    AgentRestrictionSource, AgentRoleBinding, AgentRolesResponse, AgentSummary, AgentsQuery,
+    AgentsResponse, ApiError, ApplyBundlePolicyDocument, ApplyBundleRequest, ApplyBundleResponse,
+    AuditDecisionsQuery,
     AuditDecisionsResponse, AuditDelegationInfo, AuditStreamQuery, AuditTaintInfo, BundleApplyMode,
-    CloseTaskRequest, CloseTaskResponse, CompletionsQuery, CompletionsResponse,
-    CompletionsStreamQuery, CreateKeyRequest, CreateKeyResponse, CreateTokenRequest,
-    CreateTokenResponse, DecideRequest, DecideResponse, DecisionAuditRecord, DecisionKind,
-    DeclassifyRequest, DeclassifyResponse, DeleteGroupScopedSetsResponse, DeleteMcpSchemaResponse,
-    DeletePolicyDocumentResponse, DeleteRegistryItemResponse, DeleteResourceGroupResponse,
-    DeleteRoleResponse, DocumentSpan, ERR_FORBIDDEN, ERR_PAYLOAD_TOO_LARGE, ERR_UNAUTHORIZED,
-    ERR_UNSUPPORTED_MEDIA_TYPE, EndorseRequest, EndorseResponse, ErrorBody, EventRecordItem,
-    EventsQuery, EventsResponse, FileCompletionRecord, FileObjectMeta, FileReviewStatus,
-    GetPoliciesResponse, GetRegistryResponse, GroupScopedSetsResponse, GroupSummary,
-    GroupsResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse, IssueApprovalRequest,
-    IssueApprovalResponse, IssueDelegationRequest, IssueDelegationResponse, KeyInfo, LaggedEvent,
-    ListKeysResponse, ListMcpSchemasResponse, ListPolicyDocumentsResponse,
-    ListResourceGroupsResponse, ListRolesResponse, ListTokensResponse, McpSchemaEntry,
-    MetricsResponse, OperationLifecycleState, OperationTraceResponse, PatchCompletionStatusRequest,
-    PolicyBindings, PolicyDocumentDetail, PolicyDocumentSummary, PolicyHistoryResponse,
-    PolicyHistorySummary, PolicyHistoryVersionResponse, PolicyLayer, PolicyReplayDiff,
-    PolicyReplayDiffSample, PolicyRuleInfo, PrincipalTaintSummary, PutGroupScopedSetsRequest,
-    PutMcpSchemaRequest, PutMcpSchemaResponse, PutPoliciesRequest, PutPoliciesResponse,
-    PutPolicyDocumentResponse, PutRegistryRequest, PutRegistryResponse, PutRegistryRoleResponse,
-    QuarantineAgentRequest, QuarantineAgentResponse, RecordRequest, RecordResponse,
-    RegistryDeleteQuery, ReleaseAuditItem, RequestEnvelope, ResetAgentRiskResponse, ResourceGroup,
-    ResourceMatcher, ResourceMatcherKind, RevokeKeyResponse, RevokeTokenResponse, RoleSummary,
-    RollbackPolicyRequest, RollbackPolicyResponse, SchemaResponse, ScopedPair, ScopedSetRule,
-    SetAgentRolesRequest, TaintAlert, TaintStateQuery, TaintStateResponse,
-    TogglePolicyDocumentRequest, TokenInfo, UpdateCompletionStatusRequest,
-    UpsertPolicyDocumentRequest, UpsertRegistryAgentRequest, UpsertRegistryResourceRequest,
-    UpsertRegistryRoleRequest, UpsertResourceGroupRequest, UpsertRoleRequest,
-    ValidatePolicyDocumentRequest, ValidatePolicyRequest, ValidatePolicyResponse,
-    VerificationBundleResponse, error_code,
+    ClosePrivateSessionRequest, ClosePrivateSessionResponse, CloseTaskRequest, CloseTaskResponse,
+    CompletionsQuery, CompletionsResponse, CompletionsStreamQuery, CreateKeyRequest,
+    CreateKeyResponse, CreateTokenRequest, CreateTokenResponse, DecideRequest, DecideResponse,
+    DecisionAuditRecord, DecisionKind, DeclassifyRequest, DeclassifyResponse,
+    DeleteGroupScopedSetsResponse, DeleteMcpSchemaResponse, DeletePolicyDocumentResponse,
+    DeleteRegistryItemResponse, DeleteResourceGroupResponse, DeleteRoleResponse, DocumentSpan,
+    ERR_FORBIDDEN, ERR_PAYLOAD_TOO_LARGE, ERR_UNAUTHORIZED, ERR_UNSUPPORTED_MEDIA_TYPE,
+    EndorseRequest, EndorseResponse, EnterPrivateRequest, EnterPrivateResponse, ErrorBody,
+    EventRecordItem, EventsQuery, EventsResponse, FileCompletionRecord, FileObjectMeta,
+    FileReviewStatus, GetPoliciesResponse, GetRegistryResponse, GroupScopedSetsResponse,
+    GroupSummary, GroupsResponse, HealthResponse, HeartbeatControlDirective, HeartbeatRequest,
+    HeartbeatResponse, IssueApprovalRequest, IssueApprovalResponse, IssueDelegationRequest,
+    IssueDelegationResponse, KeyInfo, LaggedEvent, ListKeysResponse, ListMcpSchemasResponse,
+    ListPolicyDocumentsResponse, ListResourceGroupsResponse, ListRolesResponse, ListTokensResponse,
+    McpSchemaEntry, MetricsResponse, OperationLifecycleState, OperationTraceResponse,
+    PatchCompletionStatusRequest, PolicyBindings, PolicyDocumentDetail, PolicyDocumentSummary,
+    PolicyHistoryResponse, PolicyHistorySummary, PolicyHistoryVersionResponse, PolicyLayer,
+    PolicyReplayDiff, PolicyReplayDiffSample, PolicyRuleInfo, PrincipalTaintSummary,
+    PrivatePlaneStatusResponse, PutGroupScopedSetsRequest, PutMcpSchemaRequest,
+    PutMcpSchemaResponse, PutPoliciesRequest, PutPoliciesResponse, PutPolicyDocumentResponse,
+    PutRegistryRequest, PutRegistryResponse, PutRegistryRoleResponse, QuarantineAgentRequest,
+    QuarantineAgentResponse, RecordRequest, RecordResponse, RegistryDeleteQuery, ReleaseAuditItem,
+    RequestEnvelope, ResetAgentRiskResponse, ResourceGroup, ResourceMatcher, ResourceMatcherKind,
+    RevertPrivateRequest, RevertPrivateResponse, RevokeKeyResponse, RevokeTokenResponse,
+    RoleSummary, RollbackPolicyRequest, RollbackPolicyResponse, SchemaResponse, ScopedPair,
+    ScopedSetRule, SealPrivateContextRequest, SealPrivateContextResponse, SealSubmissionPayload,
+    SetAgentRolesRequest, SweepPrivateVolumeRequest, TaintAlert, TaintStateQuery,
+    TaintStateResponse, TogglePolicyDocumentRequest, TokenInfo, UnwrappedSealPayload,
+    UpdateCompletionStatusRequest, UpsertPolicyDocumentRequest, UpsertRegistryAgentRequest,
+    UpsertRegistryResourceRequest, UpsertRegistryRoleRequest, UpsertResourceGroupRequest,
+    UpsertRoleRequest, ValidatePolicyDocumentRequest, ValidatePolicyRequest,
+    ValidatePolicyResponse, VerificationBundleResponse, WipeAttestation, WorkspacePlaneMode,
+    error_code,
 };

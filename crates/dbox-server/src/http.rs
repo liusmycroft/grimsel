@@ -16,31 +16,35 @@ use axum::{Json, Router};
 use dbox_proto::{
     AdvanceEpochRequest, AdvanceEpochResponse, AgentRegistryEntry, AgentRolesResponse, AgentsQuery,
     AgentsResponse, ApiError, ApplyBundleRequest, ApplyBundleResponse, AuditDecisionsQuery,
-    AuditDecisionsResponse, AuditStreamQuery, CloseTaskRequest, CloseTaskResponse,
-    CompletionsQuery, CompletionsResponse,
-    CompletionsStreamQuery, CreateKeyRequest, CreateKeyResponse, CreateTokenRequest,
-    CreateTokenResponse, DecideRequest, DecideResponse, DecisionKind, DeclassifyRequest,
-    DeclassifyResponse, DeleteGroupScopedSetsResponse, DeleteMcpSchemaResponse,
+    AuditDecisionsResponse, AuditStreamQuery, ClosePrivateSessionRequest,
+    ClosePrivateSessionResponse, CloseTaskRequest, CloseTaskResponse, CompletionsQuery,
+    CompletionsResponse, CompletionsStreamQuery, CreateKeyRequest, CreateKeyResponse,
+    CreateTokenRequest, CreateTokenResponse, DecideRequest, DecideResponse, DecisionKind,
+    DeclassifyRequest, DeclassifyResponse, DeleteGroupScopedSetsResponse, DeleteMcpSchemaResponse,
     DeletePolicyDocumentResponse, DeleteRegistryItemResponse, DeleteResourceGroupResponse,
     DeleteRoleResponse, ERR_FORBIDDEN, ERR_PAYLOAD_TOO_LARGE, ERR_UNAUTHORIZED,
-    ERR_UNSUPPORTED_MEDIA_TYPE, EndorseRequest, EndorseResponse, EventsQuery, EventsResponse,
-    FileCompletionRecord, GetPoliciesResponse, GetRegistryResponse, GroupScopedSetsResponse,
-    GroupsResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse, IssueApprovalRequest,
+    ERR_UNSUPPORTED_MEDIA_TYPE, EffectiveAgentPlane, EndorseRequest, EndorseResponse,
+    EnterPrivateRequest, EnterPrivateResponse, EventsQuery, EventsResponse, FileCompletionRecord,
+    GetPoliciesResponse, GetRegistryResponse, GroupScopedSetsResponse, GroupsResponse,
+    HealthResponse, HeartbeatRequest, HeartbeatResponse, IssueApprovalRequest,
     IssueApprovalResponse, IssueDelegationRequest, IssueDelegationResponse, LaggedEvent,
     ListKeysResponse, ListMcpSchemasResponse, ListPolicyDocumentsResponse,
     ListResourceGroupsResponse, ListRolesResponse, ListTokensResponse, MetricsResponse,
-    NodeIdentity, OperationTraceResponse, PatchCompletionStatusRequest, PolicyDocumentDetail,
-    PolicyHistoryResponse, PolicyHistoryVersionResponse, PutGroupScopedSetsRequest,
+    NodeIdentity, OperationTraceResponse, PRIVATE_SEAL_BODY_LIMIT_BYTES,
+    PatchCompletionStatusRequest, PolicyDocumentDetail, PolicyHistoryResponse,
+    PolicyHistoryVersionResponse, PrivatePlaneStatusResponse, PutGroupScopedSetsRequest,
     PutMcpSchemaRequest, PutMcpSchemaResponse, PutPoliciesRequest, PutPoliciesResponse,
     PutPolicyDocumentResponse, PutRegistryRequest, PutRegistryResponse, PutRegistryRoleResponse,
     QuarantineAgentRequest, QuarantineAgentResponse, RecordRequest, RecordResponse,
     RegistryDeleteQuery, ResetAgentRiskResponse, ResourceGroup, ResourceRegistryEntry,
-    RevokeKeyResponse, RevokeTokenResponse, RoleSummary, RollbackPolicyRequest,
-    RollbackPolicyResponse, SchemaResponse, SetAgentRolesRequest, TaintStateQuery,
-    TaintStateResponse, TogglePolicyDocumentRequest, UpsertPolicyDocumentRequest,
-    UpsertRegistryAgentRequest, UpsertRegistryResourceRequest, UpsertRegistryRoleRequest,
-    UpsertResourceGroupRequest, UpsertRoleRequest, ValidatePolicyDocumentRequest,
-    ValidatePolicyRequest, ValidatePolicyResponse, VerificationBundleResponse, error_code,
+    RevertPrivateRequest, RevertPrivateResponse, RevokeKeyResponse, RevokeTokenResponse,
+    RoleSummary, RollbackPolicyRequest, RollbackPolicyResponse, SchemaResponse,
+    SealPrivateContextRequest, SealPrivateContextResponse, SetAgentRolesRequest,
+    SweepPrivateVolumeRequest, TaintStateQuery, TaintStateResponse, TogglePolicyDocumentRequest,
+    UpsertPolicyDocumentRequest, UpsertRegistryAgentRequest, UpsertRegistryResourceRequest,
+    UpsertRegistryRoleRequest, UpsertResourceGroupRequest, UpsertRoleRequest,
+    ValidatePolicyDocumentRequest, ValidatePolicyRequest, ValidatePolicyResponse,
+    VerificationBundleResponse, error_code,
 };
 use futures_util::stream::{self, Stream};
 use tokio::sync::broadcast;
@@ -569,6 +573,32 @@ pub fn build_router_with_options(
             post(endorse_handler).layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
         )
         .route("/v1/taint/state", get(taint_state_handler))
+        .route(
+            "/v1/workspaces/{workspace_id}/private/status",
+            get(private_status_handler).layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/private/enter",
+            post(private_enter_handler).layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/private/seal",
+            post(private_seal_handler)
+                .layer(DefaultBodyLimit::max(PRIVATE_SEAL_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/private/revert",
+            post(private_revert_handler)
+                .layer(DefaultBodyLimit::max(PRIVATE_SEAL_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/private/sweep",
+            post(private_sweep_handler).layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/private/close",
+            post(private_close_handler).layer(DefaultBodyLimit::max(EVENT_BODY_LIMIT)),
+        )
         .with_state(state);
 
     if let Some(cors) = build_cors_layer(&options.cors_allow_origins) {
@@ -1089,6 +1119,38 @@ async fn record_handler(
     Ok(Json(resp))
 }
 
+/// Enforces the residency gate for non-private scoped callers in governed workspaces.
+/// Returns `Ok(Some(bound))` when the caller must be self-restricted to its own agent records.
+fn enforce_public_scoped_gate(
+    service: &PdpService,
+    caller: &CallerIdentity,
+) -> Result<Option<NodeIdentity>, HttpError> {
+    let CallerIdentity::Scoped {
+        identity: bound, ..
+    } = caller
+    else {
+        return Ok(None);
+    };
+    if !service.is_governed_workspace(&bound.group_id) {
+        return Ok(None);
+    }
+    if service.resolve_agent_plane(&bound.agent_id, &bound.group_id)
+        == EffectiveAgentPlane::Private
+    {
+        return Ok(None);
+    }
+    if service.workspace_is_non_public_or_latched(&bound.group_id) {
+        return Err(HttpError(ApiError::new(
+            error_code::RESIDENCY_GATE_BLOCKED,
+            format!(
+                "workspace `{}` is not in PublicActive; NodeAuth access blocked",
+                bound.group_id
+            ),
+        )));
+    }
+    Ok(Some(bound.clone()))
+}
+
 async fn events_handler(
     NodeAuth(caller): NodeAuth,
     State(state): State<AppState>,
@@ -1100,6 +1162,7 @@ async fn events_handler(
             format!("invalid events query: {err}"),
         ))
     })?;
+    let public_scoped = enforce_public_scoped_gate(&state.service, &caller)?;
     if let CallerIdentity::Scoped {
         identity: bound, ..
     } = caller
@@ -1114,9 +1177,28 @@ async fn events_handler(
                 ),
             )));
         }
+        if let Some(ref pub_bound) = public_scoped {
+            let req_agent = q.agent_id.get_or_insert_with(|| pub_bound.agent_id.clone());
+            if *req_agent != pub_bound.agent_id {
+                return Err(HttpError(ApiError::new(
+                    ERR_FORBIDDEN,
+                    format!(
+                        "public Agent Key for `{}` cannot query events for agent `{req_agent}`",
+                        pub_bound.agent_id
+                    ),
+                )));
+            }
+        }
     }
     let service = Arc::clone(&state.service);
-    let resp = run_blocking(move || service.query_events(q)).await?;
+    let resp = run_blocking(move || {
+        let mut r = service.query_events(q)?;
+        if public_scoped.is_some() {
+            r.events.retain(|ev| !service.event_item_touches_exclusive(ev));
+        }
+        Ok(r)
+    })
+    .await?;
     Ok(Json(resp))
 }
 
@@ -1131,6 +1213,7 @@ async fn audit_decisions_handler(
             format!("invalid audit decisions query: {err}"),
         ))
     })?;
+    let public_scoped = enforce_public_scoped_gate(&state.service, &caller)?;
     if let CallerIdentity::Scoped {
         identity: bound, ..
     } = caller
@@ -1145,9 +1228,29 @@ async fn audit_decisions_handler(
                 ),
             )));
         }
+        if let Some(ref pub_bound) = public_scoped {
+            let req_agent = q.agent_id.get_or_insert_with(|| pub_bound.agent_id.clone());
+            if *req_agent != pub_bound.agent_id {
+                return Err(HttpError(ApiError::new(
+                    ERR_FORBIDDEN,
+                    format!(
+                        "public Agent Key for `{}` cannot query audit decisions for agent `{req_agent}`",
+                        pub_bound.agent_id
+                    ),
+                )));
+            }
+        }
     }
     let service = Arc::clone(&state.service);
-    let resp = run_blocking(move || service.query_audit_decisions(q)).await?;
+    let resp = run_blocking(move || {
+        let mut r = service.query_audit_decisions(q)?;
+        if public_scoped.is_some() {
+            r.items
+                .retain(|rec| !service.audit_record_touches_exclusive(rec));
+        }
+        Ok(r)
+    })
+    .await?;
     Ok(Json(resp))
 }
 
@@ -1174,6 +1277,7 @@ async fn audit_stream_handler(
             )));
         }
     };
+    let public_scoped = enforce_public_scoped_gate(&state.service, &caller)?;
     if let CallerIdentity::Scoped {
         identity: bound, ..
     } = caller
@@ -1187,6 +1291,18 @@ async fn audit_stream_handler(
                     bound.group_id
                 ),
             )));
+        }
+        if let Some(ref pub_bound) = public_scoped {
+            let req_agent = q.agent_id.get_or_insert_with(|| pub_bound.agent_id.clone());
+            if *req_agent != pub_bound.agent_id {
+                return Err(HttpError(ApiError::new(
+                    ERR_FORBIDDEN,
+                    format!(
+                        "public Agent Key for `{}` cannot stream audit decisions for agent `{req_agent}`",
+                        pub_bound.agent_id
+                    ),
+                )));
+            }
         }
     }
     let header_last_id = parse_last_event_id(&headers)?;
@@ -1202,18 +1318,24 @@ async fn audit_stream_handler(
     let rx = state.service.subscribe_audit_stream();
     let group_filter = q.group_id;
     let agent_filter = q.agent_id;
+    let public_ws_gate = public_scoped.as_ref().map(|b| b.group_id.clone());
     let (backlog, backfill_truncated, initial_last_id) = if let Some(since_id) = resume_after_id {
         let service = Arc::clone(&state.service);
         let group_for_query = group_filter.clone();
         let agent_for_query = agent_filter.clone();
+        let filter_excl = public_ws_gate.is_some();
         let (records, truncated) = run_blocking(move || {
-            service.audit_decisions_since(
+            let (mut recs, trunc) = service.audit_decisions_since(
                 since_id,
                 decision_filter,
                 group_for_query.as_deref(),
                 agent_for_query.as_deref(),
                 MAX_SSE_BACKFILL_RECORDS,
-            )
+            )?;
+            if filter_excl {
+                recs.retain(|rec| !service.audit_record_touches_exclusive(rec));
+            }
+            Ok((recs, trunc))
         })
         .await?;
         (VecDeque::from(records), truncated, since_id)
@@ -1221,6 +1343,7 @@ async fn audit_stream_handler(
         (VecDeque::new(), false, 0)
     };
 
+    let svc_for_stream = Arc::clone(&state.service);
     let stream = stream::unfold(
         (false, backlog, backfill_truncated, rx, initial_last_id),
         move |(
@@ -1232,6 +1355,8 @@ async fn audit_stream_handler(
         )| {
             let group_filter = group_filter.clone();
             let agent_filter = agent_filter.clone();
+            let public_ws_gate = public_ws_gate.clone();
+            let svc = Arc::clone(&svc_for_stream);
             async move {
                 if !sent_preamble {
                     sent_preamble = true;
@@ -1243,6 +1368,12 @@ async fn audit_stream_handler(
                 loop {
                     if let Some(rec) = backlog.pop_front() {
                         last_sent_id = last_sent_id.max(rec.audit_id);
+                        if public_ws_gate
+                            .as_deref()
+                            .is_some_and(|ws| svc.workspace_is_non_public_or_latched(ws))
+                        {
+                            continue;
+                        }
                         if let Ok(ev) = SseEvent::default()
                             .event("decision")
                             .id(rec.audit_id.to_string())
@@ -1257,6 +1388,12 @@ async fn audit_stream_handler(
                     }
                     if backfill_truncated {
                         backfill_truncated = false;
+                        if public_ws_gate
+                            .as_deref()
+                            .is_some_and(|ws| svc.workspace_is_non_public_or_latched(ws))
+                        {
+                            continue;
+                        }
                         let payload = serde_json::json!({
                             "skipped": 0,
                             "resync_required": true,
@@ -1283,6 +1420,12 @@ async fn audit_stream_handler(
                             if agent_filter.as_deref().is_some_and(|a| rec.agent_id != a) {
                                 continue;
                             }
+                            if let Some(ref ws) = public_ws_gate
+                                && (svc.workspace_is_non_public_or_latched(ws)
+                                    || svc.audit_record_touches_exclusive(&rec))
+                            {
+                                continue;
+                            }
                             last_sent_id = rec.audit_id;
                             if let Ok(ev) = SseEvent::default()
                                 .event("decision")
@@ -1296,6 +1439,12 @@ async fn audit_stream_handler(
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            if public_ws_gate
+                                .as_deref()
+                                .is_some_and(|ws| svc.workspace_is_non_public_or_latched(ws))
+                            {
+                                continue;
+                            }
                             let payload = serde_json::json!({
                                 "skipped": skipped,
                                 "resync_required": true,
@@ -1333,7 +1482,24 @@ async fn heartbeat_handler(
     })?;
     let bound = caller.into_bound();
     let service = Arc::clone(&state.service);
-    let resp = run_blocking(move || service.record_heartbeat(req, bound.as_ref())).await?;
+    let (resp, late_check) = run_blocking(move || {
+        service.record_heartbeat_with_late_check(req, bound.as_ref())
+    })
+    .await?;
+    if let Some(check) = late_check {
+        let svc = Arc::clone(&state.service);
+        let now_unix_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
+        let wait_ns = check.deadline_ns.saturating_sub(now_unix_ns).max(1) as u64;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_nanos(wait_ns)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                svc.check_late_external_suspend(check);
+            })
+            .await;
+        });
+    }
     Ok(Json(resp))
 }
 
@@ -1348,6 +1514,7 @@ async fn list_agents_handler(
             format!("invalid agents query: {err}"),
         ))
     })?;
+    let public_scoped = enforce_public_scoped_gate(&state.service, &caller)?;
     if let CallerIdentity::Scoped {
         identity: bound, ..
     } = caller
@@ -1364,7 +1531,16 @@ async fn list_agents_handler(
         }
     }
     let service = Arc::clone(&state.service);
-    let resp = run_blocking(move || service.list_agents(q)).await?;
+    let resp = run_blocking(move || {
+        let mut r = service.list_agents(q)?;
+        if let Some(ref pub_bound) = public_scoped {
+            r.agents.retain(|a| a.agent_id == pub_bound.agent_id);
+            r.online_count = r.agents.iter().filter(|a| a.status == "online").count();
+            r.total = r.agents.len();
+        }
+        Ok(r)
+    })
+    .await?;
     Ok(Json(resp))
 }
 
@@ -2012,9 +2188,14 @@ async fn list_completions_handler(
             format!("invalid completions query: {err}"),
         ))
     })?;
+    let public_scoped = enforce_public_scoped_gate(&state.service, &caller)?;
+    let enforced_agent = public_scoped.as_ref().map(|b| b.agent_id.clone());
     let enforced_ws = caller.into_bound().map(|b| b.group_id);
     let service = Arc::clone(&state.service);
-    let resp = run_blocking(move || service.query_completions(&q, enforced_ws.as_deref())).await?;
+    let resp = run_blocking(move || {
+        service.query_completions_for_agent(&q, enforced_ws.as_deref(), enforced_agent.as_deref())
+    })
+    .await?;
     Ok(Json(resp))
 }
 
@@ -2030,6 +2211,9 @@ async fn completions_stream_handler(
             format!("invalid completions stream query: {err}"),
         ))
     })?;
+    let public_scoped = enforce_public_scoped_gate(&state.service, &caller)?;
+    let enforced_agent = public_scoped.as_ref().map(|b| b.agent_id.clone());
+    let public_ws_gate = public_scoped.as_ref().map(|b| b.group_id.clone());
     let enforced_ws = caller.into_bound().map(|b| b.group_id);
     let effective_ws = match (enforced_ws.as_deref(), q.workspace_id.as_deref()) {
         (Some(bound), Some(req_ws)) if req_ws != bound => {
@@ -2060,9 +2244,11 @@ async fn completions_stream_handler(
         if resume_after_seq.is_some() || resume_after_id.is_some() {
             let service = Arc::clone(&state.service);
             let ws_for_q = effective_ws.clone();
+            let agent_for_q = enforced_agent.clone();
             let (records, truncated) = run_blocking(move || {
                 service.query_completions_stream_backfill(
                     ws_for_q.as_deref(),
+                    agent_for_q.as_deref(),
                     resume_after_seq,
                     resume_after_id,
                     MAX_SSE_BACKFILL_RECORDS,
@@ -2089,6 +2275,8 @@ async fn completions_stream_handler(
             mut last_sent_seq,
         )| {
             let ws_filter = effective_ws.clone();
+            let agent_filter = enforced_agent.clone();
+            let public_ws_gate = public_ws_gate.clone();
             let svc = Arc::clone(&service_for_lag);
             async move {
                 if !sent_preamble {
@@ -2107,6 +2295,12 @@ async fn completions_stream_handler(
                 loop {
                     if let Some(rec) = backlog.pop_front() {
                         last_sent_seq = last_sent_seq.max(rec.updated_seq);
+                        if public_ws_gate
+                            .as_deref()
+                            .is_some_and(|ws| svc.workspace_is_non_public_or_latched(ws))
+                        {
+                            continue;
+                        }
                         if let Ok(ev) = SseEvent::default()
                             .event("completion")
                             .id(rec.updated_seq.to_string())
@@ -2127,10 +2321,16 @@ async fn completions_stream_handler(
                     }
                     if backfill_truncated {
                         backfill_truncated = false;
+                        if public_ws_gate
+                            .as_deref()
+                            .is_some_and(|ws| svc.workspace_is_non_public_or_latched(ws))
+                        {
+                            continue;
+                        }
                         let payload = serde_json::json!({
                             "skipped": 0,
                             "resync_required": true,
-                            "latest_completion_id": svc.latest_completion_id_for_workspace(ws_filter.as_deref()),
+                            "latest_completion_id": svc.latest_completion_id_for_workspace(ws_filter.as_deref(), agent_filter.as_deref()),
                             "last_updated_seq": last_sent_seq,
                         });
                         if let Ok(ev) = SseEvent::default().event("lagged").json_data(&payload) {
@@ -2157,6 +2357,18 @@ async fn completions_stream_handler(
                             {
                                 continue;
                             }
+                            if agent_filter
+                                .as_deref()
+                                .is_some_and(|a| rec.producer_id != a)
+                            {
+                                continue;
+                            }
+                            if public_ws_gate
+                                .as_deref()
+                                .is_some_and(|ws| svc.workspace_is_non_public_or_latched(ws))
+                            {
+                                continue;
+                            }
                             last_sent_seq = rec.updated_seq;
                             if let Ok(ev) = SseEvent::default()
                                 .event("completion")
@@ -2176,10 +2388,19 @@ async fn completions_stream_handler(
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            if public_ws_gate
+                                .as_deref()
+                                .is_some_and(|ws| svc.workspace_is_non_public_or_latched(ws))
+                            {
+                                continue;
+                            }
                             let payload = LaggedEvent {
                                 skipped,
                                 latest_completion_id: svc
-                                    .latest_completion_id_for_workspace(ws_filter.as_deref()),
+                                    .latest_completion_id_for_workspace(
+                                        ws_filter.as_deref(),
+                                        agent_filter.as_deref(),
+                                    ),
                                 resync_required: true,
                                 last_updated_seq: last_sent_seq,
                             };
@@ -2231,6 +2452,7 @@ async fn patch_completion_status_handler(
             "patch completion status request",
         )
     })?;
+    let _ = enforce_public_scoped_gate(&state.service, &caller)?;
     let (bound, token_roles) = caller.into_bound_and_roles();
     let (enforced_ws, reviewer_id) = match bound {
         Some(b) => (Some(b.group_id), b.agent_id),
@@ -2256,11 +2478,26 @@ async fn operation_trace_handler(
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<OperationTraceResponse>, HttpError> {
     let request_id = extract_path_string(path, "request_id")?;
+    let public_scoped = enforce_public_scoped_gate(&state.service, &caller)?;
     let enforced_ws = caller.into_bound().map(|b| b.group_id);
     let service = Arc::clone(&state.service);
-    let resp =
-        run_blocking(move || service.get_operation_trace(&request_id, enforced_ws.as_deref()))
-            .await?;
+    let resp = run_blocking(move || {
+        let trace = service.get_operation_trace(&request_id, enforced_ws.as_deref())?;
+        if let Some(ref pub_bound) = public_scoped {
+            let owner = trace.agent_id.as_deref().unwrap_or("");
+            if owner != pub_bound.agent_id
+                || service.resolve_agent_plane(owner, &pub_bound.group_id)
+                    == EffectiveAgentPlane::Private
+            {
+                return Err(ApiError::new(
+                    ERR_FORBIDDEN,
+                    "public caller cannot inspect operations belonging to another agent or the private plane",
+                ));
+            }
+        }
+        Ok(trace)
+    })
+    .await?;
     Ok(Json(resp))
 }
 
@@ -2295,6 +2532,7 @@ async fn taint_state_handler(
             format!("invalid taint state query: {err}"),
         ))
     })?;
+    let public_scoped = enforce_public_scoped_gate(&state.service, &caller)?;
     let scoped_identity = match &caller {
         CallerIdentity::Scoped { identity, .. } => Some(identity.clone()),
         CallerIdentity::Unauthenticated | CallerIdentity::Admin => None,
@@ -2316,6 +2554,7 @@ async fn taint_state_handler(
     }
     let requested_task_id = q.task_id.clone();
     let service = Arc::clone(&state.service);
+    let service_for_alert = Arc::clone(&state.service);
     let mut resp =
         run_blocking(move || service.taint_state(q.agent_id.as_deref(), q.task_id.as_deref()))
             .await?;
@@ -2324,6 +2563,15 @@ async fn taint_state_handler(
         // cross-tenant leakage even when two principals share a task ID. Fall back to exact
         // legacy agent-token parsing only for legacy persisted records lacking structured keys.
         resp.structured_alerts.retain(|alert| {
+            if public_scoped.is_some()
+                && service_for_alert.alert_mentions_private_plane(
+                    &bound.group_id,
+                    alert.agent_id.as_deref(),
+                    &alert.message,
+                )
+            {
+                return false;
+            }
             if alert.has_structured_scope() {
                 let agent_ok = alert.agent_id.as_deref() == Some(bound.agent_id.as_str());
                 let ws_ok = alert
@@ -2345,6 +2593,192 @@ async fn taint_state_handler(
             .collect();
         resp.object_count = 0;
     }
+    Ok(Json(resp))
+}
+
+async fn private_status_handler(
+    NodeAuth(caller): NodeAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<PrivatePlaneStatusResponse>, HttpError> {
+    let workspace_id = extract_path_string(path, "workspace_id")?;
+    let redact_for_public = match caller {
+        CallerIdentity::Admin | CallerIdentity::Unauthenticated => false,
+        CallerIdentity::Scoped { identity, .. } => {
+            if identity.group_id != workspace_id {
+                return Err(HttpError(ApiError::new(
+                    ERR_FORBIDDEN,
+                    format!(
+                        "Agent Key for workspace `{}` cannot read private status for workspace `{workspace_id}`",
+                        identity.group_id
+                    ),
+                )));
+            }
+            if !state.service.is_governed_workspace(&workspace_id) {
+                true
+            } else {
+                state
+                    .service
+                    .resolve_agent_plane(&identity.agent_id, &workspace_id)
+                    != EffectiveAgentPlane::Private
+            }
+        }
+    };
+    let service = Arc::clone(&state.service);
+    let resp = run_blocking(move || Ok(service.private_plane_status(&workspace_id, redact_for_public)))
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn private_enter_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<EnterPrivateResponse>, HttpError> {
+    let workspace_id = extract_path_string(path, "workspace_id")?;
+    let bytes = body.map_err(|err| match err.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => HttpError(ApiError::new(
+            ERR_PAYLOAD_TOO_LARGE,
+            format!("private enter request exceeds body size limit: {err}"),
+        )),
+        _ => HttpError(ApiError::new(
+            error_code::INVALID_EVENT_PAYLOAD,
+            format!("invalid private enter request body: {err}"),
+        )),
+    })?;
+    let req: EnterPrivateRequest = if bytes.is_empty() {
+        EnterPrivateRequest::default()
+    } else {
+        serde_json::from_slice(&bytes).map_err(|err| {
+            HttpError(ApiError::new(
+                error_code::INVALID_EVENT_PAYLOAD,
+                format!("invalid private enter request JSON: {err}"),
+            ))
+        })?
+    };
+    let resp = state
+        .service
+        .enter_private_async(&workspace_id, req)
+        .await
+        .map_err(HttpError)?;
+    Ok(Json(resp))
+}
+
+async fn private_seal_handler(
+    NodeAuth(caller): NodeAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<SealPrivateContextRequest>, JsonRejection>,
+) -> Result<Json<SealPrivateContextResponse>, HttpError> {
+    let workspace_id = extract_path_string(path, "workspace_id")?;
+    match &caller {
+        CallerIdentity::Admin | CallerIdentity::Unauthenticated => {}
+        CallerIdentity::Scoped { identity, .. } => {
+            if identity.group_id != workspace_id
+                || state
+                    .service
+                    .resolve_agent_plane(&identity.agent_id, &workspace_id)
+                    != EffectiveAgentPlane::Private
+            {
+                return Err(HttpError(ApiError::new(
+                    error_code::EXCLUSIVE_PRIVATE_ACCESS_DENIED,
+                    "only AdminAuth or a same-workspace Private Agent Key may call /private/seal",
+                )));
+            }
+        }
+    }
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::INVALID_EVENT_PAYLOAD,
+            "private seal request",
+        )
+    })?;
+    let resp = state
+        .service
+        .seal_private_async(&workspace_id, req)
+        .await
+        .map_err(HttpError)?;
+    Ok(Json(resp))
+}
+
+async fn private_revert_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<RevertPrivateRequest>, JsonRejection>,
+) -> Result<Json<RevertPrivateResponse>, HttpError> {
+    let workspace_id = extract_path_string(path, "workspace_id")?;
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::INVALID_EVENT_PAYLOAD,
+            "private revert request",
+        )
+    })?;
+    let resp = state
+        .service
+        .revert_private_async(&workspace_id, req)
+        .await
+        .map_err(HttpError)?;
+    Ok(Json(resp))
+}
+
+async fn private_sweep_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<RevertPrivateResponse>, HttpError> {
+    let workspace_id = extract_path_string(path, "workspace_id")?;
+    let bytes = body.map_err(|err| match err.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => HttpError(ApiError::new(
+            ERR_PAYLOAD_TOO_LARGE,
+            format!("private sweep request exceeds body size limit: {err}"),
+        )),
+        _ => HttpError(ApiError::new(
+            error_code::INVALID_EVENT_PAYLOAD,
+            format!("invalid private sweep request body: {err}"),
+        )),
+    })?;
+    let req: SweepPrivateVolumeRequest = if bytes.is_empty() {
+        SweepPrivateVolumeRequest::default()
+    } else {
+        serde_json::from_slice(&bytes).map_err(|err| {
+            HttpError(ApiError::new(
+                error_code::INVALID_EVENT_PAYLOAD,
+                format!("invalid private sweep request JSON: {err}"),
+            ))
+        })?
+    };
+    let resp = state
+        .service
+        .sweep_private_async(&workspace_id, req)
+        .await
+        .map_err(HttpError)?;
+    Ok(Json(resp))
+}
+
+async fn private_close_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<ClosePrivateSessionRequest>, JsonRejection>,
+) -> Result<Json<ClosePrivateSessionResponse>, HttpError> {
+    let workspace_id = extract_path_string(path, "workspace_id")?;
+    let Json(req) = payload.map_err(|err| {
+        map_json_rejection(
+            err,
+            error_code::INVALID_EVENT_PAYLOAD,
+            "private close request",
+        )
+    })?;
+    let resp = state
+        .service
+        .close_private_async(&workspace_id, req)
+        .await
+        .map_err(HttpError)?;
     Ok(Json(resp))
 }
 

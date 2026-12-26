@@ -1971,12 +1971,7 @@ tool_pattern = "drop_*"
                 description: ok.description,
                 matchers: vec!["fs:/workspace/secrets/*".to_string()],
                 tags: combined_tags,
-                shared: false,
-                write_methods: None,
-                read_methods: None,
-                enum_values: Vec::new(),
-                max_enum_size: None,
-                max_bits: None,
+                ..Default::default()
             }],
         };
         let compiled = reg
